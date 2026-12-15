@@ -185,7 +185,16 @@ public class ArmV7BlockTransferTests
             && instruction.Operands[0] is Register { Name: "r5" });
 
         Assert.That(guards, Has.Length.EqualTo(2));
-        Assert.That(guards[0].Operands[0], Is.SameAs(postAddPredicate));
+
+        // The branch target is the next native instruction's entry point. Since that
+        // instruction is predicated too, its entry begins with the condition prelude
+        // (Not) followed by its own guard, not with the Move body.
+        var postAddEntry = guards[0].Operands[0] as Instruction;
+        Assert.That(postAddEntry, Is.Not.Null);
+        Assert.That(postAddEntry!.OpCode, Is.EqualTo(OpCode.Not));
+        var postAddEntryIndex = Array.IndexOf(code, postAddEntry);
+        Assert.That(code[postAddEntryIndex + 1], Is.SameAs(guards[1]));
+        Assert.That(Array.IndexOf(code, postAddPredicate), Is.GreaterThan(Array.IndexOf(code, guards[1])));
         Assert.That(guards[1].Operands[0], Is.SameAs(unconditionalMove));
     }
 
@@ -204,7 +213,15 @@ public class ArmV7BlockTransferTests
             && instruction.Operands[0] is Register { Name: "r3" });
 
         Assert.That(guards, Has.Length.EqualTo(2));
-        Assert.That(guards[0].Operands[0], Is.SameAs(branchTarget));
+
+        // The internal branch enters the Add's predication prelude. It must not jump
+        // past the condition evaluation directly into the Add body.
+        var branchTargetEntry = guards[0].Operands[0] as Instruction;
+        Assert.That(branchTargetEntry, Is.Not.Null);
+        Assert.That(branchTargetEntry!.OpCode, Is.EqualTo(OpCode.Not));
+        var branchTargetEntryIndex = Array.IndexOf(code, branchTargetEntry);
+        Assert.That(code[branchTargetEntryIndex + 1], Is.SameAs(guards[1]));
+        Assert.That(Array.IndexOf(code, branchTarget), Is.GreaterThan(Array.IndexOf(code, guards[1])));
         Assert.That(guards[1].Operands[0], Is.SameAs(fallthrough));
     }
 
