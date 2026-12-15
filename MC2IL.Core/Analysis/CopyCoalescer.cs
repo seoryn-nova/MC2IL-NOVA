@@ -46,11 +46,6 @@ public static class CopyCoalescer
                     || parameterLocals?.Contains(b) == true
                     || (a.Type != null && b.Type != null && !ReferenceEquals(a.Type, b.Type)))
                     continue;
-
-                if (a.Register.Number == 33837117 || b.Register.Number == 33837117 || a.Register.Number == 1590983714 || b.Register.Number == 1590983714)
-                {
-                System.Console.WriteLine(string.Join("|", new object[] { "[COALESCE-TRACE]", a.Name, a.Register.Number, a.Register.Version, a.Type?.FullName ?? "<null>", a.IsThis, b.Name, b.Register.Number, b.Register.Version, b.Type?.FullName ?? "<null>", b.IsThis }));
-                }
                 groups.Union(a, b);
             }
         }
@@ -63,9 +58,6 @@ public static class CopyCoalescer
             var sameGroup = a == b;
             var parameterBlocked = parameterLocals?.Contains(a) == true || parameterLocals?.Contains(b) == true;
             var interferenceBlocked = !typeMismatch && !sameGroup && !parameterBlocked && Interferes(interference, groups, a, b);
-            var targetSlot = destination.Register.Number == 33837117 || source.Register.Number == 33837117 || destination.Register.Number == 1590983714 || source.Register.Number == 1590983714 || a.Register.Number == 33837117 || b.Register.Number == 33837117 || a.Register.Number == 1590983714 || b.Register.Number == 1590983714;
-            if (targetSlot)
-                System.Console.WriteLine(string.Join("|", new object[] { "[COALESCE-CANDIDATE]", destination.Name, destination.Register.Number, destination.Register.Version, destination.Type?.FullName ?? "<null>", source.Name, source.Register.Number, source.Register.Version, source.Type?.FullName ?? "<null>", "REP", a.Name, a.Type?.FullName ?? "<null>", b.Name, b.Type?.FullName ?? "<null>", "typeMismatch", typeMismatch, "sameGroup", sameGroup, "parameterBlocked", parameterBlocked, "interferenceBlocked", interferenceBlocked }));
             if (typeMismatch || sameGroup || parameterBlocked || interferenceBlocked)
                 continue;
             groups.Union(a, b);

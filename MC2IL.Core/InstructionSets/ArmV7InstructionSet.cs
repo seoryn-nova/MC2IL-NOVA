@@ -613,7 +613,6 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
             var memoryOperand = operands[^1].Memory;
             var baseName = memoryOperand.Base?.Name;
             if (baseName is null or "" or "invalid" || memoryOperand.Index != null
-                
                 || instruction.Details.WriteBack && memoryOperand.Displacement != 0)
                 return false;
 

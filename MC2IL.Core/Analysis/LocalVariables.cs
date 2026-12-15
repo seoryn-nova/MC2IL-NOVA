@@ -1106,16 +1106,18 @@ public static class LocalVariables
     // A phi merges values from multiple predecessors. Keep value types exact, but use the nearest
     // common reference base when every input is known. Choosing the first input's concrete type
     // makes inference depend on predecessor order and can resolve fields or calls incorrectly.
-    private static bool PropagatePhi(Instruction phi, Dictionary<LocalVariable, Instruction?> definitions)
+    internal static bool PropagatePhi(Instruction phi, Dictionary<LocalVariable, Instruction?> definitions)
     {
         if (phi.Operands.Count < 2 || phi.Operands[0] is not LocalVariable destination)
             return false;
 
         var changed = NormalizeNullPhiInputs(phi, definitions);
-        if (phi.Operands.Skip(1).Any(input => input is not LocalVariable and not Immediate { Value: 0 }))
+        var phiInputs = phi.Operands.Skip(1).ToArray();
+        if (phiInputs.Any(input => input is not LocalVariable and not Immediate))
             return changed;
 
-        var inputs = phi.Operands.Skip(1).OfType<LocalVariable>().ToArray();
+        var inputs = phiInputs.OfType<LocalVariable>().ToArray();
+        var immediateInputs = phiInputs.OfType<Immediate>().ToArray();
         if (inputs.Length == 0)
             return changed;
 
@@ -1130,10 +1132,18 @@ public static class LocalVariables
 
             var inputType = knownInputs[0].Type!;
             if (knownInputs.All(input => ReferenceEquals(input.Type, inputType)))
+            {
+                if (!ArePhiImmediatesCompatible(inputType, immediateInputs))
+                    return changed;
                 return SetTypeIfUnknown(destination, inputType) || changed;
+            }
 
             if (knownInputs.All(input => SameRuntimeHandleType(inputType, input.Type!)))
+            {
+                if (!ArePhiImmediatesCompatible(inputType, immediateInputs))
+                    return changed;
                 return SetTypeIfUnknown(destination, inputType) || changed;
+            }
 
             if (knownInputs.Any(input => !CanJoinReferenceTypes(input.Type!)))
                 return changed;
@@ -1144,7 +1154,11 @@ public static class LocalVariables
                     continue;
 
                 if (knownInputs.All(input => input.Type == candidate || input.Type!.IsAssignableTo(candidate)))
+                {
+                    if (!ArePhiImmediatesCompatible(candidate, immediateInputs))
+                        continue;
                     return SetTypeIfUnknown(destination, candidate) || changed;
+                }
             }
 
             return changed;
@@ -1157,6 +1171,9 @@ public static class LocalVariables
             return changed;
 
         var destinationType = destination.Type;
+        if (!ArePhiImmediatesCompatible(destinationType, immediateInputs))
+            return changed;
+
         var canPropagateToUnknowns = knownInputs.All(input =>
             ReferenceEquals(input.Type, destinationType)
             || SameRuntimeHandleType(destinationType, input.Type!)
@@ -1169,6 +1186,37 @@ public static class LocalVariables
         foreach (var input in inputs)
             changed |= SetTypeIfUnknown(input, destinationType);
         return changed;
+    }
+
+    // Immediate is stored as a signed 64-bit value, while native 32-bit unsigned constants
+    // may arrive sign-extended. Accept only bit patterns representable by the inferred stack type.
+    // Zero remains valid for reference/null merges and for existing zero-initialized value merges.
+    private static bool ArePhiImmediatesCompatible(TypeAnalysisContext inferredType, Immediate[] immediates)
+    {
+        if (immediates.Length == 0 || immediates.All(static immediate => immediate.Value == 0))
+            return true;
+
+        if (CanJoinReferenceTypes(inferredType)
+            || inferredType is RuntimeMethodInfoAnalysisContext or RuntimeFieldInfoAnalysisContext)
+            return false;
+
+        var numericType = inferredType.IsEnumType ? inferredType.EnumUnderlyingType : inferredType;
+        if (numericType == null)
+            return false;
+
+        return numericType.FullName switch
+        {
+            "System.Boolean" => immediates.All(static immediate => immediate.Value is 0 or 1),
+            "System.SByte" => immediates.All(static immediate => immediate.Value >= sbyte.MinValue && immediate.Value <= sbyte.MaxValue),
+            "System.Byte" => immediates.All(static immediate => immediate.Value >= byte.MinValue && immediate.Value <= byte.MaxValue),
+            "System.Int16" => immediates.All(static immediate => immediate.Value >= short.MinValue && immediate.Value <= short.MaxValue),
+            "System.UInt16" or "System.Char" => immediates.All(static immediate => immediate.Value >= 0 && immediate.Value <= ushort.MaxValue),
+            "System.Int32" => immediates.All(static immediate => immediate.Value >= int.MinValue && immediate.Value <= int.MaxValue),
+            // Values in the signed Int32 range may be sign-extended native representations of UInt32 bits.
+            "System.UInt32" => immediates.All(static immediate => immediate.Value >= int.MinValue && immediate.Value <= uint.MaxValue),
+            "System.Int64" or "System.UInt64" => true,
+            _ => false,
+        };
     }
 
     // A native metadata pointer can merge with integer zero in a shared IL2CPP body.

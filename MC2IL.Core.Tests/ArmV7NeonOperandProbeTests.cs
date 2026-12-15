@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.IO;
 using Gee.External.Capstone;
 using Gee.External.Capstone.Arm;
@@ -10,8 +10,11 @@ public class ArmV7NeonOperandProbeTests
     [Test]
     public void DumpTakeDamageNeonOperands()
     {
-        var path = @"C:\FFNOVA_Analysis\MC2IL_Input\libil2cpp.so";
-        var data = File.ReadAllBytes(path);
+        var path = Environment.GetEnvironmentVariable("MC2IL_ARMV7_PROBE_BINARY");
+        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+            Assert.Ignore("Set MC2IL_ARMV7_PROBE_BINARY to a local libil2cpp.so path to run this diagnostic probe.");
+
+        var data = File.ReadAllBytes(path!);
 
         Dump(data, 0x00845E6C, "VMOV_I32_Q8");
         Dump(data, 0x00845E80, "VST1_64_D16_D17");

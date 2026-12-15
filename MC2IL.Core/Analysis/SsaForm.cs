@@ -416,46 +416,6 @@ public class SsaForm
                     ? SplitEdge(cfg, predecessor, block, ref nextBlockId)
                     : predecessor;
                 var moves = ScheduleParallelCopies(copies, method, usedRegisterNumbers);
-
-                if (method.DeclaringType?.FullName == "GCommon.UDPReliableTracking" && method.ReturnType?.FullName == "System.UInt32")
-                {
-                    foreach (var (destination, source) in copies)
-                    {
-                        System.Console.Write("[PHI-TRACE]");
-                        System.Console.Write(predecessor.ID);
-                        System.Console.Write((char)9);
-                        System.Console.Write(destination.Name);
-                        System.Console.Write((char)9);
-                        System.Console.Write(destination.Register.Number);
-                        System.Console.Write((char)9);
-                        System.Console.Write(destination.Register.Version);
-                        System.Console.Write((char)9);
-                        System.Console.Write(destination.Type?.FullName ?? "<null>");
-                        System.Console.Write((char)9);
-                        System.Console.Write(destination.IsThis);
-                        System.Console.Write((char)9);
-                        if (source is LocalVariable sourceLocal)
-                        {
-                            System.Console.Write(sourceLocal.Name);
-                            System.Console.Write((char)9);
-                            System.Console.Write(sourceLocal.Register.Number);
-                            System.Console.Write((char)9);
-                            System.Console.Write(sourceLocal.Register.Version);
-                            System.Console.Write((char)9);
-                            System.Console.Write(sourceLocal.Type?.FullName ?? "<null>");
-                            System.Console.Write((char)9);
-                            System.Console.Write(sourceLocal.IsThis);
-                        }
-                        else
-                        {
-                            System.Console.Write(source.GetType().Name);
-                            System.Console.Write((char)9);
-                            System.Console.Write(source.ToString());
-                        }
-                        System.Console.WriteLine();
-                    }
-                }
-
                 InsertBeforeTerminator(insertionBlock, moves);
             }
 
