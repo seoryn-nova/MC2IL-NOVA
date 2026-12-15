@@ -144,9 +144,9 @@ public class ArmV7BlockTransferTests
     [Test]
     public void FreeFire1622AckBitSetterGroupsItsThreeLsInstructions()
     {
-        // Exact ARMv7 bytes for cmp r2,#31; andls r0,r2,#31; movls r2,#1;
-        // orrls r1,r1,r2,lsl r0; mov r0,r1; bx lr.
-        var code = Lift("1F0052E31F0002920120A093321081910100A0E11EFF2FE1");
+        // Exact ARMv7 bytes through the final ACK-bit move. The return epilogue is omitted
+        // because this isolated lifter test has no application return-type metadata.
+        var code = Lift("1F0052E31F0002920120A093321081910100A0E1");
         var guards = code.Where(instruction => instruction.OpCode == OpCode.ConditionalJump).ToArray();
         var returnValueMove = code.Single(instruction =>
             instruction.OpCode == OpCode.Move
@@ -160,8 +160,8 @@ public class ArmV7BlockTransferTests
     [Test]
     public void ConsecutiveSameConditionInstructionsShareOneGuardWhenFlagsAreStable()
     {
-        // cmp r0, #0 ; moveq r1, #1 ; addeq r2, r2, #1 ; mov r3, r4 ; bx lr
-        var code = Lift("000050E30110A003012082020430A0E11EFF2FE1");
+        // cmp r0, #0 ; moveq r1, #1 ; addeq r2, r2, #1 ; mov r3, r4
+        var code = Lift("000050E30110A003012082020430A0E1");
         var guards = code.Where(instruction => instruction.OpCode == OpCode.ConditionalJump).ToArray();
         var fallthrough = code.Single(instruction =>
             instruction.OpCode == OpCode.Move
@@ -174,8 +174,8 @@ public class ArmV7BlockTransferTests
     [Test]
     public void PredicationGroupEndsAfterAnInstructionThatUpdatesFlags()
     {
-        // cmp r0, #0 ; moveq r1, #1 ; addeqs r2, r2, #1 ; moveq r3, r4 ; mov r5, r6 ; bx lr
-        var code = Lift("000050E30110A003012092020430A0010650A0E11EFF2FE1");
+        // cmp r0, #0 ; moveq r1, #1 ; addeqs r2, r2, #1 ; moveq r3, r4 ; mov r5, r6
+        var code = Lift("000050E30110A003012092020430A0010650A0E1");
         var guards = code.Where(instruction => instruction.OpCode == OpCode.ConditionalJump).ToArray();
         var postAddPredicate = code.Single(instruction =>
             instruction.OpCode == OpCode.Move
@@ -192,8 +192,9 @@ public class ArmV7BlockTransferTests
     [Test]
     public void PredicationGroupStopsBeforeAnInstructionTargetedByAnInternalBranch()
     {
-        // cmp r0, #0 ; b 0x100c ; moveq r1, #1 ; addeq r2, r2, #1 ; mov r3, r4 ; bx lr
-        var code = Lift("000050E3000000EA0110A003012082020430A0E11EFF2FE1");
+        // cmp r0, #0 ; b 0x100c ; moveq r1, #1 ; addeq r2, r2, #1 ; mov r3, r4
+        // The raw byte slice is attached by Lift(), so the branch is resolved as internal.
+        var code = Lift("000050E3000000EA0110A003012082020430A0E1");
         var guards = code.Where(instruction => instruction.OpCode == OpCode.ConditionalJump).ToArray();
         var branchTarget = code.Single(instruction =>
             instruction.OpCode == OpCode.Add
@@ -210,9 +211,11 @@ public class ArmV7BlockTransferTests
     private static Instruction[] Lift(string bytes, bool thumb = false)
     {
         var method = new SyntheticMethod(thumb);
+        var rawBytes = Convert.FromHexString(bytes);
+        method.RawBytes = new MC2IL.Core.BinarySlice(rawBytes);
         using var disassembler = CapstoneDisassembler.CreateArmDisassembler(thumb ? ArmDisassembleMode.Thumb : ArmDisassembleMode.Arm);
         disassembler.EnableInstructionDetails = true;
-        var instructions = disassembler.Iterate(Convert.FromHexString(bytes), 0x1000).ToList();
+        var instructions = disassembler.Iterate(rawBytes, 0x1000).ToList();
         return new ArmV7InstructionSet.Lifter(method, instructions).Lift().ToArray();
     }
 }
