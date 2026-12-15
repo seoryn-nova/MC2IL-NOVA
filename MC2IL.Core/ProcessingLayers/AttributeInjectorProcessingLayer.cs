@@ -3,6 +3,7 @@ using System.Linq;
 using System.Reflection;
 using System.Threading.Tasks;
 using MC2IL.Core.Api;
+using MC2IL.Core;
 using MC2IL.Core.Model.Contexts;
 using MC2IL.Core.Model.CustomAttributes;
 using MC2IL.Core.Utils;
@@ -117,7 +118,7 @@ public class AttributeInjectorProcessingLayer : MC2ILProcessingLayer
                     .Append(ctx))
                 .Append(assemblyAnalysisContext);
 
-            Parallel.ForEach(toProcess, context =>
+            void AddTokenAttribute(HasCustomAttributes context)
             {
                 if (context.CustomAttributes == null || context.Token == 0)
                     return;
@@ -125,7 +126,13 @@ public class AttributeInjectorProcessingLayer : MC2ILProcessingLayer
                 var newAttribute = new AnalyzedCustomAttribute(tokenConstructor);
                 newAttribute.Fields.Add(new(tokenField, new CustomAttributePrimitiveParameter($"0x{context.Token:X}", newAttribute, CustomAttributeParameterKind.Field, 0)));
                 context.CustomAttributes.Add(newAttribute);
-            });
+            }
+
+            if (MC2ILApi.LowMemoryMode)
+                foreach (var item in toProcess)
+                    AddTokenAttribute(item);
+            else
+                Parallel.ForEach(toProcess, AddTokenAttribute);
         }
     }
 

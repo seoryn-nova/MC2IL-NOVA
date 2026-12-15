@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Text;
 using LibMC2IL;
+using MC2IL.Core;
 #if DEBUG
 using System.Diagnostics;
 #endif
@@ -114,6 +115,14 @@ public static class MiscUtils
 
     public static void ExecuteParallel<T>(IEnumerable<T> enumerable, Action<T> what)
     {
+        // Low-memory mode is used on constrained machines. PLINQ here can multiply the
+        // temporary object graphs during assembly population, so make it genuinely serial.
+        if (MC2ILApi.LowMemoryMode)
+        {
+            ExecuteSerial(enumerable, what);
+            return;
+        }
+
         bool F2(T t)
         {
             what(t);

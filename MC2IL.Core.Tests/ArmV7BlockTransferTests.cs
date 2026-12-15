@@ -98,6 +98,49 @@ public class ArmV7BlockTransferTests
         Assert.That(((Immediate)code[1].Operands[0]).Value, Is.EqualTo(-4));
     }
 
+
+    [Test]
+    public void NeonQImmediateAndVst1DoubleRegisterWritebackAreLowered()
+    {
+        // Exact ARM bytes observed in Free Fire 1.62.2 Player.TakeDamage:
+        // vmov.i32 q8, #0 ; vst1.64 {d16,d17}, [r0]!
+        var code = Lift("5000C0F2CD0A40F4");
+
+        Assert.That(code.Select(i => i.OpCode),
+            Is.EqualTo(new[] { OpCode.Move, OpCode.Move, OpCode.Move, OpCode.Move, OpCode.Add }));
+        Assert.That(((Register)code[0].Operands[0]).Name, Is.EqualTo("d16"));
+        Assert.That(((Register)code[1].Operands[0]).Name, Is.EqualTo("d17"));
+        Assert.That(code[0].OperandWidth, Is.EqualTo(64));
+        Assert.That(code[1].OperandWidth, Is.EqualTo(64));
+        Assert.That(code[2].MemoryAccessSize, Is.EqualTo(8));
+        Assert.That(code[3].MemoryAccessSize, Is.EqualTo(8));
+        Assert.That(code[2].Operands[0], Is.TypeOf<MemoryOperand>());
+        Assert.That(code[3].Operands[0], Is.TypeOf<MemoryOperand>());
+        Assert.That(((MemoryOperand)code[2].Operands[0]).Addend, Is.Zero);
+        Assert.That(((MemoryOperand)code[3].Operands[0]).Addend, Is.EqualTo(8));
+        Assert.That(((Register)code[4].Operands[0]).Name, Is.EqualTo("r0"));
+        Assert.That(((Immediate)code[4].Operands[2]).Value, Is.EqualTo(16));
+    }
+
+
+    [Test]
+    public void PcIndexedLoadPreservesRuntimeMemoryReads()
+    {
+        // mov r3, #0x20; ldr r3, [pc, r3]; ldr r3, [r3]
+        var code = Lift(Convert.ToHexString(new byte[] { 0x20, 0x30, 0xA0, 0xE3, 0x03, 0x30, 0x9F, 0xE7, 0x00, 0x30, 0x93, 0xE5 }));
+
+        Assert.That(code.Select(i => i.OpCode),
+            Is.EqualTo(new[] { OpCode.Move, OpCode.Move, OpCode.Move }));
+
+        var indexedLoad = (MemoryOperand)code[1].Operands[1];
+        Assert.That(indexedLoad.IsConstant, Is.True);
+        Assert.That(code[1].MemoryAccessSize, Is.EqualTo(4));
+
+        var indirectLoad = (MemoryOperand)code[2].Operands[1];
+        Assert.That(indirectLoad.IsConstant, Is.False);
+        Assert.That(code[2].MemoryAccessSize, Is.EqualTo(4));
+    }
+
     private static Instruction[] Lift(string bytes, bool thumb = false)
     {
         var method = new SyntheticMethod(thumb);

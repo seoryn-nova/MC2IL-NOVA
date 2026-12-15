@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
@@ -1628,7 +1628,8 @@ public static class IlGenerator
                         break;
                     }
 
-                    LoadOperand(instruction.Operands[1], method, locals, writeLine, field.Field.FieldType);
+                    LoadOperand(instruction.Operands[1], method, locals, writeLine,
+                        field.Field.FieldType, memoryAccessSize: instruction.MemoryAccessSize);
                     EmitMoveWidthConversion(instruction, instructions);
                     instructions.Add(field.Field.IsStatic ? CilOpCodes.Stsfld : CilOpCodes.Stfld, field.Field.ToFieldDescriptor());
                     break;
@@ -1640,9 +1641,22 @@ public static class IlGenerator
                 {
                     LoadLocal(target.Array, method, locals);
                     LoadOperand(target.Index, method, locals, writeLine);
-                    LoadOperand(instruction.Operands[1], method, locals, writeLine, stored);
+                    LoadOperand(instruction.Operands[1], method, locals, writeLine,
+                        stored, memoryAccessSize: instruction.MemoryAccessSize);
                     EmitMoveWidthConversion(instruction, instructions);
                     instructions.Add(CilOpCodes.Stelem, stored.ToTypeSignature().ToTypeDefOrRef());
+                    break;
+                }
+
+                // A non-byref MemoryOperand represents a native address. Emit a real
+                // indirect store instead of discarding the value with Pop. Proven managed
+                // by-ref locals keep the existing typed stobj path below.
+                if (instruction.Operands[0] is MemoryOperand nativeMemory
+                    && nativeMemory is not { Index: null, Scale: 0, Addend: 0,
+                        Base: LocalVariable { Type: ByRefTypeAnalysisContext } })
+                {
+                    EmitNativeMemoryStore(nativeMemory, instruction.Operands[1], instruction.MemoryAccessSize,
+                        context.AppContext.Binary.PointerSizeBytes, method, locals, writeLine);
                     break;
                 }
 
@@ -1658,7 +1672,8 @@ public static class IlGenerator
                     break;
                 }
 
-                LoadOperand(instruction.Operands[1], method, locals, writeLine, OperandType(instruction.Operands[0]));
+                LoadOperand(instruction.Operands[1], method, locals, writeLine,
+                    OperandType(instruction.Operands[0]), memoryAccessSize: instruction.MemoryAccessSize);
                 EmitMoveWidthConversion(instruction, instructions);
                 StoreToOperand(instruction.Operands[0], method, locals, writeLine);
                 break;
@@ -2738,7 +2753,7 @@ public static class IlGenerator
 
     private static void LoadOperand(IOperand operand, MethodDefinition method,
         Dictionary<LocalVariable, CilLocalVariable> locals, IMethodDescriptor writeLine,
-        TypeAnalysisContext? expectedType = null, bool isReceiver = false)
+        TypeAnalysisContext? expectedType = null, bool isReceiver = false, int? memoryAccessSize = null)
     {
         var instructions = method.CilMethodBody!.Instructions;
 
@@ -2949,29 +2964,20 @@ public static class IlGenerator
                 break;
             case MemoryOperand memory:
                 if (memory.Index == null && memory.Addend == 0 && memory.Scale == 0
-                    && memory.Base is LocalVariable local2)
+                    && memory.Base is LocalVariable { Type: ByRefTypeAnalysisContext { ElementType: { } referent } } byRefLocal)
                 {
-                    LoadLocal(local2, method, locals);
-
-                    // A load through a managed pointer (byref) dereferences it to yield the referent.
-                    if (local2.Type is ByRefTypeAnalysisContext { ElementType: { } referent })
-                        // A generic parameter may be instantiated as either a reference or a
-                        // value type. ldind.ref would lose a value-type instantiation, while
-                        // ldobj with the generic signature preserves both possibilities.
-                        instructions.Add(referent.IsValueType || referent is GenericParameterTypeAnalysisContext
-                            ? new CilInstruction(CilOpCodes.Ldobj, referent.ToTypeSignature().ToTypeDefOrRef())
-                            : new CilInstruction(CilOpCodes.Ldind_Ref));
+                    LoadLocal(byRefLocal, method, locals);
+                    // A generic parameter may be instantiated as either a reference or a
+                    // value type. ldobj preserves both possibilities.
+                    instructions.Add(referent.IsValueType || referent is GenericParameterTypeAnalysisContext
+                        ? new CilInstruction(CilOpCodes.Ldobj, referent.ToTypeSignature().ToTypeDefOrRef())
+                        : new CilInstruction(CilOpCodes.Ldind_Ref));
                     break;
                 }
-                instructions.Add(CilOpCodes.Ldstr, Diagnostic("Unmanaged memory load: " + operand));
-                instructions.Add(CilOpCodes.Call, writeLine);
-                if (expectedType is { } knownExpectedType)
-                    PushDefaultOf(knownExpectedType, method);
-                else
-                {
-                    instructions.Add(CilOpCodes.Ldc_I4_0);
-                    instructions.Add(CilOpCodes.Conv_I);
-                }
+
+                LoadNativeMemoryAddress(memory, method, locals, writeLine);
+                EmitNativeMemoryLoad(expectedType, memoryAccessSize,
+                    4, method);
                 break;
             case RuntimeMethodInfoAnalysisContext runtimeMethod:
                 // A delegate constructor takes its target as a native pointer, which is exactly ldftn.
@@ -3202,7 +3208,9 @@ public static class IlGenerator
                 instruction is not { OpCode: OpCode.Move, Operands: [LocalVariable, MemoryOperand] }))
             return null;
 
-        var widths = definitions.Select(instruction => instruction.OperandWidth).Distinct().ToArray();
+        var widths = definitions.Select(instruction => instruction.OperandWidth
+            ?? (instruction.MemoryAccessSize is 4 or 8 ? instruction.MemoryAccessSize.Value * 8 : null))
+            .Distinct().ToArray();
         if (widths.Length > 1)
             return null;
 
@@ -3443,6 +3451,173 @@ public static class IlGenerator
             && getter.ReturnType.FullName == "System.Int32"
                 ? getter
                 : null;
+    }
+
+    private static void LoadNativeMemoryAddress(MemoryOperand memory, MethodDefinition method,
+        Dictionary<LocalVariable, CilLocalVariable> locals, IMethodDescriptor writeLine)
+    {
+        var instructions = method.CilMethodBody!.Instructions;
+
+        if (memory.Base != null)
+        {
+            LoadOperand(memory.Base, method, locals, writeLine);
+            instructions.Add(CilOpCodes.Conv_U);
+        }
+        else
+        {
+            instructions.Add(CilOpCodes.Ldc_I4_0);
+            instructions.Add(CilOpCodes.Conv_U);
+        }
+
+        if (memory.Index != null)
+        {
+            LoadOperand(memory.Index, method, locals, writeLine);
+            instructions.Add(CilOpCodes.Conv_U);
+            if (memory.Scale > 1)
+            {
+                instructions.Add(CilOpCodes.Ldc_I4, memory.Scale);
+                instructions.Add(CilOpCodes.Mul);
+            }
+            instructions.Add(CilOpCodes.Add);
+        }
+
+        if (memory.Addend != 0)
+        {
+            if (memory.Addend is >= int.MinValue and <= int.MaxValue)
+                instructions.Add(CilOpCodes.Ldc_I4, (int)memory.Addend);
+            else
+                instructions.Add(CilOpCodes.Ldc_I8, memory.Addend);
+            instructions.Add(CilOpCodes.Conv_U);
+            instructions.Add(CilOpCodes.Add);
+        }
+    }
+
+    private static void EmitNativeMemoryLoad(TypeAnalysisContext? expectedType, int? memoryAccessSize,
+        int pointerSizeBytes, MethodDefinition method)
+    {
+        var instructions = method.CilMethodBody!.Instructions;
+        if (expectedType is ByRefTypeAnalysisContext byRef)
+            expectedType = byRef.ElementType;
+
+        if (expectedType != null)
+        {
+            // Native pointers are loaded as native integers, not object references.
+            if (expectedType is PointerTypeAnalysisContext
+                || expectedType.FullName is "System.IntPtr" or "System.UIntPtr")
+            {
+                instructions.Add(CilOpCodes.Ldind_I);
+                return;
+            }
+
+            // LDRB/LDRH (and the narrow intermediate loads used by LDRSB/LDRSH)
+            // must read only the native access width even when the managed result is Int32.
+            var expectedWidth = PrimitiveStorageWidth(expectedType.FullName, pointerSizeBytes);
+            if (memoryAccessSize is int accessWidth && accessWidth is 1 or 2
+                && (expectedWidth == null || expectedWidth.Value > accessWidth))
+            {
+                instructions.Add(accessWidth == 1 ? CilOpCodes.Ldind_U1 : CilOpCodes.Ldind_U2);
+                return;
+            }
+
+            if (expectedType.IsValueType || expectedType is GenericParameterTypeAnalysisContext)
+                instructions.Add(CilOpCodes.Ldobj, expectedType.ToTypeSignature().ToTypeDefOrRef());
+            else
+                instructions.Add(CilOpCodes.Ldind_Ref);
+            return;
+        }
+
+        // Width is supplied by the native load instruction. Signed LDRSB/LDRSH are
+        // followed by an explicit ISIL Convert; their intermediate load is raw-width.
+        switch (memoryAccessSize)
+        {
+            case 1: instructions.Add(CilOpCodes.Ldind_U1); break;
+            case 2: instructions.Add(CilOpCodes.Ldind_U2); break;
+            case 4: instructions.Add(CilOpCodes.Ldind_I4); break;
+            case 8: instructions.Add(CilOpCodes.Ldind_I8); break;
+            default: instructions.Add(CilOpCodes.Ldind_I); break;
+        }
+    }
+
+    private static int? PrimitiveStorageWidth(string? typeName, int pointerSizeBytes) => typeName switch
+    {
+        "System.Boolean" or "System.Byte" or "System.SByte" => 1,
+        "System.Char" or "System.Int16" or "System.UInt16" => 2,
+        "System.Int32" or "System.UInt32" or "System.Single" => 4,
+        "System.Int64" or "System.UInt64" or "System.Double" => 8,
+        "System.IntPtr" or "System.UIntPtr" => pointerSizeBytes,
+        _ => null
+    };
+
+    private static bool IsPrimitiveStorageType(string? typeName) => typeName is
+        "System.Boolean" or "System.Byte" or "System.SByte" or "System.Char"
+        or "System.Int16" or "System.UInt16" or "System.Int32" or "System.UInt32"
+        or "System.Int64" or "System.UInt64" or "System.Single" or "System.Double"
+        or "System.IntPtr" or "System.UIntPtr";
+
+    private static void EmitNativeMemoryStore(MemoryOperand destination, IOperand value,
+        int? memoryAccessSize, int pointerSizeBytes, MethodDefinition method,
+        Dictionary<LocalVariable, CilLocalVariable> locals, IMethodDescriptor writeLine)
+    {
+        var instructions = method.CilMethodBody!.Instructions;
+        var valueType = OperandType(value);
+        if (valueType?.IsEnumType == true)
+            valueType = valueType.EnumUnderlyingType;
+
+        var typeName = valueType?.FullName;
+        var width = memoryAccessSize ?? PrimitiveStorageWidth(typeName, pointerSizeBytes);
+
+        LoadNativeMemoryAddress(destination, method, locals, writeLine);
+        LoadOperand(value, method, locals, writeLine, valueType);
+
+        if (valueType is GenericParameterTypeAnalysisContext)
+        {
+            instructions.Add(CilOpCodes.Stobj, valueType.ToTypeSignature().ToTypeDefOrRef());
+            return;
+        }
+
+        if (valueType is { IsValueType: true } && !IsPrimitiveStorageType(typeName)
+            && valueType is not PointerTypeAnalysisContext)
+        {
+            instructions.Add(CilOpCodes.Stobj, valueType.ToTypeSignature().ToTypeDefOrRef());
+            return;
+        }
+
+        if (valueType is { IsValueType: false }
+            && valueType is not GenericParameterTypeAnalysisContext
+            && valueType is not PointerTypeAnalysisContext)
+        {
+            instructions.Add(CilOpCodes.Stind_Ref);
+            return;
+        }
+
+        if (valueType is PointerTypeAnalysisContext)
+        {
+            instructions.Add(CilOpCodes.Stind_I);
+            return;
+        }
+
+        switch (typeName)
+        {
+            case "System.Single": instructions.Add(CilOpCodes.Stind_R4); return;
+            case "System.Double": instructions.Add(CilOpCodes.Stind_R8); return;
+            case "System.IntPtr":
+            case "System.UIntPtr": instructions.Add(CilOpCodes.Stind_I); return;
+        }
+
+        switch (width)
+        {
+            case 1: instructions.Add(CilOpCodes.Stind_I1); break;
+            case 2: instructions.Add(CilOpCodes.Stind_I2); break;
+            case 4: instructions.Add(CilOpCodes.Stind_I4); break;
+            case 8: instructions.Add(CilOpCodes.Stind_I8); break;
+            default:
+                // Unknown native scalar width: preserve the write as a native-sized store
+                // rather than silently discarding the value. This remains explicitly warned.
+                instructions.Add(CilOpCodes.Stind_I);
+                instructions.Add(CilOpCodes.Ldstr, Diagnostic($"Native memory store width was inferred as pointer-sized for {destination}"));
+                instructions.Add(CilOpCodes.Call, writeLine);
+                break;
+        }
     }
 
     private static void StoreToOperand(IOperand operand, MethodDefinition method,

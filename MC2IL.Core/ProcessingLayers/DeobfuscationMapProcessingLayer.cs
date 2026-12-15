@@ -5,6 +5,7 @@ using System.Linq;
 using System.Net.Http;
 using System.Text;
 using MC2IL.Core.Api;
+using MC2IL.Core;
 using MC2IL.Core.Logging;
 using MC2IL.Core.Model.Contexts;
 
@@ -179,7 +180,9 @@ public class DeobfuscationMapProcessingLayer : MC2ILProcessingLayer
             withSlash = obfuscated[..lastDot] + "/" + obfuscated[(lastDot + 1)..];
 
         //TODO Change this to a dict at some point and recalculate between type and member names.
-        var matchingType = appContext.AllTypes.AsParallel().FirstOrDefault(t => t.FullName == obfuscated || t.FullName == withSlash);
+        var matchingType = MC2ILApi.LowMemoryMode
+            ? appContext.AllTypes.FirstOrDefault(t => t.FullName == obfuscated || t.FullName == withSlash)
+            : appContext.AllTypes.AsParallel().FirstOrDefault(t => t.FullName == obfuscated || t.FullName == withSlash);
 
         if (matchingType == null)
         {

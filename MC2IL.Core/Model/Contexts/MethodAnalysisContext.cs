@@ -71,7 +71,10 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
 
     public List<string> AnalysisWarnings = [];
 
-    public static int MaxMethodSizeBytes = 30000; // 30KB
+    // -1 means no method-size cutoff. Set a positive value only when an operator explicitly
+    // wants to cap analysis. The default must attempt large game methods instead of silently
+    // replacing them with empty bodies.
+    public static int MaxMethodSizeBytes = -1;
 
     public List<ParameterAnalysisContext> Parameters = [];
 
@@ -369,7 +372,7 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
     [MemberNotNull(nameof(ConvertedIsil))]
     public void Analyze()
     {
-        if (MaxMethodSizeBytes != -1 && RawBytes.Length > MaxMethodSizeBytes)
+        if (MaxMethodSizeBytes > 0 && RawBytes.Length > MaxMethodSizeBytes)
         {
             Logger.WarnNewline($"Method {FullName} is too big ({RawBytes.Length} bytes), skipping analysis.");
             ConvertedIsil = [];

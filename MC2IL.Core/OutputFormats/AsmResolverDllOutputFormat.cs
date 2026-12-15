@@ -25,6 +25,8 @@ public abstract class AsmResolverDllOutputFormat : MC2ILOutputFormat
     private AssemblyDefinition? MostRecentCorLib { get; set; }
     protected int TotalMethodCount;
     protected int SuccessfulMethodCount;
+    protected int StubbedMethodCount;
+    protected int FailedMethodCount;
 
     private readonly ConcurrentDictionary<ModuleDefinition, object> _stubLocks = new();
 
@@ -52,10 +54,11 @@ public abstract class AsmResolverDllOutputFormat : MC2ILOutputFormat
             Directory.CreateDirectory(outputRoot);
 
         //Convert assembly definitions to PE files
-        var peImagesToWrite = ret
-            .AsParallel()
-            .Select(a => (image: a.ManifestModule!.ToPEImage(new ManagedPEImageBuilder()), name: a.ManifestModule.Name!))
-            .ToList();
+        var peImageSelector = (AssemblyDefinition a) =>
+            (image: a.ManifestModule!.ToPEImage(new ManagedPEImageBuilder()), name: a.ManifestModule.Name!);
+        var peImagesToWrite = MC2ILApi.LowMemoryMode
+            ? ret.Select(peImageSelector).ToList()
+            : ret.AsParallel().Select(peImageSelector).ToList();
 
         Logger.VerboseNewline($"{(DateTime.Now - start).TotalMilliseconds:F1}ms", "DllOutput");
 
@@ -73,7 +76,7 @@ public abstract class AsmResolverDllOutputFormat : MC2ILOutputFormat
         Logger.VerboseNewline($"{(DateTime.Now - start).TotalMilliseconds:F1}ms", "DllOutput");
 
         if (TotalMethodCount != 0)
-            Logger.InfoNewline($"Emitted recovered IL for {SuccessfulMethodCount} / {TotalMethodCount} methods. Recovered bodies may be partial.", "DllOutput");
+            Logger.InfoNewline($"Generated CIL bodies: {SuccessfulMethodCount} / {TotalMethodCount}; empty/unavailable bodies: {StubbedMethodCount}; analysis/codegen failures: {FailedMethodCount}. Generated bodies may still be partial.", "DllOutput");
     }
 
     public virtual List<AssemblyDefinition> BuildAssemblies(ApplicationAnalysisContext context)
@@ -100,7 +103,10 @@ public abstract class AsmResolverDllOutputFormat : MC2ILOutputFormat
         start = DateTime.Now;
         Logger.Verbose("Configuring inheritance and generics...", "DllOutput");
 
-        Parallel.ForEach(context.Assemblies, AsmResolverAssemblyPopulator.ConfigureHierarchy);
+        if (MC2ILApi.LowMemoryMode)
+            MiscUtils.ExecuteSerial(context.Assemblies, AsmResolverAssemblyPopulator.ConfigureHierarchy);
+        else
+            Parallel.ForEach(context.Assemblies, AsmResolverAssemblyPopulator.ConfigureHierarchy);
 
         Logger.VerboseNewline($"{(DateTime.Now - start).TotalMilliseconds:F1}ms", "DllOutput");
 
@@ -127,7 +133,9 @@ public abstract class AsmResolverDllOutputFormat : MC2ILOutputFormat
 
         //Fill method bodies - this should always be done last
         start = DateTime.Now;
-        Logger.Verbose($"Filling method bodies (in parallel)...", "DllOutput");
+        Logger.Verbose(MC2ILApi.LowMemoryMode
+            ? "Filling method bodies sequentially (low-memory mode)..."
+            : "Filling method bodies (in parallel)...", "DllOutput");
         FillAllMethodBodies(context);
 
         Logger.VerboseNewline($"{(DateTime.Now - start).TotalMilliseconds:F1}ms", "DllOutput");
@@ -136,7 +144,7 @@ public abstract class AsmResolverDllOutputFormat : MC2ILOutputFormat
     }
 
     protected abstract void FillMethodBody(MethodDefinition methodDefinition, MethodAnalysisContext methodContext);
-    
+
     protected virtual RecoveryScope? GetRecoveryScope(ApplicationAnalysisContext context) => null;
 
     private void FillAllMethodBodies(ApplicationAnalysisContext context)
@@ -194,6 +202,15 @@ public abstract class AsmResolverDllOutputFormat : MC2ILOutputFormat
             return;
         }
 #endif
+
+        // A full-game pass includes very large methods. Do not run many such CFG/SSA/IL
+        // analyses concurrently on low-memory systems; process one method at a time.
+        if (MC2ILApi.LowMemoryMode)
+        {
+            foreach (var item in work)
+                FillOne(item);
+            return;
+        }
 
         Parallel.ForEach(Partitioner.Create(work, true), FillOne);
     }

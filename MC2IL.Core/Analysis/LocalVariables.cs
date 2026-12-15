@@ -9,7 +9,9 @@ namespace MC2IL.Core.Analysis;
 
 public static class LocalVariables
 {
-    public static int MaxTypePropagationLoopCount = 5000;
+    // A high optional ceiling protects against a non-monotonic resolver bug. Hitting it
+    // now preserves the partially resolved method instead of aborting the whole method body.
+    public static int MaxTypePropagationLoopCount = 20000;
 
     internal const long StaticFieldsOffset64 = 0xB8;
     private const long StaticFieldsOffset32 = 0x5C;
@@ -271,7 +273,10 @@ public static class LocalVariables
         while (changed)
         {
             if (MaxTypePropagationLoopCount != -1 && ++loopCount > MaxTypePropagationLoopCount)
-                throw new DecompilerException($"Type and field resolution not settling! (looped {MaxTypePropagationLoopCount} times)");
+            {
+                method.AddWarning($"Type and field resolution reached its safety ceiling ({MaxTypePropagationLoopCount} passes); emitting the method with the types resolved so far.");
+                break;
+            }
 
             changed = false;
             changed |= MetadataResolver.ResolveCallsViaMethodInfo(method, instructions);
@@ -548,7 +553,7 @@ public static class LocalVariables
                 destination.Type = booleanType;
         }
     }
-    
+
     //Handles typing of locals for ref/out params. Returns whether anything new was typed
     public static bool TypeAddressedLocals(MethodAnalysisContext method)
         => TypeAddressedLocals(method, method.ControlFlowGraph!.Instructions);
@@ -752,6 +757,9 @@ public static class LocalVariables
                 DoubleLiteral => method.AppContext.SystemTypes.SystemDoubleType,
                 Immediate when instruction.OperandWidth == 32 && destination.Type == null
                     => method.AppContext.SystemTypes.SystemInt32Type,
+                // ARM NEON D-register immediates are 64-bit bit patterns, not object refs.
+                Immediate when instruction.OperandWidth == 64 && destination.Type == null
+                    => method.AppContext.SystemTypes.SystemUInt64Type,
                 _ => destination.Type,
             };
         }

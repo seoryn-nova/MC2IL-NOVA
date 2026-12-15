@@ -37,3 +37,26 @@ mc2il_out/
 # Operating system files
 .DS_Store
 Thumbs.db
+
+# Build artifacts
+**/bin/
+**/obj/
+.vs/
+.idea/
+**/TestResults/
+
+# Local diagnostics
+*.log
+*.tmp
+*.cache
+*.user
+*.suo
+
+# Local backups
+*.bak*
+/_FFNOVA_FULL_RECOVERY_BACKUP_*/
+
+# Game binaries
+*.apk
+global-metadata.dat
+libil2cpp.so

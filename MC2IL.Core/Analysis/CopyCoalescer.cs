@@ -9,9 +9,12 @@ namespace MC2IL.Core.Analysis;
 // Merge the copies left behind by SSA destruction.
 public static class CopyCoalescer
 {
-    public static void Run(MethodAnalysisContext method) => Run(method.ControlFlowGraph!);
+    public static void Run(MethodAnalysisContext method) =>
+        Run(method.ControlFlowGraph!, method.ParameterLocals);
 
-    public static void Run(ISILControlFlowGraph cfg)
+    public static void Run(ISILControlFlowGraph cfg) => Run(cfg, null);
+
+    private static void Run(ISILControlFlowGraph cfg, List<LocalVariable>? parameterLocals)
     {
         var copies = FindSameSlotCopies(cfg);
         var escapedSlots = FindEscapedSlotGroups(cfg);
@@ -38,9 +41,16 @@ public static class CopyCoalescer
                 var a = groups.Find(group[0]);
                 var b = groups.Find(group[i]);
 
-                if (a == b || (a.Type != null && b.Type != null && !ReferenceEquals(a.Type, b.Type)))
+                if (a == b
+                    || parameterLocals?.Contains(a) == true
+                    || parameterLocals?.Contains(b) == true
+                    || (a.Type != null && b.Type != null && !ReferenceEquals(a.Type, b.Type)))
                     continue;
 
+                if (a.Register.Number == 33837117 || b.Register.Number == 33837117 || a.Register.Number == 1590983714 || b.Register.Number == 1590983714)
+                {
+                System.Console.WriteLine(string.Join("|", new object[] { "[COALESCE-TRACE]", a.Name, a.Register.Number, a.Register.Version, a.Type?.FullName ?? "<null>", a.IsThis, b.Name, b.Register.Number, b.Register.Version, b.Type?.FullName ?? "<null>", b.IsThis }));
+                }
                 groups.Union(a, b);
             }
         }
@@ -49,14 +59,15 @@ public static class CopyCoalescer
         {
             var a = groups.Find(destination);
             var b = groups.Find(source);
-
-            // different types would need a cast at every use, so do this only when the types agree, or one side is null
-            if (a.Type != null && b.Type != null && !ReferenceEquals(a.Type, b.Type))
+            var typeMismatch = a.Type != null && b.Type != null && !ReferenceEquals(a.Type, b.Type);
+            var sameGroup = a == b;
+            var parameterBlocked = parameterLocals?.Contains(a) == true || parameterLocals?.Contains(b) == true;
+            var interferenceBlocked = !typeMismatch && !sameGroup && !parameterBlocked && Interferes(interference, groups, a, b);
+            var targetSlot = destination.Register.Number == 33837117 || source.Register.Number == 33837117 || destination.Register.Number == 1590983714 || source.Register.Number == 1590983714 || a.Register.Number == 33837117 || b.Register.Number == 33837117 || a.Register.Number == 1590983714 || b.Register.Number == 1590983714;
+            if (targetSlot)
+                System.Console.WriteLine(string.Join("|", new object[] { "[COALESCE-CANDIDATE]", destination.Name, destination.Register.Number, destination.Register.Version, destination.Type?.FullName ?? "<null>", source.Name, source.Register.Number, source.Register.Version, source.Type?.FullName ?? "<null>", "REP", a.Name, a.Type?.FullName ?? "<null>", b.Name, b.Type?.FullName ?? "<null>", "typeMismatch", typeMismatch, "sameGroup", sameGroup, "parameterBlocked", parameterBlocked, "interferenceBlocked", interferenceBlocked }));
+            if (typeMismatch || sameGroup || parameterBlocked || interferenceBlocked)
                 continue;
-
-            if (a == b || Interferes(interference, groups, a, b))
-                continue;
-
             groups.Union(a, b);
         }
 

@@ -84,6 +84,7 @@ public class AsmResolverDllOutputFormatIlRecovery : AsmResolverDllOutputFormat
 
             if (methodContext.ConvertedIsil.Count == 0)
             {
+                Interlocked.Increment(ref StubbedMethodCount);
                 FillMethodBodyWithStub(methodDefinition);
             }
             else
@@ -96,6 +97,7 @@ public class AsmResolverDllOutputFormatIlRecovery : AsmResolverDllOutputFormat
         }
         catch (Exception e)
         {
+            Interlocked.Increment(ref FailedMethodCount);
             // Known analysis limitations (DecompilerException) get a one-line warning; anything
             // else is an unexpected bug and keeps its (collapsed) stack trace.
             var detail = e is DecompilerException ? e.Message : e.ToCollapsedString();
@@ -107,7 +109,7 @@ public class AsmResolverDllOutputFormatIlRecovery : AsmResolverDllOutputFormat
                 Logger.WarnNewline($"Skipping {methodContext.FullName}: {e.Message}");
             else
                 Logger.ErrorNewline($"Decompiling {methodContext.FullName} failed: {detail}");
-            
+
             methodDefinition.CilMethodBody = new();
             instructions = methodDefinition.CilMethodBody.Instructions;
 

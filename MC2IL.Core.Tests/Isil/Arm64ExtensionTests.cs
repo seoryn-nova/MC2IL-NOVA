@@ -118,7 +118,7 @@ public class Arm64ExtensionTests
         // GetIsilFromMethod normally initializes the per-thread ADRP state before lowering.
         typeof(NewArmV8InstructionSet).GetField("adrpOffsets", BindingFlags.Static | BindingFlags.NonPublic)!
             .SetValue(null, new Dictionary<string, ulong>());
-        converter.Invoke(new NewArmV8InstructionSet(), [decoded.Current, instructions, new List<ulong>(), context]);
+        converter.Invoke(new NewArmV8InstructionSet(), [decoded.Current, instructions, new List<ulong>(), context, new HashSet<ulong>()]);
         return instructions;
     }
 }

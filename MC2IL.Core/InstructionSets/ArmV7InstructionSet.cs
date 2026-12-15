@@ -16,14 +16,91 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
     private static readonly ArmV7CallingConventionResolver Convention = new();
     public override BaseCallingConventionResolver CallingConventionResolver => Convention;
 
-    public override BinarySlice GetRawBytesForMethod(MethodAnalysisContext context, bool isAttributeGenerator)
+    public override BinarySlice GetRawBytesForMethod(
+    MethodAnalysisContext context,
+    bool isAttributeGenerator)
+{
+    var traceAck =
+        context.DeclaringType?.FullName == "GCommon.UDPReliableTracking"
+        && (context.Name == "checkAckBits"
+            || context.Name == "addAckBits");
+
+    var pointer = context.UnderlyingPointer;
+    var next = context.AppContext.GetAddressOfNextFunctionStart(pointer);
+
+    var binary = context.AppContext.Binary;
+    var start = pointer & ~1UL;
+    var end = next & ~1UL;
+
+    long rawStart = -1;
+    var rawEndText = "not checked";
+
+    var startMapped =
+        binary.TryMapVirtualAddressToRaw(start, out rawStart);
+
+    var endMapped = false;
+
+    if (end != 0)
     {
-        var slice = ArmV7Utils.TryGetMethodBodyBytesFast(context.AppContext, context.UnderlyingPointer, isAttributeGenerator);
-        if (slice.Length > 0)
-            return slice;
-        var instructions = ArmV7Utils.GetArmV7MethodBodyAtVirtualAddress(context.AppContext, context.UnderlyingPointer, managed: false);
-        return new BinarySlice(instructions.SelectMany(i => i.Bytes).ToArray());
+        endMapped =
+            binary.TryMapVirtualAddressToRaw(end, out var rawEnd);
+
+        rawEndText = rawEnd.ToString();
     }
+
+    var slice = ArmV7Utils.TryGetMethodBodyBytesFast(
+        context.AppContext,
+        pointer,
+        isAttributeGenerator);
+
+    if (traceAck)
+    {
+        Console.WriteLine(
+            $"ACK_DIAG METHOD={context.Name} " +
+            $"PTR=0x{pointer:X} NEXT=0x{next:X} " +
+            $"START=0x{start:X} END=0x{end:X} " +
+            $"START_MAPPED={startMapped} " +
+            $"END_MAPPED={endMapped} " +
+            $"RAW_START={rawStart} RAW_END={rawEndText} " +
+            $"FAST_LENGTH={slice.Length}");
+    }
+
+    if (slice.Length > 0)
+    {
+        if (traceAck)
+        {
+            var decoded = ArmV7Utils.Decode(
+                context.AppContext,
+                pointer,
+                slice);
+
+            Console.WriteLine(
+                "ACK_DIAG FAST_DISASSEMBLY\n" +
+                string.Join("\n", decoded.Select(i =>
+                    $"0x{i.Address:X}: {i.Mnemonic} {i.Operand}")));
+        }
+
+        return slice;
+    }
+
+    var instructions =
+        ArmV7Utils.GetArmV7MethodBodyAtVirtualAddress(
+            context.AppContext,
+            pointer,
+            managed: false);
+
+    if (traceAck)
+    {
+        Console.WriteLine(
+            $"ACK_DIAG FALLBACK METHOD={context.Name} " +
+            $"INSTRUCTION_COUNT={instructions.Count}\n" +
+            string.Join("\n", instructions.Select(i =>
+                $"0x{i.Address:X}: {i.Mnemonic} {i.Operand}")));
+    }
+
+    return new BinarySlice(
+        instructions.SelectMany(i => i.Bytes).ToArray());
+}
 
     public override List<Instruction> GetIsilFromMethod(MethodAnalysisContext context)
         => new Lifter(context, ArmV7Utils.Decode(context.AppContext, context.UnderlyingPointer, context.RawBytes)).Lift();
@@ -160,6 +237,13 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
             var id = instruction.Id;
             IOperand? Read(int i) => i < ops.Length ? ReadOperand(ops[i], pc) : null;
             Register? Dest(int i = 0) => i < ops.Length && ops[i].Type == ArmOperandType.Register ? Reg(ops[i].Register.Name) : null;
+
+            // Handle the common NEON immediate/vector-memory forms before the scalar
+            // instruction switch. These cover Q-register zero/constant initialization and
+            // contiguous VLD1/VST1 transfers of D registers (including the VST1.64 pattern
+            // used by Player.TakeDamage).
+            if (TryLiftNeonImmediate(instruction) || TryLiftNeonStructureTransfer(instruction, Read))
+                return;
 
             switch (id)
             {
@@ -429,6 +513,151 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
             Unsupported(instruction);
         }
 
+        private bool TryLiftNeonImmediate(ArmInstruction instruction)
+        {
+            if (instruction.Id != ArmInstructionId.ARM_INS_VMOV)
+                return false;
+
+            var operands = instruction.Details.Operands;
+            if (operands.Length != 2 || operands[0].Type != ArmOperandType.Register)
+                return false;
+
+            var destinationName = operands[0].Register.Name;
+            var source = operands[1];
+            if (source.Type == ArmOperandType.Immediate
+                && instruction.Mnemonic.StartsWith("vmov.i", StringComparison.Ordinal))
+            {
+                // VMOV.I{8,16,32,64} broadcasts one scalar lane into the whole D/Q
+                // register. Represent the 128-bit Q value as its two 64-bit D halves.
+                var marker = instruction.Mnemonic.IndexOf(".i", StringComparison.Ordinal);
+                var widthText = marker >= 0 ? instruction.Mnemonic[(marker + 2)..] : string.Empty;
+                if (!int.TryParse(widthText, out var laneWidth)
+                    || laneWidth is not (8 or 16 or 32 or 64))
+                    return false;
+
+                var laneMask = laneWidth == 64 ? ulong.MaxValue : (1UL << laneWidth) - 1;
+                var lane = unchecked((ulong)source.Immediate) & laneMask;
+                ulong packed = lane;
+                for (var bit = laneWidth; bit < 64; bit += laneWidth)
+                    packed |= lane << bit;
+
+                var halves = GetNeonDRegisterIndices(destinationName);
+                if (halves == null)
+                    return false;
+
+                var value = new Immediate(unchecked((long)packed));
+                foreach (var index in halves)
+                    Move(Reg("d" + index), value).OperandWidth = 64;
+                return true;
+            }
+
+            // A Q-to-Q register copy is two independent 64-bit moves. Other VMOV
+            // forms remain on the existing scalar path until their lane semantics are known.
+            if (source.Type == ArmOperandType.Register
+                && source.Register.Name.StartsWith("q", StringComparison.Ordinal))
+            {
+                var destinationHalves = GetNeonDRegisterIndices(destinationName);
+                var sourceHalves = GetNeonDRegisterIndices(source.Register.Name);
+                if (destinationHalves == null || sourceHalves == null)
+                    return false;
+
+                for (var i = 0; i < 2; i++)
+                    Move(Reg("d" + destinationHalves[i]), Reg("d" + sourceHalves[i])).OperandWidth = 64;
+                return true;
+            }
+
+            return false;
+        }
+
+        private static int[]? GetNeonDRegisterIndices(string name)
+        {
+            if (name.Length < 2 || !int.TryParse(name.Substring(1), out var number))
+                return null;
+
+            if (name[0] == 'd' && number is >= 0 and <= 31)
+                return [number];
+
+            if (name[0] == 'q' && number is >= 0 and <= 15)
+                return [number * 2, number * 2 + 1];
+
+            return null;
+        }
+
+        private bool TryLiftNeonStructureTransfer(ArmInstruction instruction, Func<int, IOperand?> readOperand)
+        {
+            var load = instruction.Id == ArmInstructionId.ARM_INS_VLD1;
+            if (!load && instruction.Id != ArmInstructionId.ARM_INS_VST1)
+                return false;
+
+            var operands = instruction.Details.Operands;
+            if (operands.Length < 2 || operands[^1].Type != ArmOperandType.Memory)
+                return false;
+
+            // Only the contiguous whole-D-register VLD1/VST1 form is lowered here.
+            // Lane transfers and VLD2/3/4 have interleaving semantics and must not be
+            // mistaken for a simple sequence of 8-byte loads/stores.
+            var registers = new List<Register>(operands.Length - 1);
+            for (var i = 0; i < operands.Length - 1; i++)
+            {
+                if (operands[i].Type != ArmOperandType.Register || operands[i].NeonLane >= 0)
+                    return false;
+
+                var name = operands[i].Register.Name;
+                if (name.Length < 2 || name[0] != 'd'
+                    || !int.TryParse(name.Substring(1), out var number) || number is < 0 or > 31)
+                    return false;
+
+                registers.Add(Reg(name));
+            }
+
+            var memoryOperand = operands[^1].Memory;
+            var baseName = memoryOperand.Base?.Name;
+            if (baseName is null or "" or "invalid" || memoryOperand.Index != null
+                
+                || instruction.Details.WriteBack && memoryOperand.Displacement != 0)
+                return false;
+
+            var address = readOperand(operands.Length - 1);
+            if (address == null)
+                return false;
+
+            for (var i = 0; i < registers.Count; i++)
+            {
+                var target = AddMemoryDisplacement(address, i * 8);
+                if (load)
+                {
+                    var transfer = Move(registers[i], target);
+                    transfer.MemoryAccessSize = 8;
+                    transfer.OperandWidth = 64;
+                }
+                else
+                {
+                    var transfer = Add(OpCode.Move, target, registers[i]);
+                    transfer.MemoryAccessSize = 8;
+                    transfer.OperandWidth = 64;
+                }
+            }
+
+            if (instruction.Details.WriteBack)
+            {
+                var byteCount = registers.Count * 8;
+                if (baseName == "sp")
+                    Add(OpCode.ShiftStack, new Immediate(byteCount));
+                else
+                    Integer(OpCode.Add, Reg(baseName), Reg(baseName), new Immediate(byteCount));
+            }
+
+            return true;
+        }
+
+        private static IOperand AddMemoryDisplacement(IOperand address, int displacement) => address switch
+        {
+            StackOffset stack => new StackOffset(stack.Offset + displacement),
+            MemoryOperand memory => new MemoryOperand(memory.Base, memory.Index,
+                memory.Addend + displacement, memory.Scale),
+            _ => new MemoryOperand(address, addend: displacement)
+        };
+
         private bool LiftBlockTransfer(ArmInstruction instruction)
         {
             var details = instruction.Details;
@@ -524,18 +753,33 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
             }
 
             if (!load)
-                Add(OpCode.Move, address, reg).MemoryAccessSize = width;
-            else if (baseName == "pc" && address is MemoryOperand { IsConstant: true } literal
+            {
+                var store = Add(OpCode.Move, address, reg);
+                store.MemoryAccessSize = width;
+                store.OperandWidth = width <= 2 ? 32 : width * 8;
+            }
+            else if (baseName == "pc" && indexName == null && address is MemoryOperand { IsConstant: true } literal
                 && ReadConstant(literal.Addend, width, id == ArmInstructionId.ARM_INS_VLDR) is { } value)
+            {
                 Move(reg, value);
+            }
             else if (id is ArmInstructionId.ARM_INS_LDRSB or ArmInstructionId.ARM_INS_LDRSH)
             {
                 var narrow = Reg("armNarrowLoad");
-                Move(narrow, address).MemoryAccessSize = width;
+                var narrowLoad = Move(narrow, address);
+                narrowLoad.MemoryAccessSize = width;
+                narrowLoad.OperandWidth = 32;
                 Add(OpCode.Convert, reg, narrow, new NumericConversion(width == 1
                     ? NumericConversionKind.I32Extend8Signed : NumericConversionKind.I32Extend16Signed));
             }
-            else Move(reg, address).MemoryAccessSize = width;
+            else
+            {
+                var nativeLoad = Move(reg, address);
+                nativeLoad.MemoryAccessSize = width;
+                nativeLoad.OperandWidth = width <= 2 ? 32 : width * 8;
+                if (id == ArmInstructionId.ARM_INS_VLDR)
+                    nativeLoad.AddOperands([new FloatingPointPrecision(width == 8)]);
+            }
 
             if (writeback && baseName != null && (baseName != "sp" || post))
             {
@@ -555,14 +799,28 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
                 if (operand.ShiftOperation == ArmShiftOperation.Invalid) return value;
                 var shift = operand.ShiftOperation switch
                 {
-                    ArmShiftOperation.ARM_SFT_LSL => OpCode.ShiftLeft,
-                    ArmShiftOperation.ARM_SFT_LSR => OpCode.ShiftRightUnsigned,
-                    ArmShiftOperation.ARM_SFT_ASR => OpCode.ShiftRight,
+                    ArmShiftOperation.ARM_SFT_LSL or ArmShiftOperation.ARM_SFT_LSL_REG => OpCode.ShiftLeft,
+                    ArmShiftOperation.ARM_SFT_LSR or ArmShiftOperation.ARM_SFT_LSR_REG => OpCode.ShiftRightUnsigned,
+                    ArmShiftOperation.ARM_SFT_ASR or ArmShiftOperation.ARM_SFT_ASR_REG => OpCode.ShiftRight,
                     _ => (OpCode?)null
                 };
-                if (shift == null || operand.ShiftValue >= 32) return null;
+                if (shift == null) return null;
+
+                IOperand shiftAmount;
+                if (operand.ShiftOperation is ArmShiftOperation.ARM_SFT_ASR_REG or ArmShiftOperation.ARM_SFT_LSL_REG or ArmShiftOperation.ARM_SFT_LSR_REG)
+                {
+                    var shiftRegister = operand.ShiftRegister;
+                    if (shiftRegister == null) return null;
+                    shiftAmount = Reg(shiftRegister.Name);
+                }
+                else
+                {
+                    if (operand.ShiftValue < 0 || operand.ShiftValue >= 32) return null;
+                    shiftAmount = new Immediate(operand.ShiftValue);
+                }
+
                 var shifted = Reg("armShift" + _result.Count);
-                Integer(shift.Value, shifted, value, new Immediate(operand.ShiftValue));
+                Integer(shift.Value, shifted, value, shiftAmount);
                 return shifted;
             }
             if (operand.Type != ArmOperandType.Memory) return null;

@@ -88,8 +88,10 @@ internal static class TrivialConstructorRecovery
         var instructions = graph.Instructions;
         var dominators = new DominatorInfo(graph);
 
-        foreach (var (receiver, allocatedType) in allocations)
+        foreach (var allocationEntry in allocations)
         {
+            var receiver = allocationEntry.Key;
+            var allocatedType = allocationEntry.Value;
             var allocationIndex = instructions.FindIndex(instruction => instruction is
                 { OpCode: OpCode.Newobj, Operands: [LocalVariable destination, TypeAnalysisContext type] }
                 && ReferenceEquals(destination, receiver) && ReferenceEquals(type, allocatedType));
@@ -170,7 +172,7 @@ internal static class TrivialConstructorRecovery
                     stores.Clear();
                     break;
                 }
-                stores.Add((field, value, writes.Select(write => write.Instruction).ToList()));
+                stores.Add(new ValueTuple<FieldAnalysisContext, IOperand, List<Instruction>>(field, value, writes.Select(write => write.Instruction).ToList()));
             }
 
             if (stores.Count != instanceFields.Length)
@@ -180,7 +182,7 @@ internal static class TrivialConstructorRecovery
             foreach (var candidate in constructors)
                 if (TryMapArguments(candidate, stores, method, instructions, allocationIndex, dominators,
                     out var arguments, out var mappedSuppressedStores))
-                    matches.Add((candidate, arguments, mappedSuppressedStores));
+                    matches.Add(new ValueTuple<MethodAnalysisContext, IOperand[], List<Instruction>>(candidate, arguments, mappedSuppressedStores));
 
             if (matches is not [(var recoveredConstructor, var constructorArguments, var recoveredStores)])
                 continue;
@@ -272,7 +274,7 @@ internal static class TrivialConstructorRecovery
 
         static string NormalizeName(string name)
         {
-            if (name.StartsWith('<') && name.EndsWith(">k__BackingField", StringComparison.Ordinal))
+            if (name.Length > 0 && name[0] == '<' && name.EndsWith(">k__BackingField", StringComparison.Ordinal))
                 name = name.Substring(1, name.IndexOf('>') - 1);
             return new string(name.Where(char.IsLetterOrDigit).Select(char.ToLowerInvariant).ToArray());
         }

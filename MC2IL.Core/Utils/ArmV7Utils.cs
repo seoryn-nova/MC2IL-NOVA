@@ -14,7 +14,9 @@ public static class ArmV7Utils
         var binary = appContext.Binary;
         var start = virtAddress & ~1UL;
         var end = appContext.GetAddressOfNextFunctionStart(virtAddress) & ~1UL;
-        if (end <= start || (isCAGen && end - start > 50_000)
+        // Do not impose a special 50KB cap on custom-attribute generator methods.
+        // Their bodies are bounded by the next known function start just like other methods.
+        if (end <= start
             || !binary.TryMapVirtualAddressToRaw(start, out var rawStart)
             || !binary.TryMapVirtualAddressToRaw(end, out var rawEnd)
             || rawStart < 0 || rawEnd <= rawStart || rawEnd > binary.RawLength

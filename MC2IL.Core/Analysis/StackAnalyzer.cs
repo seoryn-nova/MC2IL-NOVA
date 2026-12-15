@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
@@ -13,7 +14,10 @@ public class StackAnalyzer
     private class StackState
     {
         public int Size;
-        public StackState Copy() => new() { Size = this.Size };
+        public bool IsUnknown;
+
+        public StackState Copy() => new() { Size = Size, IsUnknown = IsUnknown };
+        public static StackState Unknown() => new() { IsUnknown = true };
     }
 
     private Dictionary<Block, StackState> _inComingState = [];
@@ -21,9 +25,11 @@ public class StackAnalyzer
     private Dictionary<Instruction, StackState> _instructionState = [];
 
     /// <summary>
-    /// Max allowed count of blocks to visit (-1 for no limit).
+    /// Optional safety ceiling for stack-dataflow block processing. The default is unlimited:
+    /// the dataflow lattice only moves from unreached to a known height, then at most once to
+    /// unknown, so loops cannot cause unbounded reprocessing.
     /// </summary>
-    public static int MaxBlockVisitCount = 500000; //High enough to not be legitimately hit, but still give up if something loops infinitely.
+    public static int MaxBlockVisitCount = -1;
 
     public static void Analyze(MethodAnalysisContext method)
     {
@@ -34,70 +40,308 @@ public class StackAnalyzer
 
         analyzer._inComingState = new Dictionary<Block, StackState> { { graph.EntryBlock, new StackState() } };
 
-        analyzer.TraverseGraph(graph.EntryBlock);
+        analyzer.TraverseGraph(graph, graph.EntryBlock);
 
         // The exit block has no outgoing state if it was never reached (e.g. every path loops or
         // throws). That's fine - just skip the end-of-method stack balance check in that case.
-        if (analyzer._outGoingState.TryGetValue(graph.ExitBlock, out var outDelta) && outDelta.Size != 0)
+        if (analyzer._outGoingState.TryGetValue(graph.ExitBlock, out var outDelta))
         {
-            var outText = outDelta.Size < 0 ? "-" + (-outDelta.Size).ToString("X") : outDelta.Size.ToString("X");
-            method.AddWarning($"Method ends with non empty stack ({outText}), the output could be wrong!");
+            if (outDelta.IsUnknown)
+                method.AddWarning("Stack height diverges between control-flow paths; stack-relative offsets in affected blocks are approximate.");
+            else if (outDelta.Size != 0)
+            {
+                var outText = outDelta.Size < 0 ? "-" + (-(long)outDelta.Size).ToString("X") : outDelta.Size.ToString("X");
+                method.AddWarning($"Method ends with non empty stack ({outText}), the output could be wrong!");
+            }
         }
 
         analyzer.ResolveFrameAliases(graph);
-        analyzer.CorrectOffsets(graph);
+        analyzer.CorrectOffsets(graph, method);
         ReplaceStackWithRegisters(method);
 
         graph.RemoveNops();
         graph.RemoveEmptyBlocks();
     }
 
-    // consider mov [reg], [stack pointer]
-    // now we need to handle [reg] as if it were a stack pointer, forever.
+    // Track registers that are known to contain a stack-frame-relative address.
+    // This is a forward must-analysis: an alias survives a control-flow join only
+    // when every predecessor that has been reached agrees on the same offset.
     private void ResolveFrameAliases(ISILControlFlowGraph graph)
     {
-        var aliases = new Dictionary<string, int>();
+        var incomingAliases = new Dictionary<Block, Dictionary<string, int>>();
+        var outgoingAliases = new Dictionary<Block, Dictionary<string, int>>();
+        var pending = new Queue<Block>();
+        var queued = new HashSet<Block>();
+        var unstableBlocks = new HashSet<Block>();
+        var outputChangeCounts = new Dictionary<Block, int>();
 
-        foreach (var instruction in graph.EntryBlock.Successors.SelectMany(b => b.Instructions))
+        incomingAliases[graph.EntryBlock] = NewAliasMap();
+        Enqueue(graph.EntryBlock);
+
+        while (pending.Count > 0)
         {
-            if (instruction is { OpCode: OpCode.Move, Operands: [Register destination, Register { Name: "rsp" }] }
-                && _instructionState.TryGetValue(instruction, out var atCopy))
-                aliases[destination.Name] = atCopy.Size;
-        }
+            var block = pending.Dequeue();
+            queued.Remove(block);
 
-        if (aliases.Count == 0)
-            return;
-
-        // Following a register that gets reassigned would need flow analysis, so stop trusting it entirely
-        foreach (var instruction in graph.Instructions)
-        {
-            if (instruction is { OpCode: OpCode.Move, Operands: [Register, Register { Name: "rsp" }] })
+            if (unstableBlocks.Contains(block))
                 continue;
 
-            if (instruction.Destination is Register written)
-                aliases.Remove(written.Name);
-        }
-
-        foreach (var instruction in graph.Instructions)
-        {
-            if (!_instructionState.TryGetValue(instruction, out var state))
-                continue;
-
-            for (var i = 0; i < instruction.Operands.Count; i++)
+            Dictionary<string, int> blockInput;
+            if (ReferenceEquals(block, graph.EntryBlock))
             {
-                if (instruction.Operands[i] is not MemoryOperand { Index: null, Scale: 0, Base: Register frameBase } memory)
-                    continue;
-
-                if (!aliases.TryGetValue(frameBase.Name, out var frameOffset))
-                    continue;
-
-                instruction.SetOperand(i, new StackOffset((int)(frameOffset + memory.Addend - state.Size)));
+                blockInput = NewAliasMap();
             }
+            else
+            {
+                // Work with the predecessors whose outgoing state is already known.
+                // A later predecessor arrival re-enqueues this block and narrows the
+                // intersection before any operands are rewritten.
+                var availablePredecessors = block.Predecessors
+                    .Where(outgoingAliases.ContainsKey)
+                    .Select(predecessor => outgoingAliases[predecessor])
+                    .ToList();
+
+                if (availablePredecessors.Count == 0)
+                    continue;
+
+                blockInput = IntersectAliasStates(availablePredecessors);
+            }
+
+            incomingAliases[block] = blockInput;
+            var blockOutput = TransferFrameAliases(block, blockInput);
+
+            if (outgoingAliases.TryGetValue(block, out var previousOutput)
+                && AliasMapsEqual(previousOutput, blockOutput))
+                continue;
+
+            var changeCount = outputChangeCounts.TryGetValue(block, out var previousCount)
+                ? previousCount + 1
+                : 1;
+            outputChangeCounts[block] = changeCount;
+
+            // A block can be revisited once for each arriving predecessor plus a small
+            // allowance for loop convergence. Do not scale this guard to the entire method:
+            // a 700KB method can have many blocks but each individual merge stays local.
+            var maxOutputChanges = Math.Max(16, block.Predecessors.Count + 8);
+            if (changeCount > maxOutputChanges)
+            {
+                // A register whose frame-relative offset changes on every loop
+                // iteration is not a stable stack alias. Widen this block to no
+                // aliases rather than allowing the data-flow pass to run forever.
+                unstableBlocks.Add(block);
+                outgoingAliases[block] = NewAliasMap();
+                foreach (var successor in block.Successors)
+                    Enqueue(successor);
+                continue;
+            }
+
+            outgoingAliases[block] = blockOutput;
+            foreach (var successor in block.Successors)
+                Enqueue(successor);
+        }
+
+        // Apply the converged states in a separate pass. This avoids committing an
+        // optimistic alias while a second predecessor of a join is still unvisited.
+        foreach (var block in graph.Blocks)
+        {
+            if (unstableBlocks.Contains(block)
+                || !incomingAliases.TryGetValue(block, out var input))
+                continue;
+
+            var aliases = new Dictionary<string, int>(input, System.StringComparer.Ordinal);
+
+            foreach (var instruction in block.Instructions)
+            {
+                if (_instructionState.TryGetValue(instruction, out var state))
+                {
+                    if (!state.IsUnknown)
+                    for (var i = 0; i < instruction.Operands.Count; i++)
+                    {
+                        if (instruction.Operands[i] is not MemoryOperand
+                            {
+                                Index: null,
+                                Scale: 0,
+                                Base: Register frameBase
+                            } memory
+                            || !aliases.TryGetValue(frameBase.Name, out var baseOffset))
+                            continue;
+
+                        var resolved = (long)baseOffset + memory.Addend - state.Size;
+                        if (resolved >= int.MinValue && resolved <= int.MaxValue)
+                            instruction.SetOperand(i, new StackOffset((int)resolved));
+                    }
+                }
+
+                TransferFrameAliasInstruction(instruction, aliases);
+            }
+        }
+
+        void Enqueue(Block block)
+        {
+            if (queued.Add(block))
+                pending.Enqueue(block);
         }
     }
 
-    private void CorrectOffsets(ISILControlFlowGraph graph)
+    private Dictionary<string, int> TransferFrameAliases(
+        Block block,
+        Dictionary<string, int> incoming)
     {
+        var aliases = new Dictionary<string, int>(incoming, System.StringComparer.Ordinal);
+
+        foreach (var instruction in block.Instructions)
+            TransferFrameAliasInstruction(instruction, aliases);
+
+        return aliases;
+    }
+
+    private void TransferFrameAliasInstruction(
+        Instruction instruction,
+        Dictionary<string, int> aliases)
+    {
+        int? stackSize = _instructionState.TryGetValue(instruction, out var state) && !state.IsUnknown
+            ? state.Size
+            : null;
+
+        if (TryResolveFrameAlias(instruction, aliases, stackSize,
+                out var destinationName, out var destinationOffset))
+        {
+            aliases[destinationName] = destinationOffset;
+        }
+        else if (instruction.Destination is Register written)
+        {
+            aliases.Remove(written.Name);
+        }
+
+        // ARM AAPCS permits a call to overwrite r0-r3, r12/ip and lr. Do not
+        // carry a derived stack pointer in one of those registers across a call.
+        if (instruction.OpCode is OpCode.Call or OpCode.CallVoid or OpCode.IndirectCall)
+        {
+            aliases.Remove("r0");
+            aliases.Remove("r1");
+            aliases.Remove("r2");
+            aliases.Remove("r3");
+            aliases.Remove("r12");
+            aliases.Remove("ip");
+            aliases.Remove("lr");
+        }
+
+        if (instruction.ImplicitDefinition is { } implicitDefinition)
+            aliases.Remove(implicitDefinition.Name);
+    }
+
+    private static Dictionary<string, int> IntersectAliasStates(
+        IReadOnlyList<Dictionary<string, int>> states)
+    {
+        var result = new Dictionary<string, int>(states[0], System.StringComparer.Ordinal);
+
+        for (var stateIndex = 1; stateIndex < states.Count && result.Count > 0; stateIndex++)
+        {
+            var other = states[stateIndex];
+            foreach (var name in result.Keys.ToArray())
+                if (!other.TryGetValue(name, out var offset) || result[name] != offset)
+                    result.Remove(name);
+        }
+
+        return result;
+    }
+
+    private static bool AliasMapsEqual(
+        IReadOnlyDictionary<string, int> left,
+        IReadOnlyDictionary<string, int> right)
+    {
+        if (left.Count != right.Count)
+            return false;
+
+        foreach (var alias in left)
+        {
+            var name = alias.Key;
+            var offset = alias.Value;
+            if (!right.TryGetValue(name, out var otherOffset) || offset != otherOffset)
+                return false;
+        }
+
+        return true;
+    }
+
+    private static Dictionary<string, int> NewAliasMap() =>
+        new(System.StringComparer.Ordinal);
+
+    private static bool TryResolveFrameAlias(
+        Instruction instruction,
+        IReadOnlyDictionary<string, int> aliases,
+        int? stackSize,
+        out string registerName,
+        out int frameOffset)
+    {
+        registerName = string.Empty;
+        frameOffset = 0;
+
+        if (instruction.Operands.Count < 2
+            || instruction.Operands[0] is not Register destination)
+            return false;
+
+        if (instruction.OpCode == OpCode.Move)
+        {
+            if (instruction.Operands[1] is AddressOf { Target: StackOffset addressed })
+            {
+                if (stackSize == null)
+                    return false;
+                return SetFrameAlias(destination, (long)stackSize.Value + addressed.Offset,
+                    out registerName, out frameOffset);
+            }
+
+            if (instruction.Operands[1] is Register { Name: "rsp" })
+            {
+                if (stackSize == null)
+                    return false;
+                return SetFrameAlias(destination, stackSize.Value,
+                    out registerName, out frameOffset);
+            }
+
+            if (instruction.Operands[1] is Register source
+                && aliases.TryGetValue(source.Name, out var copiedOffset))
+                return SetFrameAlias(destination, copiedOffset,
+                    out registerName, out frameOffset);
+        }
+
+        if (instruction.OpCode is OpCode.Add or OpCode.Subtract
+            && instruction.Operands.Count >= 3
+            && instruction.Operands[1] is Register baseRegister
+            && instruction.Operands[2] is Immediate immediate
+            && aliases.TryGetValue(baseRegister.Name, out var baseOffset))
+        {
+            var delta = instruction.OpCode == OpCode.Add
+                ? immediate.Value
+                : -immediate.Value;
+
+            return SetFrameAlias(destination, (long)baseOffset + delta,
+                out registerName, out frameOffset);
+        }
+
+        return false;
+    }
+
+    private static bool SetFrameAlias(
+        Register destination,
+        long offset,
+        out string registerName,
+        out int frameOffset)
+    {
+        registerName = string.Empty;
+        frameOffset = 0;
+
+        if (offset < int.MinValue || offset > int.MaxValue)
+            return false;
+
+        registerName = destination.Name;
+        frameOffset = (int)offset;
+        return true;
+    }
+
+    private void CorrectOffsets(ISILControlFlowGraph graph, MethodAnalysisContext method)
+    {
+        var hasUnresolvedStackSlots = false;
         foreach (var block in graph.Blocks)
         {
             foreach (var instruction in block.Instructions)
@@ -107,6 +351,15 @@ public class StackAnalyzer
                     // Nop the shift stack instruction
                     instruction.OpCode = OpCode.Nop;
                     instruction.SetOperands();
+                    continue;
+                }
+
+                if (!_instructionState.TryGetValue(instruction, out var instructionState)
+                    || instructionState.IsUnknown)
+                {
+                    if (instruction.Operands.Any(operand => operand is StackOffset
+                        or AddressOf { Target: StackOffset }))
+                        hasUnresolvedStackSlots = true;
                     continue;
                 }
 
@@ -128,7 +381,7 @@ public class StackAnalyzer
                     {
                         // This can only be done before modifying any of the instruction operands,
                         // as doing so will make the dictionary lookup impossible.
-                        state ??= _instructionState[instruction].Size;
+                        state ??= instructionState.Size;
 
                         var actual = new StackOffset(state.Value + offset.Offset);
                         instruction.SetOperand(i, op is AddressOf ? new AddressOf(actual) : actual);
@@ -136,73 +389,117 @@ public class StackAnalyzer
                 }
             }
         }
+
+        if (hasUnresolvedStackSlots)
+            method.AddWarning("Some stack-relative operands could not be normalized because stack height was inconsistent across control-flow paths.");
     }
 
-    // Traverse the graph and calculate the stack state for each block and instruction
-    private void TraverseGraph(Block initialBlock, int initialVisitedBlockCount = 0)
+    // Compute stack height using a forward must-analysis. A join keeps a known height only
+    // when every predecessor seen so far agrees. A mismatch widens to Unknown, which is
+    // absorbing; this prevents a malformed/unbalanced loop from re-enqueuing 500,000 times.
+    private void TraverseGraph(ISILControlFlowGraph graph, Block initialBlock)
     {
-        var blockLevelState = new Stack<(Block, int)>();
-        blockLevelState.Push((initialBlock, initialVisitedBlockCount));
+        var pending = new Queue<Block>();
+        var queued = new HashSet<Block>();
+        _inComingState[initialBlock] = new StackState();
+        Enqueue(initialBlock);
+        var processed = 0;
 
-        while (blockLevelState.Count > 0)
+        while (pending.Count > 0)
         {
-            var (block, visitedBlockCount) = blockLevelState.Pop();
+            var block = pending.Dequeue();
+            queued.Remove(block);
+            var currentState = _inComingState[block].Copy();
 
-            // Copy current state
-            var incomingState = _inComingState[block];
-            var currentState = incomingState.Copy();
-
-            // Process instructions
             foreach (var instruction in block.Instructions)
             {
-                _instructionState[instruction] = currentState;
+                _instructionState[instruction] = currentState.Copy();
 
-                if (instruction.OpCode == OpCode.ShiftStack)
+                if (instruction.OpCode == OpCode.ShiftStack && !currentState.IsUnknown)
                 {
                     var offset = (int)((Immediate)instruction.Operands[0]).Value;
-                    currentState = currentState.Copy();
-                    currentState.Size += offset;
-                }
-                else if (block.Instructions[^1] == instruction && block.BlockType == BlockType.TailCall)
-                {
-                    // Tail calls clear stack
-                    currentState = currentState.Copy();
-                    currentState.Size = 0;
+                    var next = (long)currentState.Size + offset;
+                    if (next is < int.MinValue or > int.MaxValue)
+                        currentState = StackState.Unknown();
+                    else
+                        currentState.Size = (int)next;
                 }
             }
 
-            // Tail calls clear stack
+            // Tail calls clear stack, matching the native epilogue transfer semantics.
             if (block.BlockType == BlockType.TailCall)
-                currentState.Size = 0;
+                currentState = new StackState();
 
-            _outGoingState[block] = currentState;
-
-            visitedBlockCount++;
-
-            if (MaxBlockVisitCount != -1 && visitedBlockCount > MaxBlockVisitCount)
-                throw new DecompilerException($"Stack state not settling! ({visitedBlockCount} blocks already visited)");
-
-            // Visit successors
-            foreach (var successor in block.Successors)
+            if (!_outGoingState.TryGetValue(block, out var oldOutput)
+                || !StackStatesEqual(oldOutput, currentState))
             {
-                // Already visited
-                if (_inComingState.TryGetValue(successor, out var existingState))
+                _outGoingState[block] = currentState.Copy();
+                processed++;
+                if (MaxBlockVisitCount > 0 && processed > MaxBlockVisitCount)
                 {
-                    if (existingState.Size != currentState.Size)
+                    // A caller may set an explicit ceiling. Preserve the rest of the method
+                    // and mark yet-unprocessed regions unknown instead of aborting the method.
+                    while (pending.Count > 0)
                     {
-                        _inComingState[successor] = currentState.Copy();
-                        blockLevelState.Push((successor, visitedBlockCount + 1));
+                        var unresolved = pending.Dequeue();
+                        queued.Remove(unresolved);
+                        _inComingState[unresolved] = StackState.Unknown();
+                        _outGoingState[unresolved] = StackState.Unknown();
+                        foreach (var instruction in unresolved.Instructions)
+                            _instructionState[instruction] = StackState.Unknown();
                     }
+                    foreach (var successor in block.Successors)
+                    {
+                        _inComingState[successor] = StackState.Unknown();
+                        _outGoingState[successor] = StackState.Unknown();
+                        foreach (var instruction in successor.Instructions)
+                            _instructionState[instruction] = StackState.Unknown();
+                    }
+                    return;
                 }
-                else
+
+                foreach (var successor in block.Successors)
                 {
-                    // Set incoming delta and add to queue
-                    _inComingState[successor] = currentState.Copy();
-                    blockLevelState.Push((successor, visitedBlockCount + 1));
+                    var predecessorStates = successor.Predecessors
+                        .Where(_outGoingState.ContainsKey)
+                        .Select(predecessor => _outGoingState[predecessor])
+                        .ToList();
+                    if (ReferenceEquals(successor, initialBlock))
+                        predecessorStates.Add(new StackState()); // method entry is also an incoming path
+                    if (predecessorStates.Count == 0)
+                        continue;
+
+                    var incoming = MergeStackStates(predecessorStates);
+                    if (!_inComingState.TryGetValue(successor, out var previousInput)
+                        || !StackStatesEqual(previousInput, incoming))
+                    {
+                        _inComingState[successor] = incoming;
+                        Enqueue(successor);
+                    }
                 }
             }
         }
+
+        void Enqueue(Block block)
+        {
+            if (queued.Add(block))
+                pending.Enqueue(block);
+        }
     }
+
+    private static StackState MergeStackStates(IReadOnlyList<StackState> states)
+    {
+        if (states.Count == 0 || states.Any(state => state.IsUnknown))
+            return StackState.Unknown();
+
+        var height = states[0].Size;
+        return states.All(state => state.Size == height)
+            ? new StackState { Size = height }
+            : StackState.Unknown();
+    }
+
+    private static bool StackStatesEqual(StackState left, StackState right) =>
+        left.IsUnknown == right.IsUnknown && (left.IsUnknown || left.Size == right.Size);
 
     private static void ReplaceStackWithRegisters(MethodAnalysisContext method)
     {
