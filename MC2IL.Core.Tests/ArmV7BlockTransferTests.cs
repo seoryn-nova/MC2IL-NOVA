@@ -141,6 +141,56 @@ public class ArmV7BlockTransferTests
         Assert.That(code[2].MemoryAccessSize, Is.EqualTo(4));
     }
 
+    [Test]
+    public void ConsecutiveSameConditionInstructionsShareOneGuardWhenFlagsAreStable()
+    {
+        // cmp r0, #0 ; moveq r1, #1 ; addeq r2, r2, #1 ; mov r3, r4 ; bx lr
+        var code = Lift("000050E30110A003012082020430A0E11EFF2FE1");
+        var guards = code.Where(instruction => instruction.OpCode == OpCode.ConditionalJump).ToArray();
+        var fallthrough = code.Single(instruction =>
+            instruction.OpCode == OpCode.Move
+            && instruction.Operands[0] is Register { Name: "r3" });
+
+        Assert.That(guards, Has.Length.EqualTo(1));
+        Assert.That(guards[0].Operands[0], Is.SameAs(fallthrough));
+    }
+
+    [Test]
+    public void PredicationGroupEndsAfterAnInstructionThatUpdatesFlags()
+    {
+        // cmp r0, #0 ; moveq r1, #1 ; addeqs r2, r2, #1 ; moveq r3, r4 ; mov r5, r6 ; bx lr
+        var code = Lift("000050E30110A003012092020430A0010650A0E11EFF2FE1");
+        var guards = code.Where(instruction => instruction.OpCode == OpCode.ConditionalJump).ToArray();
+        var postAddPredicate = code.Single(instruction =>
+            instruction.OpCode == OpCode.Move
+            && instruction.Operands[0] is Register { Name: "r3" });
+        var unconditionalMove = code.Single(instruction =>
+            instruction.OpCode == OpCode.Move
+            && instruction.Operands[0] is Register { Name: "r5" });
+
+        Assert.That(guards, Has.Length.EqualTo(2));
+        Assert.That(guards[0].Operands[0], Is.SameAs(postAddPredicate));
+        Assert.That(guards[1].Operands[0], Is.SameAs(unconditionalMove));
+    }
+
+    [Test]
+    public void PredicationGroupStopsBeforeAnInstructionTargetedByAnInternalBranch()
+    {
+        // cmp r0, #0 ; b 0x100c ; moveq r1, #1 ; addeq r2, r2, #1 ; mov r3, r4 ; bx lr
+        var code = Lift("000050E3000000EA0110A003012082020430A0E11EFF2FE1");
+        var guards = code.Where(instruction => instruction.OpCode == OpCode.ConditionalJump).ToArray();
+        var branchTarget = code.Single(instruction =>
+            instruction.OpCode == OpCode.Add
+            && instruction.Operands[0] is Register { Name: "r2" });
+        var fallthrough = code.Single(instruction =>
+            instruction.OpCode == OpCode.Move
+            && instruction.Operands[0] is Register { Name: "r3" });
+
+        Assert.That(guards, Has.Length.EqualTo(2));
+        Assert.That(guards[0].Operands[0], Is.SameAs(branchTarget));
+        Assert.That(guards[1].Operands[0], Is.SameAs(fallthrough));
+    }
+
     private static Instruction[] Lift(string bytes, bool thumb = false)
     {
         var method = new SyntheticMethod(thumb);
