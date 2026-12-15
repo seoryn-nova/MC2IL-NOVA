@@ -216,10 +216,7 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
                     if (predicated && instructionIndex >= guardedUntilIndex)
                     {
                         guardedUntilIndex = GetPredicatedGroupEndExclusive(instructionIndex, resetAt);
-                        var guardTargetAddress = guardedUntilIndex < native.Count
-                            ? native[guardedUntilIndex].Address
-                            : instruction.Address + instruction.Bytes.Length;
-                        Branch(guardTargetAddress, Not(Condition(condition)));
+                        Branch(native[guardedUntilIndex].Address, Not(Condition(condition)));
                     }
                     LiftInstruction(instruction);
                     if (predicated) _constants.Clear();

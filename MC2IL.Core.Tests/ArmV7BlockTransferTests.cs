@@ -142,6 +142,22 @@ public class ArmV7BlockTransferTests
     }
 
     [Test]
+    public void FreeFire1622AckBitSetterGroupsItsThreeLsInstructions()
+    {
+        // Exact ARMv7 bytes for cmp r2,#31; andls r0,r2,#31; movls r2,#1;
+        // orrls r1,r1,r2,lsl r0; mov r0,r1; bx lr.
+        var code = Lift("1F0052E31F0002920120A093321081910100A0E11EFF2FE1");
+        var guards = code.Where(instruction => instruction.OpCode == OpCode.ConditionalJump).ToArray();
+        var returnValueMove = code.Single(instruction =>
+            instruction.OpCode == OpCode.Move
+            && instruction.Operands[0] is Register { Name: "r0" }
+            && instruction.Operands[1] is Register { Name: "r1" });
+
+        Assert.That(guards, Has.Length.EqualTo(1));
+        Assert.That(guards[0].Operands[0], Is.SameAs(returnValueMove));
+    }
+
+    [Test]
     public void ConsecutiveSameConditionInstructionsShareOneGuardWhenFlagsAreStable()
     {
         // cmp r0, #0 ; moveq r1, #1 ; addeq r2, r2, #1 ; mov r3, r4 ; bx lr
