@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using Gee.External.Capstone.Arm;
+using MC2IL.Core.Logging;
 using MC2IL.Core.Utils;
 
 namespace MC2IL.Core.Il2CppApiFunctions;
@@ -33,7 +34,43 @@ public class ArmV7KeyFunctionAddresses : BaseKeyFunctionAddresses
         return (unchecked((uint)operand.Immediate) & ~1U) | mode;
     }
 
-    protected override ulong GetObjectIsInstFromSystemType() => 0;
+    protected override ulong GetObjectIsInstFromSystemType()
+    {
+        Logger.Verbose("\\tTrying to use System.Type::IsInstanceOfType to find il2cpp::vm::Object::IsInst...");
+
+        var type = ReflectionCache.GetType("Type", "System");
+        var method = type?.Methods?.FirstOrDefault(m => m.Name == "IsInstanceOfType");
+
+        if (method == null || method.MethodPointer == 0)
+        {
+            Logger.VerboseNewline("Type or method not found, aborting.");
+            return 0;
+        }
+
+        Logger.Verbose($"IsInstanceOfType found at 0x{method.MethodPointer:X}...");
+        var instructions = ArmV7Utils.GetArmV7MethodBodyAtVirtualAddress(
+            _appContext, method.MethodPointer, managed: false);
+
+        // In IL2CPP this icall resolves the Type to its Il2CppClass and then returns
+        // the result of Object::IsInst. The final direct call is therefore the
+        // most stable anchor; unlike the target body, the managed wrapper remains
+        // discoverable through the metadata method pointer.
+        foreach (var instruction in instructions.AsEnumerable().Reverse())
+        {
+            if (instruction.Id is not (ArmInstructionId.ARM_INS_BL or ArmInstructionId.ARM_INS_BLX))
+                continue;
+
+            var target = GetTarget(instruction, method.MethodPointer);
+            if (target == 0)
+                continue;
+
+            Logger.VerboseNewline($"Success. IsInst found at 0x{target:X}");
+            return target;
+        }
+
+        Logger.VerboseNewline("Method does not contain a resolvable direct call. Aborting.");
+        return 0;
+    }
 
     protected override IEnumerable<ulong> FindAllThunkFunctions(ulong addr, uint maxBytesBack = 0, params ulong[] addressesToIgnore) => [];
 
