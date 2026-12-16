@@ -961,11 +961,10 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
                 // recognised, bounded veneer chain, and only accept a final address
                 // that is actually present in MethodsByAddress.
                 var currentAddress = address;
-                var visitedAddresses = new HashSet<ulong> { address };
                 for (var hop = 0; hop < 4; hop++)
                 {
                     if (!TryResolveArmLdrIpAddPcVeneer(currentAddress, out var nextAddress)
-                        || !visitedAddresses.Add(nextAddress))
+                        || nextAddress == currentAddress)
                         break;
 
                     currentAddress = nextAddress;
