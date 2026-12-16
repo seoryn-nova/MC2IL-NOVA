@@ -34,6 +34,64 @@ public class ArmV7KeyFunctionAddresses : BaseKeyFunctionAddresses
         return (unchecked((uint)operand.Immediate) & ~1U) | mode;
     }
 
+    private List<ArmInstruction> GetMethodBodyFollowingTailBranches(ulong methodVa)
+    {
+        const int maxTailBranches = 8;
+        var visited = new HashSet<ulong>();
+        var current = methodVa;
+
+        for (var hop = 0; hop < maxTailBranches; hop++)
+        {
+            if (!visited.Add(current))
+            {
+                Logger.VerboseNewline(
+                    $"Stopped IsInstanceOfType tail-branch traversal at repeated address 0x{current:X}.",
+                    "ArmV7KeyFunctionAddresses");
+                break;
+            }
+
+            var body = ArmV7Utils.GetArmV7MethodBodyAtVirtualAddress(
+                _appContext, current, managed: false);
+
+            // A one-instruction unconditional B is a tail thunk, not the method body.
+            // Follow it so wrapper methods and linker-generated branch veneers can be resolved.
+            if (body.Count != 1
+                || body[0].Id != ArmInstructionId.ARM_INS_B
+                || body[0].Details.ConditionCode != ArmConditionCode.ARM_CC_AL)
+                return body;
+
+            var target = GetTarget(body[0], current);
+            if (target == 0 || visited.Contains(target))
+            {
+                Logger.VerboseNewline(
+                    $"Stopped IsInstanceOfType tail-branch traversal at 0x{current:X}; target was invalid or repeated.",
+                    "ArmV7KeyFunctionAddresses");
+                return body;
+            }
+
+            var nextBody = ArmV7Utils.GetArmV7MethodBodyAtVirtualAddress(
+                _appContext, target, managed: false);
+            if (nextBody.Count == 0)
+            {
+                Logger.VerboseNewline(
+                    $"Stopped IsInstanceOfType tail-branch traversal at 0x{current:X}; target 0x{target:X} did not decode.",
+                    "ArmV7KeyFunctionAddresses");
+                return body;
+            }
+
+            Logger.VerboseNewline(
+                $"Following IsInstanceOfType tail branch 0x{current:X} -> 0x{target:X}.",
+                "ArmV7KeyFunctionAddresses");
+            current = target;
+        }
+
+        Logger.VerboseNewline(
+            $"IsInstanceOfType tail-branch traversal reached its {maxTailBranches}-hop limit.",
+            "ArmV7KeyFunctionAddresses");
+        return ArmV7Utils.GetArmV7MethodBodyAtVirtualAddress(
+            _appContext, current, managed: false);
+    }
+
     protected override ulong GetObjectIsInstFromSystemType()
     {
         Logger.Verbose("\tTrying to use System.Type::IsInstanceOfType to find il2cpp::vm::Object::IsInst...");
@@ -48,8 +106,7 @@ public class ArmV7KeyFunctionAddresses : BaseKeyFunctionAddresses
         }
 
         Logger.Verbose($"IsInstanceOfType found at 0x{method.MethodPointer:X}...");
-        var instructions = ArmV7Utils.GetArmV7MethodBodyAtVirtualAddress(
-            _appContext, method.MethodPointer, managed: false);
+        var instructions = GetMethodBodyFollowingTailBranches(method.MethodPointer);
 
         var instructionMode = (method.MethodPointer & 1UL) == 0 ? "ARM" : "Thumb";
         Logger.VerboseNewline(
