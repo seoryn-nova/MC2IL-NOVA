@@ -48,6 +48,10 @@ public class CommandLineArgs
     [Option("list-assemblies", HelpText = "List the assemblies in the specified game and exit without exporting.")]
     public bool ListAssemblies { get; set; }
 
+    [Option("find-method", HelpText = "Find method declarations whose name contains the supplied text, print their full recovery selectors, and exit without exporting.")]
+    public string? FindMethod { get; set; }
+
+
     [Option("output-as", HelpText = "Specify the ID of the output format you wish to use.")]
     public IEnumerable<string> OutputFormatIds { get; set; } = new List<string>();
 
