@@ -13,6 +13,8 @@ public class ArmV7NeonOperandProbeTests
 {
     private sealed class ProbeMethod : MethodAnalysisContext
     {
+        public ProbeMethod() : base(null!) { }
+
         public override ulong UnderlyingPointer => 0x1000;
     }
 
