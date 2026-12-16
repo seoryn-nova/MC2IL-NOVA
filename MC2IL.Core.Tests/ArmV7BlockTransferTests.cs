@@ -158,6 +158,71 @@ public class ArmV7BlockTransferTests
     }
 
     [Test]
+    public void FreeFire1622AckBitSetterUsesTheComplementOfTheUnsignedLsCondition()
+    {
+        // Exact Free Fire 1.62.2 addAckBits body.
+        var code = Lift("1F0052E31F0002920120A093321081910100A0E1");
+
+        var notCarry = code.Single(instruction =>
+            instruction.OpCode == OpCode.Not
+            && instruction.Operands[1] is Register { Name: "C" });
+        var lsCondition = code.Single(instruction =>
+            instruction.OpCode == OpCode.Or
+            && ReferenceEquals(instruction.Operands[1], notCarry)
+            && instruction.Operands[2] is Register { Name: "Z" });
+        var skipCondition = code.Single(instruction =>
+            instruction.OpCode == OpCode.Not
+            && ReferenceEquals(instruction.Operands[1], lsCondition));
+        var guard = code.Single(instruction => instruction.OpCode == OpCode.ConditionalJump);
+
+        // ARM LS is (!C || Z). The synthetic branch must skip the body when LS is false.
+        Assert.That(guard.Operands[1], Is.SameAs(skipCondition));
+    }
+
+    [Test]
+    public void FreeFire1622AckBitCheckerPreservesNeGuardAfterZeroComparison()
+    {
+        // Exact checkAckBits instruction sequence from AND through MOVWNE.
+        // The final NOP is a synthetic in-method successor because the real BX LR epilogue
+        // requires application return-type metadata, which this isolated lifter fixture omits.
+        var code = Lift("1F0002E20120A0E3120001E0000050E30100001300F020E3");
+
+        var guards = code.Where(instruction => instruction.OpCode == OpCode.ConditionalJump).ToArray();
+        var notZero = code.Single(instruction =>
+            instruction.OpCode == OpCode.Not
+            && instruction.Operands[1] is Register { Name: "Z" });
+        var skipCondition = code.Single(instruction =>
+            instruction.OpCode == OpCode.Not
+            && ReferenceEquals(instruction.Operands[1], notZero));
+        var successor = code.Single(instruction => instruction.OpCode == OpCode.Nop);
+
+        Assert.That(guards, Has.Length.EqualTo(1));
+        Assert.That(guards[0].Operands[0], Is.SameAs(successor));
+        Assert.That(guards[0].Operands[1], Is.SameAs(skipCondition));
+    }
+
+    [Test]
+    public void AdjacentDifferentArmConditionsStartSeparatePredicationGroups()
+    {
+        // cmp r0, #0 ; moveq r1, #1 ; addne r2, r2, #1 ; movne r3, r4 ; mov r5, r6
+        var code = Lift("000050E30110A003012082120430A0110650A0E1");
+        var guards = code.Where(instruction => instruction.OpCode == OpCode.ConditionalJump).ToArray();
+        var unconditionalMove = code.Single(instruction =>
+            instruction.OpCode == OpCode.Move
+            && instruction.Operands[0] is Register { Name: "r5" });
+
+        Assert.That(guards, Has.Length.EqualTo(2));
+
+        // The EQ group's skip target must enter the NE condition prelude, not its body.
+        var neEntry = guards[0].Operands[0] as Instruction;
+        Assert.That(neEntry, Is.Not.Null);
+        Assert.That(neEntry!.OpCode, Is.EqualTo(OpCode.Not));
+        var neEntryIndex = Array.IndexOf(code, neEntry);
+        Assert.That(Array.IndexOf(code, guards[1]), Is.GreaterThan(neEntryIndex));
+        Assert.That(guards[1].Operands[0], Is.SameAs(unconditionalMove));
+    }
+
+    [Test]
     public void ConsecutiveSameConditionInstructionsShareOneGuardWhenFlagsAreStable()
     {
         // cmp r0, #0 ; moveq r1, #1 ; addeq r2, r2, #1 ; mov r3, r4
