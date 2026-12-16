@@ -169,7 +169,7 @@ public class ArmV7BlockTransferTests
             && instruction.Operands[1] is Register { Name: "C" });
         var lsCondition = code.Single(instruction =>
             instruction.OpCode == OpCode.Or
-            && ReferenceEquals(instruction.Operands[1], notCarry)
+            && Equals(instruction.Operands[1], notCarry.Destination)
             && instruction.Operands[2] is Register { Name: "Z" });
         var skipCondition = code.Single(instruction =>
             instruction.OpCode == OpCode.Not
