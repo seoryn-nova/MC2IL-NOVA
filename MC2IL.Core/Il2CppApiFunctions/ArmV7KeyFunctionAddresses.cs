@@ -81,6 +81,18 @@ public class ArmV7KeyFunctionAddresses : BaseKeyFunctionAddresses
                     return [];
                 }
 
+                if (!_appContext.Binary.TryMapVirtualAddressToRaw(
+                        veneerTarget, out var rawVeneerTarget)
+                    || rawVeneerTarget < 0
+                    || rawVeneerTarget >= _appContext.Binary.RawLength)
+                {
+                    Logger.VerboseNewline(
+                        $"Stopped IsInstanceOfType veneer traversal at 0x{current:X}; " +
+                        $"resolved target 0x{veneerTarget:X} is not file-backed.",
+                        "ArmV7KeyFunctionAddresses");
+                    return [];
+                }
+
                 Logger.VerboseNewline(
                     $"Following IsInstanceOfType ARM veneer 0x{current:X} -> 0x{veneerTarget:X}.",
                     "ArmV7KeyFunctionAddresses");

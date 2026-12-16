@@ -20,6 +20,19 @@ public class ArmV7VeneerUtilsTests
     }
 
     [Test]
+    public void ResolvesVeneerTargetUsingArm32WrappingArithmetic()
+    {
+        // PC + offset crosses 0xFFFFFFFF; ARMv7 ADD to PC wraps to 0x00796540.
+        var bytes = Convert.FromHexString("00C09FE50CF08FE080E818FD");
+
+        var resolved = ArmV7VeneerUtils.TryResolveArmLdrIpAddPcVeneer(
+            0x03607CB4, bytes, isLittleEndian: true, out var target);
+
+        Assert.That(resolved, Is.True);
+        Assert.That(target, Is.EqualTo(0x00796540UL));
+    }
+
+    [Test]
     public void ResolvesTheSameVeneerFromBigEndianInstructionBytes()
     {
         var bytes = Convert.FromHexString("E59FC000E08FF00C01D59150");

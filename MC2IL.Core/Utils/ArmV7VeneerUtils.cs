@@ -39,13 +39,16 @@ public static class ArmV7VeneerUtils
             || ReadUInt32(bytes, 4, isLittleEndian) != AddPcPcIp)
             return false;
 
-        var targetOffset = ReadUInt32(bytes, 8, isLittleEndian);
-        var pcAfterAdd = address + 12;
-        if (targetOffset > ulong.MaxValue - pcAfterAdd)
+        // ARMv7 computes the ADD in a 32-bit register. The PC-relative
+        // addition therefore wraps modulo 2^32; using ulong here produces
+        // out-of-image addresses for veneers with a negative 32-bit offset.
+        if (address > uint.MaxValue - 12U)
             return false;
 
-        var candidate = pcAfterAdd + targetOffset;
-        if ((candidate & 3UL) != 0)
+        var targetOffset = ReadUInt32(bytes, 8, isLittleEndian);
+        var pcAfterAdd = unchecked((uint)address + 12U);
+        var candidate = unchecked(pcAfterAdd + targetOffset);
+        if ((candidate & 3U) != 0)
             return false;
 
         targetAddress = candidate;
