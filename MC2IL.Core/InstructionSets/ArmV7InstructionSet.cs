@@ -950,15 +950,73 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
 
         private void Call(ulong address)
         {
-            if (!method.AppContext.MethodsByAddress.TryGetValue(address, out var candidates)
-                && method.AppContext.MethodsByAddress.TryGetValue(address & ~1UL, out candidates))
-                address &= ~1UL;
+            if (TryGetMethodCandidates(address, out var candidates, out var matchedAddress))
+            {
+                address = matchedAddress;
+            }
+            else
+            {
+                // Some IL2CPP call sites target a short ARM branch veneer rather than
+                // the managed method pointer recorded in metadata. Resolve only a
+                // recognised, bounded veneer chain, and only accept a final address
+                // that is actually present in MethodsByAddress.
+                var currentAddress = address;
+                var visitedAddresses = new HashSet<ulong> { address };
+                for (var hop = 0; hop < 4; hop++)
+                {
+                    if (!TryResolveArmLdrIpAddPcVeneer(currentAddress, out var nextAddress)
+                        || !visitedAddresses.Add(nextAddress))
+                        break;
+
+                    currentAddress = nextAddress;
+                    if (!TryGetMethodCandidates(currentAddress, out candidates, out matchedAddress))
+                        continue;
+
+                    address = matchedAddress;
+                    break;
+                }
+            }
+
             var callee = candidates is { Count: 1 } ? candidates[0] : null;
             var call = callee?.IsVoid == true ? Add(OpCode.CallVoid, new Immediate((long)address))
                 : Add(OpCode.Call, new Immediate((long)address), Reg("r0"));
             if (callee?.IsVoid == true) call.ImplicitDefinition = Reg("r0");
             call.AddOperands(callee != null ? Convention.ResolveForCall(callee) : Convention.ResolveForUnmanaged(method.AppContext, address));
             InvalidateCall();
+        }
+
+        private bool TryGetMethodCandidates(
+            ulong requestedAddress,
+            out List<MethodAnalysisContext>? candidates,
+            out ulong matchedAddress)
+        {
+            if (method.AppContext.MethodsByAddress.TryGetValue(requestedAddress, out candidates))
+            {
+                matchedAddress = requestedAddress;
+                return true;
+            }
+
+            matchedAddress = requestedAddress & ~1UL;
+            return method.AppContext.MethodsByAddress.TryGetValue(matchedAddress, out candidates);
+        }
+
+        private bool TryResolveArmLdrIpAddPcVeneer(ulong address, out ulong targetAddress)
+        {
+            targetAddress = 0;
+            if ((address & 3UL) != 0 || address > ulong.MaxValue - 11)
+                return false;
+
+            var binary = method.AppContext.Binary;
+            if (!binary.TryMapVirtualAddressToRaw(address, out var rawStart)
+                || rawStart < 0
+                || rawStart > binary.RawLength - 12
+                || !binary.TryMapVirtualAddressToRaw(address + 11, out var rawLastByte)
+                || rawLastByte != rawStart + 11)
+                return false;
+
+            var bytes = binary.GetRawBinaryContent().Slice((int)rawStart, 12).ToArray();
+            return ArmV7VeneerUtils.TryResolveArmLdrIpAddPcVeneer(
+                address, bytes, binary.IsLittleEndian, out targetAddress);
         }
 
         private void IndirectTailBranch(IOperand target)
