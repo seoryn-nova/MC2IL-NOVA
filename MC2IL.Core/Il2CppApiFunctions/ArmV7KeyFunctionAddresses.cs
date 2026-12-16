@@ -36,7 +36,7 @@ public class ArmV7KeyFunctionAddresses : BaseKeyFunctionAddresses
 
     protected override ulong GetObjectIsInstFromSystemType()
     {
-        Logger.Verbose("\\tTrying to use System.Type::IsInstanceOfType to find il2cpp::vm::Object::IsInst...");
+        Logger.Verbose("\tTrying to use System.Type::IsInstanceOfType to find il2cpp::vm::Object::IsInst...");
 
         var type = ReflectionCache.GetType("Type", "System");
         var method = type?.Methods?.FirstOrDefault(m => m.Name == "IsInstanceOfType");
