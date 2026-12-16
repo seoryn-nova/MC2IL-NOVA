@@ -292,7 +292,8 @@ public class ArmV7BlockTransferTests
         var code = Lift("0110A00301208202");
 
         Assert.That(code.Select(instruction => instruction.OpCode),
-            Is.EqualTo(new[] { OpCode.NotImplemented }));
+            Is.EqualTo(new[] { OpCode.Not, OpCode.ConditionalJump, OpCode.Move, OpCode.NotImplemented }));
+        Assert.That(code[1].Operands[0], Is.SameAs(code[^1]));
     }
 
     [Test]
