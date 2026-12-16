@@ -215,8 +215,25 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
                         && instruction.Id != ArmInstructionId.ARM_INS_B;
                     if (predicated && instructionIndex >= guardedUntilIndex)
                     {
-                        guardedUntilIndex = GetPredicatedGroupEndExclusive(instructionIndex, resetAt);
-                        Branch(native[guardedUntilIndex].Address, Not(Condition(condition)));
+                        var groupEnd = GetPredicatedGroupEndExclusive(instructionIndex, resetAt);
+                        if (groupEnd >= native.Count)
+                        {
+                            // There is no decoded in-method instruction to receive the
+                            // false-predicate branch. Do not index past the body or silently
+                            // emit this final predicated group as unconditional code.
+                            var unsupported = Add(OpCode.NotImplemented, new StringLiteral(
+                                $"ARMv7: terminal predicated group at 0x{instruction.Address:X} has no in-method fallthrough target"));
+                            _constants.Clear();
+                            for (var groupIndex = instructionIndex; groupIndex < groupEnd; groupIndex++)
+                            {
+                                if (!_labels.ContainsKey(native[groupIndex].Address))
+                                    _labels.Add(native[groupIndex].Address, unsupported);
+                            }
+                            break;
+                        }
+
+                        guardedUntilIndex = groupEnd;
+                        Branch(native[groupEnd].Address, Not(Condition(condition)));
                     }
                     LiftInstruction(instruction);
                     if (predicated) _constants.Clear();
