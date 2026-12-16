@@ -51,9 +51,9 @@ public class ArmV7KeyFunctionAddresses : BaseKeyFunctionAddresses
         var instructions = ArmV7Utils.GetArmV7MethodBodyAtVirtualAddress(
             _appContext, method.MethodPointer, managed: false);
 
+        var instructionMode = (method.MethodPointer & 1UL) == 0 ? "ARM" : "Thumb";
         Logger.VerboseNewline(
-            $"IsInstanceOfType native body decoded {instructions.Count} instruction(s); " +
-            $"mode={(method.MethodPointer & 1UL) == 0 ? "ARM" : "Thumb"}.",
+            $"IsInstanceOfType native body decoded {instructions.Count} instruction(s); mode={instructionMode}.",
             "ArmV7KeyFunctionAddresses");
         foreach (var decodedInstruction in instructions.Take(128))
         {
