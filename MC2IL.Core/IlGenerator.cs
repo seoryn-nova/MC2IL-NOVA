@@ -47,6 +47,10 @@ public static class IlGenerator
             Environment.GetEnvironmentVariable("MC2IL_DISABLE_CIL_OPTIMIZATIONS"),
             "1",
             StringComparison.Ordinal);
+        var traceCilOptimizations = string.Equals(
+            Environment.GetEnvironmentVariable("MC2IL_TRACE_CIL_OPTIMIZATIONS"),
+            "1",
+            StringComparison.Ordinal);
         var assembly = context.DeclaringType!.DeclaringAssembly;
         var module = definition.DeclaringModule!;
         var factory = module.CorLibTypeFactory;
@@ -305,11 +309,25 @@ public static class IlGenerator
 
         if (!disableCilOptimizations)
         {
+            if (traceCilOptimizations)
+                AuditCilOptimizationStage(body, context, "EARLY_EXPRESSION_AND_BRANCH_FIXUPS");
+
             CilSingleUseMathInliner.Run(body, locals);
+            if (traceCilOptimizations)
+                AuditCilOptimizationStage(body, context, "CIL_SINGLE_USE_MATH_INLINER");
+
             CilBranchCleanup.Run(body);
+            if (traceCilOptimizations)
+                AuditCilOptimizationStage(body, context, "CIL_BRANCH_CLEANUP");
+
             // The expression passes can leave their original constant stack-slot initializer unread.
             RemoveUnreadSimpleLocalStores(body);
+            if (traceCilOptimizations)
+                AuditCilOptimizationStage(body, context, "REMOVE_UNREAD_SIMPLE_LOCAL_STORES");
+
             RemoveDeadLocalAssignments(body, instructionMap, locals);
+            if (traceCilOptimizations)
+                AuditCilOptimizationStage(body, context, "REMOVE_DEAD_LOCAL_ASSIGNMENTS");
         }
 
         SetRecoveredMaxStack(body, context, disableCilOptimizations);
@@ -639,6 +657,29 @@ public static class IlGenerator
 
     private static bool IsNonThrowingFloatDivision(Instruction instruction) =>
         instruction.Destination is LocalVariable { Type.FullName: "System.Single" or "System.Double" };
+
+    private static void AuditCilOptimizationStage(
+        CilMethodBody body,
+        MethodAnalysisContext context,
+        string stage)
+    {
+        try
+        {
+            var maxStack = body.ComputeMaxStack();
+            Logger.InfoNewline(
+                $"CIL_OPT_AUDIT=PASS Stage={stage} Method={context.FullNameWithSignature} "
+                + $"RVA=0x{context.Rva:X} Instructions={body.Instructions.Count} MaxStack={maxStack}",
+                "IlGenerator");
+        }
+        catch (StackImbalanceException exception)
+        {
+            Logger.WarnNewline(
+                $"CIL_OPT_AUDIT=FAIL Stage={stage} Method={context.FullNameWithSignature} "
+                + $"RVA=0x{context.Rva:X} Instructions={body.Instructions.Count} "
+                + $"Exception={exception.Message}",
+                "IlGenerator");
+        }
+    }
 
     private static void SetRecoveredMaxStack(
         CilMethodBody body,
