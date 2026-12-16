@@ -51,6 +51,22 @@ public class ArmV7KeyFunctionAddresses : BaseKeyFunctionAddresses
         var instructions = ArmV7Utils.GetArmV7MethodBodyAtVirtualAddress(
             _appContext, method.MethodPointer, managed: false);
 
+        Logger.VerboseNewline(
+            $"IsInstanceOfType native body decoded {instructions.Count} instruction(s); " +
+            $"mode={(method.MethodPointer & 1UL) == 0 ? "ARM" : "Thumb"}.",
+            "ArmV7KeyFunctionAddresses");
+        foreach (var decodedInstruction in instructions.Take(128))
+        {
+            Logger.VerboseNewline(
+                $"IsInstanceOfType native: 0x{decodedInstruction.Address:X}: " +
+                $"{decodedInstruction.Mnemonic} {decodedInstruction.Operand}",
+                "ArmV7KeyFunctionAddresses");
+        }
+        if (instructions.Count > 128)
+            Logger.VerboseNewline(
+                $"IsInstanceOfType native: omitted {instructions.Count - 128} trailing decoded instruction(s).",
+                "ArmV7KeyFunctionAddresses");
+
         // In IL2CPP this icall resolves the Type to its Il2CppClass and then returns
         // the result of Object::IsInst. The final direct call is therefore the
         // most stable anchor; unlike the target body, the managed wrapper remains
