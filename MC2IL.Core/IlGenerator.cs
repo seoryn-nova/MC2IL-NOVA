@@ -196,33 +196,33 @@ public static class IlGenerator
 
         if (!disableCilOptimizations)
         {
-        // Keep simple temporaries out of logging calls, conditions, and returns. Run this after
-        // generating every block so a single-use value can also be traced across a call's fallthrough.
-        // Recover direct field expressions when IL2CPP kept one field value alive across
-        // a null guard and an immediate member read. Calls and writes form barriers.
-        InlineRepeatedFieldReads(graph, instructionMap, locals, body);
-        RemoveDominatedStackSlotInitializers(graph, instructionMap);
-        var inlineLocals = FindSingleUseCilLocals(body, locals);
-        foreach (var block in graph.Blocks)
-        {
-            if (block == graph.EntryBlock || block == graph.ExitBlock)
-                continue;
-
-            for (var i = 0; i < block.Instructions.Count; i++)
+            // Keep simple temporaries out of logging calls, conditions, and returns. Run this after
+            // generating every block so a single-use value can also be traced across a call's fallthrough.
+            // Recover direct field expressions when IL2CPP kept one field value alive across
+            // a null guard and an immediate member read. Calls and writes form barriers.
+            InlineRepeatedFieldReads(graph, instructionMap, locals, body);
+            RemoveDominatedStackSlotInitializers(graph, instructionMap);
+            var inlineLocals = FindSingleUseCilLocals(body, locals);
+            foreach (var block in graph.Blocks)
             {
-                InlineReferenceComparisonInputs(block, i, graph, instructionMap, inlineLocals, body);
-                // Keep the field and ldlen together so the comparison can inline the full expression.
-                InlineSingleUseArrayLengthReceiver(block, i, graph, instructionMap, inlineLocals, body);
-                InlineSingleUseFirstInput(block, i, graph, instructionMap, inlineLocals);
-                InlineSingleUseComparisonInput(block, i, graph, instructionMap, inlineLocals, body);
-                InlineSingleUseCallArguments(block, i, graph, instructionMap, inlineLocals, body);
-                if (fieldReadLocals != null)
-                    InlineSingleUseFieldReceiver(block, i, graph, fieldReadLocals, instructionMap, inlineLocals, body);
-                InlineSingleUseLogArgument(block, i, graph, instructionMap, inlineLocals);
-                InlineSingleUseBranchCondition(block, i, graph, instructionMap, inlineLocals);
-                InlineSingleUseReturnValue(block, i, graph, instructionMap, inlineLocals);
+                if (block == graph.EntryBlock || block == graph.ExitBlock)
+                    continue;
+
+                for (var i = 0; i < block.Instructions.Count; i++)
+                {
+                    InlineReferenceComparisonInputs(block, i, graph, instructionMap, inlineLocals, body);
+                    // Keep the field and ldlen together so the comparison can inline the full expression.
+                    InlineSingleUseArrayLengthReceiver(block, i, graph, instructionMap, inlineLocals, body);
+                    InlineSingleUseFirstInput(block, i, graph, instructionMap, inlineLocals);
+                    InlineSingleUseComparisonInput(block, i, graph, instructionMap, inlineLocals, body);
+                    InlineSingleUseCallArguments(block, i, graph, instructionMap, inlineLocals, body);
+                    if (fieldReadLocals != null)
+                        InlineSingleUseFieldReceiver(block, i, graph, fieldReadLocals, instructionMap, inlineLocals, body);
+                    InlineSingleUseLogArgument(block, i, graph, instructionMap, inlineLocals);
+                    InlineSingleUseBranchCondition(block, i, graph, instructionMap, inlineLocals);
+                    InlineSingleUseReturnValue(block, i, graph, instructionMap, inlineLocals);
+                }
             }
-        }
 
         }
         else
