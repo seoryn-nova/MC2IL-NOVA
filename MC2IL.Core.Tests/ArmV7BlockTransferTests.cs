@@ -285,6 +285,17 @@ public class ArmV7BlockTransferTests
     }
 
     [Test]
+    public void TerminalPredicatedGroupIsExplicitlyUnsupportedInsteadOfIndexingPastBody()
+    {
+        // moveq r1, #1 ; addeq r2, r2, #1, with no decoded in-method fallthrough.
+        // The lifter must not read native[native.Count] or emit the group unconditionally.
+        var code = Lift("0110A00301208202");
+
+        Assert.That(code.Select(instruction => instruction.OpCode),
+            Is.EqualTo(new[] { OpCode.NotImplemented }));
+    }
+
+    [Test]
     public void PredicationGroupStopsBeforeAnInstructionTargetedByAnInternalBranch()
     {
         // cmp r0, #0 ; b 0x100c ; moveq r1, #1 ; addeq r2, r2, #1 ; mov r3, r4
