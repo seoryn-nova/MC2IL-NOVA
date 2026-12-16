@@ -386,9 +386,17 @@ public static class IlGenerator
             var generated = pair.Value;
             if (source is not { OpCode: OpCode.Move, Operands: [LocalVariable destination, var value] }
                 || !locals.TryGetValue(destination, out var cilLocal)
-                || readLocals.Contains(cilLocal))
+                || readLocals.Contains(cilLocal)
+                || generated.Count == 0
+                || generated[^1] is not { OpCode: var storeOpcode, Operand: var storedLocal }
+                || storeOpcode != CilOpCodes.Stloc
+                || !ReferenceEquals(storedLocal, cilLocal))
                 continue;
 
+            // A single-use inliner can move this value onto the evaluation stack by replacing
+            // the producer's stloc and the consumer's ldloc with nops. In that case the local has
+            // no remaining reads, but the producer instructions are still live stack input. Only
+            // erase a dead assignment while its terminal store is still present.
             var pureValue = value is LocalVariable or Immediate or StringLiteral or FloatLiteral or DoubleLiteral or TypeAnalysisContext;
             var diagnosticCall = value is MemoryOperand
                 ? generated.FindLastIndex(emitted => emitted.OpCode.Code is CilCode.Call or CilCode.Callvirt)
