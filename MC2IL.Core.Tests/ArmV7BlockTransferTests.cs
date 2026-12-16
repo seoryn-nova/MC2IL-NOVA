@@ -1,5 +1,6 @@
 using System;
 using System.Linq;
+using System.Reflection;
 using Gee.External.Capstone;
 using Gee.External.Capstone.Arm;
 using MC2IL.Core.InstructionSets;
@@ -172,33 +173,53 @@ public class ArmV7BlockTransferTests
             && instruction.Operands[2] is Register { Name: "Z" });
         var skipCondition = code.Single(instruction =>
             instruction.OpCode == OpCode.Not
-            && ReferenceEquals(instruction.Operands[1], lsCondition));
+            && Equals(instruction.Operands[1], lsCondition.Destination));
         var guard = code.Single(instruction => instruction.OpCode == OpCode.ConditionalJump);
 
         // ARM LS is (!C || Z). The synthetic branch must skip the body when LS is false.
-        Assert.That(guard.Operands[1], Is.SameAs(skipCondition));
+        Assert.That(guard.Operands[1], Is.EqualTo(skipCondition.Destination));
     }
 
     [Test]
-    public void FreeFire1622AckBitCheckerPreservesNeGuardAfterZeroComparison()
+    public void FreeFire1622AckBitCheckerPreservesHiAndNeEarlyReturnGuards()
     {
-        // Exact checkAckBits instruction sequence from AND through MOVWNE.
-        // The final NOP is a synthetic in-method successor because the real BX LR epilogue
-        // requires application return-type metadata, which this isolated lifter fixture omits.
-        var code = Lift("1F0002E20120A0E3120001E0000050E30100001300F020E3");
+        // Exact 36-byte Free Fire 1.62.2 GCommon.UDPReliableTracking::checkAckBits body.
+        // Injected bool metadata lets the isolated lifter represent both BX LR returns.
+        MC2ILApi.ResetInternalState();
+        var appContext = TestGameLoader.LoadSimple2019Game();
+        var types = appContext.SystemTypes;
+        var method = new InjectedMethodAnalysisContext(
+            types.SystemObjectType,
+            "checkAckBits",
+            types.SystemBooleanType,
+            MethodAttributes.Private,
+            [types.SystemUInt32Type, types.SystemInt32Type]);
 
+        var code = Lift("0000A0E31F0052E31EFF2F811F0002E20120A0E3120001E0000050E3010000131EFF2FE1", method);
         var guards = code.Where(instruction => instruction.OpCode == OpCode.ConditionalJump).ToArray();
-        var notZero = code.Single(instruction =>
-            instruction.OpCode == OpCode.Not
-            && instruction.Operands[1] is Register { Name: "Z" });
-        var skipCondition = code.Single(instruction =>
-            instruction.OpCode == OpCode.Not
-            && ReferenceEquals(instruction.Operands[1], notZero));
-        var successor = code.Single(instruction => instruction.OpCode == OpCode.Nop);
+        var returns = code.Where(instruction => instruction.OpCode == OpCode.Return).ToArray();
 
-        Assert.That(guards, Has.Length.EqualTo(1));
-        Assert.That(guards[0].Operands[0], Is.SameAs(successor));
-        Assert.That(guards[0].Operands[1], Is.SameAs(skipCondition));
+        Assert.That(guards, Has.Length.EqualTo(2));
+        Assert.That(returns, Has.Length.EqualTo(2));
+
+        // BXHI LR exits on HI; its false path continues at the first AND instruction.
+        var firstReturnIndex = Array.IndexOf(code, returns[0]);
+        Assert.That(firstReturnIndex, Is.GreaterThanOrEqualTo(0));
+        Assert.That(guards[0].Operands[0], Is.SameAs(code[firstReturnIndex + 1]));
+
+        // MOVWNE's false path reaches the actual BX LR epilogue.
+        Assert.That(guards[1].Operands[0], Is.SameAs(returns[1]));
+
+        // NE is !Z. The branch skips that body when NE is false, so its condition is !(!Z).
+        var outerNot = code.Single(instruction =>
+            instruction.OpCode == OpCode.Not
+            && instruction.Destination is Register destination
+            && destination.Equals(guards[1].Operands[1]));
+        var innerNot = code.Single(instruction =>
+            instruction.OpCode == OpCode.Not
+            && instruction.Destination is Register destination
+            && destination.Equals(outerNot.Operands[1]));
+        Assert.That(innerNot.Operands[1], Is.EqualTo(new Register(null, "Z")));
     }
 
     [Test]
@@ -291,10 +312,13 @@ public class ArmV7BlockTransferTests
     }
 
     private static Instruction[] Lift(string bytes, bool thumb = false)
+        => Lift(bytes, new SyntheticMethod(thumb));
+
+    private static Instruction[] Lift(string bytes, MethodAnalysisContext method)
     {
-        var method = new SyntheticMethod(thumb);
         var rawBytes = Convert.FromHexString(bytes);
         method.RawBytes = new MC2IL.Core.BinarySlice(rawBytes);
+        var thumb = (method.UnderlyingPointer & 1) != 0;
         using var disassembler = CapstoneDisassembler.CreateArmDisassembler(thumb ? ArmDisassembleMode.Thumb : ArmDisassembleMode.Arm);
         disassembler.EnableInstructionDetails = true;
         var instructions = disassembler.Iterate(rawBytes, 0x1000).ToList();
