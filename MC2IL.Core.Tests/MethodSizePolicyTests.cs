@@ -16,14 +16,16 @@ public class MethodSizePolicyTests
     [TestCase(0x1000L, 64, 0, -1, "NoDecodedIsil")]
     [TestCase(0x1000L, 128, 0, 64, "SkippedByMethodSizeLimit")]
     [TestCase(0x1000L, 64, 0, 64, "NoDecodedIsil")]
+    [TestCase(0x1000L, 64, 1, 64, "UnexpectedEmptyIsilState")]
     public void EmptyIsilIsClassifiedByItsActualInputState(
         long nativePointer,
         int rawBytes,
+        int isilCount,
         int maxMethodSizeBytes,
         string expected)
     {
         Assert.That(
-            MethodRecoveryAuditReport.ClassifyMissingIsil((ulong)nativePointer, rawBytes, 0, maxMethodSizeBytes),
+            MethodRecoveryAuditReport.ClassifyMissingIsil((ulong)nativePointer, rawBytes, isilCount, maxMethodSizeBytes),
             Is.EqualTo(expected));
     }
 
