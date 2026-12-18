@@ -197,8 +197,13 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
                     && instruction.Details.Operands.LastOrDefault() is { Type: ArmOperandType.Immediate } target)
                     resetAt.Add(unchecked((uint)target.Immediate) & ~1U);
 
-            foreach (var instruction in native)
+            // Collapse adjacent instructions guarded by the same ARM condition when the
+            // condition flags remain stable. This avoids synthetic PHIs for register values
+            // that are only live on the matching predicate path.
+            var guardedUntilIndex = 0;
+            for (var instructionIndex = 0; instructionIndex < native.Count; instructionIndex++)
             {
+                var instruction = native[instructionIndex];
                 if (resetAt.Contains(instruction.Address)) _constants.Clear();
                 var start = _result.Count;
                 if (instruction.Id == ArmInstructionId.Invalid)
@@ -208,8 +213,28 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
                     var condition = instruction.Details.ConditionCode;
                     var predicated = condition is not (ArmConditionCode.ARM_CC_AL or ArmConditionCode.Invalid)
                         && instruction.Id != ArmInstructionId.ARM_INS_B;
-                    if (predicated)
-                        Branch(instruction.Address + instruction.Bytes.Length, Not(Condition(condition)));
+                    if (predicated && instructionIndex >= guardedUntilIndex)
+                    {
+                        var groupEnd = GetPredicatedGroupEndExclusive(instructionIndex, resetAt);
+                        if (groupEnd >= native.Count)
+                        {
+                            // There is no decoded in-method instruction to receive the
+                            // false-predicate branch. Do not index past the body or silently
+                            // emit this final predicated group as unconditional code.
+                            var unsupported = Add(OpCode.NotImplemented, new StringLiteral(
+                                $"ARMv7: terminal predicated group at 0x{instruction.Address:X} has no in-method fallthrough target"));
+                            _constants.Clear();
+                            for (var groupIndex = instructionIndex; groupIndex < groupEnd; groupIndex++)
+                            {
+                                if (!_labels.ContainsKey(native[groupIndex].Address))
+                                    _labels.Add(native[groupIndex].Address, unsupported);
+                            }
+                            break;
+                        }
+
+                        guardedUntilIndex = groupEnd;
+                        Branch(native[groupEnd].Address, Not(Condition(condition)));
+                    }
                     LiftInstruction(instruction);
                     if (predicated) _constants.Clear();
                 }
@@ -228,6 +253,63 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
                 }
             }
             return _result;
+        }
+
+        private int GetPredicatedGroupEndExclusive(int start, HashSet<long> branchTargets)
+        {
+            var first = native[start];
+            var condition = first.Details.ConditionCode;
+
+            // A flag-writing first instruction changes the condition observed by the next
+            // instruction, so it must retain its own one-instruction guard.
+            if (first.Details.UpdateFlags || IsControlFlowInstruction(first))
+                return start + 1;
+
+            var end = start + 1;
+            while (end < native.Count)
+            {
+                var candidate = native[end];
+                if (branchTargets.Contains(candidate.Address)
+                    || candidate.Id == ArmInstructionId.Invalid
+                    || candidate.Details.ConditionCode != condition
+                    || candidate.Details.ConditionCode is ArmConditionCode.ARM_CC_AL or ArmConditionCode.Invalid
+                    || candidate.Id == ArmInstructionId.ARM_INS_B
+                    || IsControlFlowInstruction(candidate))
+                    break;
+
+                end++;
+
+                // Include the flag writer, but do not group any instruction after it:
+                // subsequent predicates observe the newly written flags.
+                if (candidate.Details.UpdateFlags)
+                    break;
+            }
+
+            // The synthetic guard must target an instruction with a label in this method.
+            // If the run reaches the end of the decoded body, preserve the original one-instruction
+            // lowering rather than creating an unresolved grouped branch target.
+            return end < native.Count ? end : start + 1;
+        }
+
+        private static bool IsControlFlowInstruction(ArmInstruction instruction)
+        {
+            if (instruction.Id is ArmInstructionId.ARM_INS_B
+                or ArmInstructionId.ARM_INS_BL
+                or ArmInstructionId.ARM_INS_BLX
+                or ArmInstructionId.ARM_INS_BX
+                or ArmInstructionId.ARM_INS_CBZ
+                or ArmInstructionId.ARM_INS_CBNZ
+                or ArmInstructionId.ARM_INS_TBB
+                or ArmInstructionId.ARM_INS_TBH)
+                return true;
+
+            var operands = instruction.Details.Operands;
+            if (operands.FirstOrDefault() is { Type: ArmOperandType.Register, Register.Name: "pc" })
+                return true;
+
+            return (instruction.Mnemonic.StartsWith("ldm", StringComparison.Ordinal)
+                    || instruction.Mnemonic.StartsWith("pop", StringComparison.Ordinal))
+                && operands.Any(operand => operand is { Type: ArmOperandType.Register, Register.Name: "pc" });
         }
 
         private void LiftInstruction(ArmInstruction instruction)

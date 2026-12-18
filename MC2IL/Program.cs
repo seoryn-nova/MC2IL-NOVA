@@ -529,6 +529,17 @@ internal static class Program
         if (options.ListAssemblies && (options.OutputFormatIds.Any() || options.CSharpAssemblies != null || options.RecoverySelectors.Any()))
             throw new SoftException("--list-assemblies lists assemblies without exporting. Run it without --output-as, --csharp-assemblies or --recover-only.");
 
+        if (options.FindMethod is not null)
+        {
+            if (string.IsNullOrWhiteSpace(options.FindMethod))
+                throw new SoftException("--find-method requires a nonempty method name or fragment.");
+            if (options.ListAssemblies || options.OutputFormatIds.Any() || options.CSharpAssemblies != null
+                || options.RecoverySelectors.Any() || options.ProcessorsToUse.Any()
+                || options.ProcessorConfigOptions.Any() || options.WasmFrameworkFilePath != null
+                || options.StringsMinimumLength != null)
+                throw new SoftException("--find-method is a metadata lookup. Use it without output formats, processors, --list-assemblies or --recover-only.");
+        }
+
         var assemblyNames = options.CSharpAssemblies?.Split(',').Select(name => name.Trim()).ToArray();
         if (assemblyNames != null && !options.OutputFormatIds.Contains(CSharpOutputFormat.FormatId))
             throw new SoftException("--csharp-assemblies requires --output-as csharp.");
@@ -588,6 +599,7 @@ internal static class Program
         result.LowMemoryMode = options.LowMemoryMode;
         result.ReuseSingletonInstances = options.ReuseSingletonInstances;
         result.RecoverySelectors = options.RecoverySelectors.ToArray();
+        result.FindMethodName = options.FindMethod;
 
         // if(string.IsNullOrEmpty(options.OutputFormatId))      // throw new SoftException("No output format specified, so nothing to do!");
 
@@ -798,6 +810,33 @@ internal static class Program
             Logger.InfoNewline("Assemblies in the game:");
             foreach (var assembly in MC2ILApi.CurrentAppContext.Assemblies.OrderBy(assembly => assembly.Name, StringComparer.OrdinalIgnoreCase))
                 Console.WriteLine($"  {assembly.Name}");
+
+            CleanupExtractedFiles();
+            MC2ILPluginManager.CallOnFinish();
+            return 0;
+        }
+
+        if (runtimeArgs.FindMethodName is { } methodQuery)
+        {
+            var matches = MC2ILApi.CurrentAppContext.AllTypes
+                .SelectMany(type => type.Methods.Select(method => (Type: type, Method: method)))
+                .Where(match => match.Method.Name.Contains(methodQuery, StringComparison.OrdinalIgnoreCase))
+                .OrderBy(match => match.Type.FullName, StringComparer.Ordinal)
+                .ThenBy(match => match.Method.Name, StringComparer.Ordinal)
+                .ToList();
+
+            Logger.InfoNewline($"Found {matches.Count} method declarations matching '{methodQuery}'.");
+            foreach (var match in matches)
+            {
+                Console.WriteLine($"ASSEMBLY: {match.Type.DeclaringAssembly.CleanAssemblyName}");
+                Console.WriteLine($"METHOD: {match.Method.FullNameWithSignature}");
+                Console.WriteLine($"POINTER: 0x{match.Method.UnderlyingPointer:X}");
+                Console.WriteLine($"RECOVERY_SELECTOR: {match.Type.FullName}::{match.Method.Name}");
+                Console.WriteLine();
+            }
+
+            if (matches.Count == 0)
+                Logger.WarnNewline($"No method declarations matched '{methodQuery}'.");
 
             CleanupExtractedFiles();
             MC2ILPluginManager.CallOnFinish();
