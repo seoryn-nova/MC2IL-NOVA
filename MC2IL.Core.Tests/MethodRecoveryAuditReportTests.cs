@@ -51,6 +51,59 @@ public class MethodRecoveryAuditReportTests
             Is.EqualTo(expected));
     }
 
+
+    [Test]
+    public void AuditUsesFinalCilInstructionCountAfterOutputPostProcessing()
+    {
+        var sourceMethod = _context.AllTypes
+            .Where(type => type.Definition is not null)
+            .SelectMany(type => type.Methods)
+            .First(method => method.Definition is not null);
+
+        var module = new AsmResolver.DotNet.ModuleDefinition("AuditOutput.dll");
+        var type = new AsmResolver.DotNet.TypeDefinition(
+            "Tests",
+            "AuditOutput",
+            AsmResolver.DotNet.TypeAttributes.Public);
+        module.TopLevelTypes.Add(type);
+
+        var emitted = new AsmResolver.DotNet.MethodDefinition(
+            "Emitted",
+            AsmResolver.DotNet.MethodAttributes.Public | AsmResolver.DotNet.MethodAttributes.Static,
+            AsmResolver.DotNet.Signatures.MethodSignature.CreateStatic(module.CorLibTypeFactory.Void));
+        type.Methods.Add(emitted);
+
+        var body = new AsmResolver.PE.DotNet.Cil.CilMethodBody();
+        body.Instructions.Add(AsmResolver.PE.DotNet.Cil.CilOpCodes.Ldc_I4_1);
+        body.Instructions.Add(AsmResolver.PE.DotNet.Cil.CilOpCodes.Ret);
+        emitted.CilMethodBody = body;
+
+        var entries = new ConcurrentBag<MethodRecoveryAuditEntry>
+        {
+            MethodRecoveryAuditReport.Capture(
+                sourceMethod,
+                "Generated",
+                cilInstructionCount: 99,
+                emittedMethodDefinition: emitted)
+        };
+
+        var outputRoot = Path.Combine(Path.GetTempPath(), "mc2il-audit-final-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            MethodRecoveryAuditReport.Write(_context, entries, outputRoot);
+
+            using var report = JsonDocument.Parse(File.ReadAllText(Path.Combine(outputRoot, "recovery-audit.json")));
+            var method = report.RootElement.GetProperty("Methods").EnumerateArray().Single();
+            Assert.That(method.GetProperty("CilInstructionCount").GetInt32(), Is.EqualTo(2));
+            Assert.That(method.GetProperty("CilInstructionCountBeforePostProcessing").GetInt32(), Is.EqualTo(99));
+        }
+        finally
+        {
+            if (Directory.Exists(outputRoot))
+                Directory.Delete(outputRoot, recursive: true);
+        }
+    }
+
     [Test]
     public void AuditTotalsSeparateMetadataDefinitionsFromSyntheticMethods()
     {

@@ -3,6 +3,7 @@ using System.Collections.Concurrent;
 using System.IO;
 using System.Linq;
 using System.Text.Json;
+using AsmResolver.DotNet;
 using MC2IL.Core.ISIL;
 using MC2IL.Core.Model.Contexts;
 using MC2IL.Core.Utils.AsmResolver;
@@ -27,6 +28,8 @@ internal sealed class MethodRecoveryAuditEntry
     public int IsilInstructionCount { get; init; }
     public int NotImplementedInstructionCount { get; init; }
     public int CilInstructionCount { get; init; }
+    public MethodDefinition? EmittedMethodDefinition { get; init; }
+    public int FinalCilInstructionCount => EmittedMethodDefinition?.CilMethodBody?.Instructions.Count ?? CilInstructionCount;
     public string? Detail { get; init; }
     public string[] AnalysisWarnings { get; init; } = [];
 }
@@ -66,7 +69,8 @@ public static class MethodRecoveryAuditReport
         MethodAnalysisContext method,
         string status,
         int cilInstructionCount,
-        string? detail = null)
+        string? detail = null,
+        MethodDefinition? emittedMethodDefinition = null)
     {
         var isil = method.ConvertedIsil;
         var unsupportedCount = isil?.Count(instruction => instruction.OpCode == OpCode.NotImplemented) ?? 0;
@@ -84,6 +88,7 @@ public static class MethodRecoveryAuditReport
             IsilInstructionCount = isil?.Count ?? 0,
             NotImplementedInstructionCount = unsupportedCount,
             CilInstructionCount = cilInstructionCount,
+            EmittedMethodDefinition = emittedMethodDefinition,
             Detail = detail,
             AnalysisWarnings = method.AnalysisWarnings.ToArray()
         };
@@ -153,7 +158,8 @@ public static class MethodRecoveryAuditReport
         writer.WriteNumber("TotalRawMachineCodeBytes", methods.Sum(entry => (long)entry.RawMachineCodeBytes));
         writer.WriteNumber("TotalIsilInstructions", methods.Sum(entry => (long)entry.IsilInstructionCount));
         writer.WriteNumber("TotalNotImplementedInstructions", methods.Sum(entry => (long)entry.NotImplementedInstructionCount));
-        writer.WriteNumber("TotalCilInstructions", methods.Sum(entry => (long)entry.CilInstructionCount));
+        writer.WriteNumber("TotalCilInstructions", methods.Sum(entry => (long)entry.FinalCilInstructionCount));
+        writer.WriteNumber("TotalCilInstructionsBeforePostProcessing", methods.Sum(entry => (long)entry.CilInstructionCount));
         writer.WriteEndObject();
 
         writer.WritePropertyName("StatusCounts");
@@ -177,7 +183,8 @@ public static class MethodRecoveryAuditReport
             writer.WriteNumber("RawMachineCodeBytes", entry.RawMachineCodeBytes);
             writer.WriteNumber("IsilInstructionCount", entry.IsilInstructionCount);
             writer.WriteNumber("NotImplementedInstructionCount", entry.NotImplementedInstructionCount);
-            writer.WriteNumber("CilInstructionCount", entry.CilInstructionCount);
+            writer.WriteNumber("CilInstructionCount", entry.FinalCilInstructionCount);
+            writer.WriteNumber("CilInstructionCountBeforePostProcessing", entry.CilInstructionCount);
             writer.WriteString("Detail", entry.Detail);
 
             writer.WritePropertyName("AnalysisWarnings");

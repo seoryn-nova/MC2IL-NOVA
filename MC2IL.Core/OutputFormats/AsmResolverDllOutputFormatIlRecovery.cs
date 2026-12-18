@@ -67,7 +67,8 @@ public class AsmResolverDllOutputFormatIlRecovery : AsmResolverDllOutputFormat
                 methodContext,
                 "NoManagedBody",
                 0,
-                "The metadata method is not eligible for a managed CIL body."));
+                "The metadata method is not eligible for a managed CIL body.",
+                emittedMethodDefinition: methodDefinition));
             return;
         }
 
@@ -84,7 +85,8 @@ public class AsmResolverDllOutputFormatIlRecovery : AsmResolverDllOutputFormat
                 methodContext,
                 emittedGetter ? "FrameworkPropertyGetter" : "FrameworkStub",
                 methodDefinition.CilMethodBody.Instructions.Count,
-                "Framework assembly bodies are intentionally not decompiled by this output format."));
+                "Framework assembly bodies are intentionally not decompiled by this output format.",
+                emittedMethodDefinition: methodDefinition));
             return;
         }
 
@@ -102,7 +104,8 @@ public class AsmResolverDllOutputFormatIlRecovery : AsmResolverDllOutputFormat
                 methodContext,
                 "ExcludedByRecoveryScope",
                 methodDefinition.CilMethodBody.Instructions.Count,
-                "Method was intentionally excluded by --recover-only."));
+                "Method was intentionally excluded by --recover-only.",
+                emittedMethodDefinition: methodDefinition));
             return;
         }
 
@@ -135,7 +138,8 @@ public class AsmResolverDllOutputFormatIlRecovery : AsmResolverDllOutputFormat
                     methodContext,
                     status,
                     methodDefinition.CilMethodBody.Instructions.Count,
-                    detail));
+                    detail,
+                    emittedMethodDefinition: methodDefinition));
             }
             else
             {
@@ -151,7 +155,8 @@ public class AsmResolverDllOutputFormatIlRecovery : AsmResolverDllOutputFormat
                 _recoveryAuditEntries.Add(MethodRecoveryAuditReport.Capture(
                     methodContext,
                     status,
-                    methodDefinition.CilMethodBody.Instructions.Count));
+                    methodDefinition.CilMethodBody.Instructions.Count,
+                    emittedMethodDefinition: methodDefinition));
             }
 
             //WriteControlFlowGraph(methodContext, Path.Combine(Environment.CurrentDirectory, "MC2IL", "bin", "Debug", "net9.0", "mc2il_out", "cfg"));
@@ -187,7 +192,8 @@ public class AsmResolverDllOutputFormatIlRecovery : AsmResolverDllOutputFormat
                 methodContext,
                 "AnalysisOrCodegenFailed",
                 methodDefinition.CilMethodBody.Instructions.Count,
-                detail));
+                detail,
+                emittedMethodDefinition: methodDefinition));
         }
         finally
         {
