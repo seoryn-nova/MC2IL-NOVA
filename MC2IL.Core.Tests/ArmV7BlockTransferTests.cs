@@ -1,5 +1,6 @@
 using System;
 using System.Linq;
+using System.Reflection;
 using Gee.External.Capstone;
 using Gee.External.Capstone.Arm;
 using MC2IL.Core.InstructionSets;
@@ -141,12 +142,198 @@ public class ArmV7BlockTransferTests
         Assert.That(code[2].MemoryAccessSize, Is.EqualTo(4));
     }
 
-    private static Instruction[] Lift(string bytes, bool thumb = false)
+    [Test]
+    public void FreeFire1622AckBitSetterGroupsItsThreeLsInstructions()
     {
-        var method = new SyntheticMethod(thumb);
+        // Exact ARMv7 bytes through the final ACK-bit move. The return epilogue is omitted
+        // because this isolated lifter test has no application return-type metadata.
+        var code = Lift("1F0052E31F0002920120A093321081910100A0E1");
+        var guards = code.Where(instruction => instruction.OpCode == OpCode.ConditionalJump).ToArray();
+        var returnValueMove = code.Single(instruction =>
+            instruction.OpCode == OpCode.Move
+            && instruction.Operands[0] is Register { Name: "r0" }
+            && instruction.Operands[1] is Register { Name: "r1" });
+
+        Assert.That(guards, Has.Length.EqualTo(1));
+        Assert.That(guards[0].Operands[0], Is.SameAs(returnValueMove));
+    }
+
+    [Test]
+    public void FreeFire1622AckBitSetterUsesTheComplementOfTheUnsignedLsCondition()
+    {
+        // Exact Free Fire 1.62.2 addAckBits body.
+        var code = Lift("1F0052E31F0002920120A093321081910100A0E1");
+
+        var notCarry = code.Single(instruction =>
+            instruction.OpCode == OpCode.Not
+            && instruction.Operands[1] is Register { Name: "C" });
+        var lsCondition = code.Single(instruction =>
+            instruction.OpCode == OpCode.Or
+            && Equals(instruction.Operands[1], notCarry.Destination)
+            && instruction.Operands[2] is Register { Name: "Z" });
+        var skipCondition = code.Single(instruction =>
+            instruction.OpCode == OpCode.Not
+            && Equals(instruction.Operands[1], lsCondition.Destination));
+        var guard = code.Single(instruction => instruction.OpCode == OpCode.ConditionalJump);
+
+        // ARM LS is (!C || Z). The synthetic branch must skip the body when LS is false.
+        Assert.That(guard.Operands[1], Is.EqualTo(skipCondition.Destination));
+    }
+
+    [Test]
+    public void FreeFire1622AckBitCheckerPreservesHiAndNeEarlyReturnGuards()
+    {
+        // Exact 36-byte Free Fire 1.62.2 GCommon.UDPReliableTracking::checkAckBits body.
+        // Injected bool metadata lets the isolated lifter represent both BX LR returns.
+        MC2ILApi.ResetInternalState();
+        var appContext = TestGameLoader.LoadSimple2019Game();
+        var types = appContext.SystemTypes;
+        var method = new InjectedMethodAnalysisContext(
+            types.SystemObjectType,
+            "checkAckBits",
+            types.SystemBooleanType,
+            MethodAttributes.Private,
+            [types.SystemUInt32Type, types.SystemInt32Type]);
+
+        var code = Lift("0000A0E31F0052E31EFF2F811F0002E20120A0E3120001E0000050E3010000131EFF2FE1", method);
+        var guards = code.Where(instruction => instruction.OpCode == OpCode.ConditionalJump).ToArray();
+        var returns = code.Where(instruction => instruction.OpCode == OpCode.Return).ToArray();
+
+        Assert.That(guards, Has.Length.EqualTo(2));
+        Assert.That(returns, Has.Length.EqualTo(2));
+
+        // BXHI LR exits on HI; its false path continues at the first AND instruction.
+        var firstReturnIndex = Array.IndexOf(code, returns[0]);
+        Assert.That(firstReturnIndex, Is.GreaterThanOrEqualTo(0));
+        Assert.That(guards[0].Operands[0], Is.SameAs(code[firstReturnIndex + 1]));
+
+        // MOVWNE's false path reaches the actual BX LR epilogue.
+        Assert.That(guards[1].Operands[0], Is.SameAs(returns[1]));
+
+        // NE is !Z. The branch skips that body when NE is false, so its condition is !(!Z).
+        var outerNot = code.Single(instruction =>
+            instruction.OpCode == OpCode.Not
+            && instruction.Destination is Register destination
+            && destination.Equals(guards[1].Operands[1]));
+        var innerNot = code.Single(instruction =>
+            instruction.OpCode == OpCode.Not
+            && instruction.Destination is Register destination
+            && destination.Equals(outerNot.Operands[1]));
+        Assert.That(innerNot.Operands[1], Is.EqualTo(new Register(null, "Z")));
+    }
+
+    [Test]
+    public void AdjacentDifferentArmConditionsStartSeparatePredicationGroups()
+    {
+        // cmp r0, #0 ; moveq r1, #1 ; addne r2, r2, #1 ; movne r3, r4 ; mov r5, r6
+        var code = Lift("000050E30110A003012082120430A0110650A0E1");
+        var guards = code.Where(instruction => instruction.OpCode == OpCode.ConditionalJump).ToArray();
+        var unconditionalMove = code.Single(instruction =>
+            instruction.OpCode == OpCode.Move
+            && instruction.Operands[0] is Register { Name: "r5" });
+
+        Assert.That(guards, Has.Length.EqualTo(2));
+
+        // The EQ group's skip target must enter the NE condition prelude, not its body.
+        var neEntry = guards[0].Operands[0] as Instruction;
+        Assert.That(neEntry, Is.Not.Null);
+        Assert.That(neEntry!.OpCode, Is.EqualTo(OpCode.Not));
+        var neEntryIndex = Array.IndexOf(code, neEntry);
+        Assert.That(Array.IndexOf(code, guards[1]), Is.GreaterThan(neEntryIndex));
+        Assert.That(guards[1].Operands[0], Is.SameAs(unconditionalMove));
+    }
+
+    [Test]
+    public void ConsecutiveSameConditionInstructionsShareOneGuardWhenFlagsAreStable()
+    {
+        // cmp r0, #0 ; moveq r1, #1 ; addeq r2, r2, #1 ; mov r3, r4
+        var code = Lift("000050E30110A003012082020430A0E1");
+        var guards = code.Where(instruction => instruction.OpCode == OpCode.ConditionalJump).ToArray();
+        var fallthrough = code.Single(instruction =>
+            instruction.OpCode == OpCode.Move
+            && instruction.Operands[0] is Register { Name: "r3" });
+
+        Assert.That(guards, Has.Length.EqualTo(1));
+        Assert.That(guards[0].Operands[0], Is.SameAs(fallthrough));
+    }
+
+    [Test]
+    public void PredicationGroupEndsAfterAnInstructionThatUpdatesFlags()
+    {
+        // cmp r0, #0 ; moveq r1, #1 ; addeqs r2, r2, #1 ; moveq r3, r4 ; mov r5, r6
+        var code = Lift("000050E30110A003012092020430A0010650A0E1");
+        var guards = code.Where(instruction => instruction.OpCode == OpCode.ConditionalJump).ToArray();
+        var postAddPredicate = code.Single(instruction =>
+            instruction.OpCode == OpCode.Move
+            && instruction.Operands[0] is Register { Name: "r3" });
+        var unconditionalMove = code.Single(instruction =>
+            instruction.OpCode == OpCode.Move
+            && instruction.Operands[0] is Register { Name: "r5" });
+
+        Assert.That(guards, Has.Length.EqualTo(2));
+
+        // The branch target is the next native instruction's entry point. Since that
+        // instruction is predicated too, its entry begins with the condition prelude
+        // (Not) followed by its own guard, not with the Move body.
+        var postAddEntry = guards[0].Operands[0] as Instruction;
+        Assert.That(postAddEntry, Is.Not.Null);
+        Assert.That(postAddEntry!.OpCode, Is.EqualTo(OpCode.Not));
+        var postAddEntryIndex = Array.IndexOf(code, postAddEntry);
+        Assert.That(code[postAddEntryIndex + 1], Is.SameAs(guards[1]));
+        Assert.That(Array.IndexOf(code, postAddPredicate), Is.GreaterThan(Array.IndexOf(code, guards[1])));
+        Assert.That(guards[1].Operands[0], Is.SameAs(unconditionalMove));
+    }
+
+    [Test]
+    public void TerminalPredicatedGroupIsExplicitlyUnsupportedInsteadOfIndexingPastBody()
+    {
+        // moveq r1, #1 ; addeq r2, r2, #1, with no decoded in-method fallthrough.
+        // The lifter must not read native[native.Count] or emit the group unconditionally.
+        var code = Lift("0110A00301208202");
+
+        Assert.That(code.Select(instruction => instruction.OpCode),
+            Is.EqualTo(new[] { OpCode.Not, OpCode.ConditionalJump, OpCode.Move, OpCode.NotImplemented }));
+        Assert.That(code[1].Operands[0], Is.SameAs(code[^1]));
+    }
+
+    [Test]
+    public void PredicationGroupStopsBeforeAnInstructionTargetedByAnInternalBranch()
+    {
+        // cmp r0, #0 ; b 0x100c ; moveq r1, #1 ; addeq r2, r2, #1 ; mov r3, r4
+        // The raw byte slice is attached by Lift(), so the branch is resolved as internal.
+        var code = Lift("000050E3000000EA0110A003012082020430A0E1");
+        var guards = code.Where(instruction => instruction.OpCode == OpCode.ConditionalJump).ToArray();
+        var branchTarget = code.Single(instruction =>
+            instruction.OpCode == OpCode.Add
+            && instruction.Operands[0] is Register { Name: "r2" });
+        var fallthrough = code.Single(instruction =>
+            instruction.OpCode == OpCode.Move
+            && instruction.Operands[0] is Register { Name: "r3" });
+
+        Assert.That(guards, Has.Length.EqualTo(2));
+
+        // The internal branch enters the Add's predication prelude. It must not jump
+        // past the condition evaluation directly into the Add body.
+        var branchTargetEntry = guards[0].Operands[0] as Instruction;
+        Assert.That(branchTargetEntry, Is.Not.Null);
+        Assert.That(branchTargetEntry!.OpCode, Is.EqualTo(OpCode.Not));
+        var branchTargetEntryIndex = Array.IndexOf(code, branchTargetEntry);
+        Assert.That(code[branchTargetEntryIndex + 1], Is.SameAs(guards[1]));
+        Assert.That(Array.IndexOf(code, branchTarget), Is.GreaterThan(Array.IndexOf(code, guards[1])));
+        Assert.That(guards[1].Operands[0], Is.SameAs(fallthrough));
+    }
+
+    private static Instruction[] Lift(string bytes, bool thumb = false)
+        => Lift(bytes, new SyntheticMethod(thumb));
+
+    private static Instruction[] Lift(string bytes, MethodAnalysisContext method)
+    {
+        var rawBytes = Convert.FromHexString(bytes);
+        method.RawBytes = new MC2IL.Core.BinarySlice(rawBytes);
+        var thumb = (method.UnderlyingPointer & 1) != 0;
         using var disassembler = CapstoneDisassembler.CreateArmDisassembler(thumb ? ArmDisassembleMode.Thumb : ArmDisassembleMode.Arm);
         disassembler.EnableInstructionDetails = true;
-        var instructions = disassembler.Iterate(Convert.FromHexString(bytes), 0x1000).ToList();
+        var instructions = disassembler.Iterate(rawBytes, 0x1000).ToList();
         return new ArmV7InstructionSet.Lifter(method, instructions).Lift().ToArray();
     }
 }
