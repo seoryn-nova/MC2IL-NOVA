@@ -31,7 +31,7 @@ internal sealed class MethodRecoveryAuditEntry
 /// <summary>
 /// Thread-safe collector and deterministic JSON writer for a complete per-method recovery audit.
 /// </summary>
-internal static class MethodRecoveryAuditReport
+public static class MethodRecoveryAuditReport
 {
     public static string ClassifyMissingIsil(ulong nativePointer, int rawBytes, int isilCount)
     {
@@ -53,7 +53,7 @@ internal static class MethodRecoveryAuditReport
         return "Generated";
     }
 
-    public static MethodRecoveryAuditEntry Capture(
+    internal static MethodRecoveryAuditEntry Capture(
         MethodAnalysisContext method,
         string status,
         int cilInstructionCount,
@@ -78,7 +78,7 @@ internal static class MethodRecoveryAuditReport
         };
     }
 
-    public static void Write(
+    internal static void Write(
         ApplicationAnalysisContext context,
         ConcurrentBag<MethodRecoveryAuditEntry> entries,
         string outputRoot)
@@ -97,38 +97,71 @@ internal static class MethodRecoveryAuditReport
             .OrderBy(group => group.Key, StringComparer.Ordinal)
             .ToDictionary(group => group.Key, group => group.Count(), StringComparer.Ordinal);
 
-        var report = new
-        {
-            SchemaVersion = 1,
-            GeneratedAtUtc = DateTime.UtcNow,
-            Target = new
-            {
-                UnityVersion = context.UnityVersion.ToString(),
-                MetadataVersion = context.MetadataVersion,
-                InstructionSet = context.InstructionSet.GetType().FullName
-            },
-            Totals = new
-            {
-                MethodDefinitionsAudited = methods.Length,
-                MethodsWithNativePointers = methods.Count(entry => entry.NativePointer != "0x00000000"),
-                MethodsWithRawMachineCode = methods.Count(entry => entry.RawMachineCodeBytes > 0),
-                GeneratedCilBodies = methods.Count(entry =>
-                    entry.Status is "FrameworkPropertyGetter" or "Generated" or "GeneratedWithWarnings" or "GeneratedWithNotImplemented"),
-                MethodsWithNotImplementedInstructions = methods.Count(entry => entry.NotImplementedInstructionCount > 0),
-                MethodsWithAnalysisWarnings = methods.Count(entry => entry.AnalysisWarnings.Length > 0),
-                TotalRawMachineCodeBytes = methods.Sum(entry => (long)entry.RawMachineCodeBytes),
-                TotalIsilInstructions = methods.Sum(entry => (long)entry.IsilInstructionCount),
-                TotalNotImplementedInstructions = methods.Sum(entry => (long)entry.NotImplementedInstructionCount),
-                TotalCilInstructions = methods.Sum(entry => (long)entry.CilInstructionCount)
-            },
-            StatusCounts = statusCounts,
-            Methods = methods
-        };
-
         var path = Path.Combine(outputRoot, "recovery-audit.json");
-        File.WriteAllText(path, JsonSerializer.Serialize(report, new JsonSerializerOptions
+        using var stream = File.Create(path);
+        using var writer = new Utf8JsonWriter(stream, new JsonWriterOptions
         {
-            WriteIndented = true
-        }));
+            Indented = true
+        });
+
+        writer.WriteStartObject();
+        writer.WriteNumber("SchemaVersion", 1);
+        writer.WriteString("GeneratedAtUtc", DateTime.UtcNow);
+
+        writer.WritePropertyName("Target");
+        writer.WriteStartObject();
+        writer.WriteString("UnityVersion", context.UnityVersion.ToString());
+        writer.WriteNumber("MetadataVersion", context.MetadataVersion);
+        writer.WriteString("InstructionSet", context.InstructionSet.GetType().FullName);
+        writer.WriteEndObject();
+
+        writer.WritePropertyName("Totals");
+        writer.WriteStartObject();
+        writer.WriteNumber("MethodDefinitionsAudited", methods.Length);
+        writer.WriteNumber("MethodsWithNativePointers", methods.Count(entry => entry.NativePointer != "0x00000000"));
+        writer.WriteNumber("MethodsWithRawMachineCode", methods.Count(entry => entry.RawMachineCodeBytes > 0));
+        writer.WriteNumber("GeneratedCilBodies", methods.Count(entry =>
+            entry.Status is "FrameworkPropertyGetter" or "Generated" or "GeneratedWithWarnings" or "GeneratedWithNotImplemented"));
+        writer.WriteNumber("MethodsWithNotImplementedInstructions", methods.Count(entry => entry.NotImplementedInstructionCount > 0));
+        writer.WriteNumber("MethodsWithAnalysisWarnings", methods.Count(entry => entry.AnalysisWarnings.Length > 0));
+        writer.WriteNumber("TotalRawMachineCodeBytes", methods.Sum(entry => (long)entry.RawMachineCodeBytes));
+        writer.WriteNumber("TotalIsilInstructions", methods.Sum(entry => (long)entry.IsilInstructionCount));
+        writer.WriteNumber("TotalNotImplementedInstructions", methods.Sum(entry => (long)entry.NotImplementedInstructionCount));
+        writer.WriteNumber("TotalCilInstructions", methods.Sum(entry => (long)entry.CilInstructionCount));
+        writer.WriteEndObject();
+
+        writer.WritePropertyName("StatusCounts");
+        writer.WriteStartObject();
+        foreach (var (status, count) in statusCounts)
+            writer.WriteNumber(status, count);
+        writer.WriteEndObject();
+
+        writer.WritePropertyName("Methods");
+        writer.WriteStartArray();
+        foreach (var entry in methods)
+        {
+            writer.WriteStartObject();
+            writer.WriteString("Assembly", entry.Assembly);
+            writer.WriteString("Type", entry.Type);
+            writer.WriteString("Method", entry.Method);
+            writer.WriteString("Status", entry.Status);
+            writer.WriteString("NativePointer", entry.NativePointer);
+            writer.WriteNumber("RawMachineCodeBytes", entry.RawMachineCodeBytes);
+            writer.WriteNumber("IsilInstructionCount", entry.IsilInstructionCount);
+            writer.WriteNumber("NotImplementedInstructionCount", entry.NotImplementedInstructionCount);
+            writer.WriteNumber("CilInstructionCount", entry.CilInstructionCount);
+            writer.WriteString("Detail", entry.Detail);
+
+            writer.WritePropertyName("AnalysisWarnings");
+            writer.WriteStartArray();
+            foreach (var warning in entry.AnalysisWarnings)
+                writer.WriteStringValue(warning);
+            writer.WriteEndArray();
+
+            writer.WriteEndObject();
+        }
+        writer.WriteEndArray();
+        writer.WriteEndObject();
+        writer.Flush();
     }
 }
