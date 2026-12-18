@@ -5,6 +5,7 @@ using System.Linq;
 using System.Text.Json;
 using MC2IL.Core.ISIL;
 using MC2IL.Core.Model.Contexts;
+using MC2IL.Core.Utils.AsmResolver;
 
 namespace MC2IL.Core.OutputFormats;
 
@@ -72,7 +73,7 @@ public static class MethodRecoveryAuditReport
         {
             Assembly = method.DeclaringType?.DeclaringAssembly.Name ?? string.Empty,
             Type = method.DeclaringType?.FullName ?? string.Empty,
-            Method = method.FullName,
+            Method = method.FullNameWithSignature,
             Status = status,
             NativePointer = $"0x{method.UnderlyingPointer:X8}",
             RawMachineCodeBytes = method.RawBytes.Length,
@@ -97,6 +98,10 @@ public static class MethodRecoveryAuditReport
             .ThenBy(entry => entry.Method, StringComparer.Ordinal)
             .ThenBy(entry => entry.NativePointer, StringComparer.Ordinal)
             .ToArray();
+
+        var expectedMethodDefinitions = context.AllTypes
+            .Where(type => !AsmResolverAssemblyPopulator.IsTypeContextModule(type))
+            .Sum(type => type.Methods.Count);
 
         var statusCounts = methods
             .GroupBy(entry => entry.Status, StringComparer.Ordinal)
@@ -124,7 +129,10 @@ public static class MethodRecoveryAuditReport
 
         writer.WritePropertyName("Totals");
         writer.WriteStartObject();
+        writer.WriteNumber("MethodDefinitionsExpected", expectedMethodDefinitions);
         writer.WriteNumber("MethodDefinitionsAudited", methods.Length);
+        writer.WriteNumber("AuditEntriesMissing", Math.Max(0, expectedMethodDefinitions - methods.Length));
+        writer.WriteNumber("UnexpectedAuditEntries", Math.Max(0, methods.Length - expectedMethodDefinitions));
         writer.WriteNumber("MethodsWithNativePointers", methods.Count(entry => entry.NativePointer != "0x00000000"));
         writer.WriteNumber("MethodsWithRawMachineCode", methods.Count(entry => entry.RawMachineCodeBytes > 0));
         writer.WriteNumber("GeneratedCilBodies", methods.Count(entry =>
