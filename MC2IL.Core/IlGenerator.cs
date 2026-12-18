@@ -359,6 +359,21 @@ public static class IlGenerator
         Dictionary<Instruction, List<CilInstruction>> instructionMap,
         Dictionary<LocalVariable, CilLocalVariable> locals)
     {
+        // A dead assignment can only be suppressed as a whole when control enters at its
+        // first emitted instruction. If a branch targets an interior instruction (typically
+        // the terminal stloc), that instruction still consumes the incoming stack value.
+        // Preserve the assignment in that case; otherwise replacing the entire sequence with
+        // nops changes the stack effect of the branch-target path.
+        var branchTargets = body.Instructions
+            .SelectMany(instruction => instruction.Operand switch
+            {
+                CilInstructionLabel label => new[] { label.Instruction },
+                IEnumerable<ICilLabel> labels => labels.OfType<CilInstructionLabel>()
+                    .Select(label => label.Instruction),
+                _ => Enumerable.Empty<CilInstruction>()
+            })
+            .ToArray();
+
         var readLocals = new HashSet<CilLocalVariable>();
         foreach (var instruction in body.Instructions)
         {
@@ -388,6 +403,8 @@ public static class IlGenerator
                 || !locals.TryGetValue(destination, out var cilLocal)
                 || readLocals.Contains(cilLocal)
                 || generated.Count == 0
+                || generated.Skip(1).Any(candidate =>
+                    branchTargets.Any(target => ReferenceEquals(target, candidate)))
                 || generated[^1] is not { OpCode: var storeOpcode, Operand: var storedLocal }
                 || storeOpcode != CilOpCodes.Stloc
                 || !ReferenceEquals(storedLocal, cilLocal))
