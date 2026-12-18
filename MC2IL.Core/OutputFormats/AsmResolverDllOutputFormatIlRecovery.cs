@@ -120,11 +120,13 @@ public class AsmResolverDllOutputFormatIlRecovery : AsmResolverDllOutputFormat
                 var status = MethodRecoveryAuditReport.ClassifyMissingIsil(
                     methodContext.UnderlyingPointer,
                     methodContext.RawBytes.Length,
-                    methodContext.ConvertedIsil.Count);
+                    methodContext.ConvertedIsil.Count,
+                    MethodAnalysisContext.MaxMethodSizeBytes);
                 var detail = status switch
                 {
                     "NoNativePointer" => "Metadata contains no native method pointer.",
                     "ZeroRawBytes" => "A native pointer exists, but no bounded machine-code bytes were mapped.",
+                    "SkippedByMethodSizeLimit" => $"Machine-code body exceeded the configured limit of {MethodAnalysisContext.MaxMethodSizeBytes} bytes.",
                     "NoDecodedIsil" => "Machine-code bytes were available, but the instruction-set lifter returned no ISIL.",
                     _ => "ISIL output was empty for an unclassified reason."
                 };
