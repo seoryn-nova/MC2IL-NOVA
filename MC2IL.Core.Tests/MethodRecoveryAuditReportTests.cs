@@ -108,6 +108,53 @@ public class MethodRecoveryAuditReportTests
     }
 
 
+
+    [Test]
+    public void AuditCountsCilStackImbalanceWarningsSeparately()
+    {
+        var entries = new ConcurrentBag<MethodRecoveryAuditEntry>
+        {
+            new()
+            {
+                Assembly = "Test",
+                Type = "StackFailure",
+                Method = "System.Void StackFailure::Run()",
+                Status = "GeneratedWithWarnings",
+                NativePointer = "0x00001000",
+                AnalysisWarnings = ["CIL_STACK_AUDIT=FAIL Method=StackFailure RVA=0x1000"]
+            },
+            new()
+            {
+                Assembly = "Test",
+                Type = "OtherWarning",
+                Method = "System.Void OtherWarning::Run()",
+                Status = "GeneratedWithWarnings",
+                NativePointer = "0x00001004",
+                AnalysisWarnings = ["A different recovery warning"]
+            }
+        };
+
+        var outputRoot = Path.Combine(Path.GetTempPath(), "mc2il-audit-stack-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            MethodRecoveryAuditReport.Write(_context, entries, outputRoot);
+
+            using var report = JsonDocument.Parse(File.ReadAllText(Path.Combine(outputRoot, "recovery-audit.json")));
+            var totals = report.RootElement.GetProperty("Totals");
+            Assert.That(totals.GetProperty("MethodsWithAnalysisWarnings").GetInt32(), Is.EqualTo(2));
+            Assert.That(totals.GetProperty("MethodsWithCilStackAuditFailures").GetInt32(), Is.EqualTo(1));
+
+            var failedMethod = report.RootElement.GetProperty("Methods").EnumerateArray()
+                .Single(method => method.GetProperty("Type").GetString() == "StackFailure");
+            Assert.That(failedMethod.GetProperty("CilStackAuditFailed").GetBoolean(), Is.True);
+        }
+        finally
+        {
+            if (Directory.Exists(outputRoot))
+                Directory.Delete(outputRoot, recursive: true);
+        }
+    }
+
     [Test]
     public void NoNativePointerTotalsSeparateAbstractAndConcreteMetadataMethods()
     {

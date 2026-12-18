@@ -36,6 +36,8 @@ internal sealed class MethodRecoveryAuditEntry
     public int FinalCilInstructionCount => EmittedMethodDefinition?.CilMethodBody?.Instructions.Count ?? CilInstructionCount;
     public string? Detail { get; init; }
     public string[] AnalysisWarnings { get; init; } = [];
+    public bool HasCilStackAuditFailure => AnalysisWarnings.Any(warning =>
+        warning.StartsWith("CIL_STACK_AUDIT=FAIL", StringComparison.Ordinal));
 }
 
 /// <summary>
@@ -181,6 +183,7 @@ public static class MethodRecoveryAuditReport
             entry.Status is "FrameworkPropertyGetter" or "Generated" or "GeneratedWithWarnings" or "GeneratedWithNotImplemented"));
         writer.WriteNumber("MethodsWithNotImplementedInstructions", methods.Count(entry => entry.NotImplementedInstructionCount > 0));
         writer.WriteNumber("MethodsWithAnalysisWarnings", methods.Count(entry => entry.AnalysisWarnings.Length > 0));
+        writer.WriteNumber("MethodsWithCilStackAuditFailures", methods.Count(entry => entry.HasCilStackAuditFailure));
         writer.WriteNumber("TotalRawMachineCodeBytes", methods.Sum(entry => (long)entry.RawMachineCodeBytes));
         writer.WriteNumber("TotalIsilInstructions", methods.Sum(entry => (long)entry.IsilInstructionCount));
         writer.WriteNumber("TotalNotImplementedInstructions", methods.Sum(entry => (long)entry.NotImplementedInstructionCount));
@@ -206,6 +209,7 @@ public static class MethodRecoveryAuditReport
             writer.WriteBoolean("IsMetadataDefinition", entry.IsMetadataDefinition);
             writer.WriteNumber("MetadataToken", entry.MetadataToken);
             writer.WriteNumber("GenericVariantCount", entry.GenericVariantCount);
+            writer.WriteBoolean("CilStackAuditFailed", entry.HasCilStackAuditFailure);
             writer.WriteBoolean("IsAbstractMetadataMethod", entry.IsAbstractMetadataMethod);
             writer.WriteString("MetadataFlagsHex", entry.MetadataFlagsHex);
             writer.WriteString("MetadataImplementationFlagsHex", entry.MetadataImplementationFlagsHex);
