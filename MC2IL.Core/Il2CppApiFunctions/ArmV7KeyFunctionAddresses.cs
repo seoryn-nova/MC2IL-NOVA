@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
@@ -191,6 +192,307 @@ public class ArmV7KeyFunctionAddresses : BaseKeyFunctionAddresses
 
         Logger.VerboseNewline("Method does not contain a resolvable direct call. Aborting.");
         return 0;
+    }
+
+
+
+    // These methods exist in the Free Fire 1.62.2 metadata profile. The detector
+    // accepts a target only when the same call is corroborated by distinct bodies.
+    private static readonly (string Namespace, string Type, string Method)[] WriteBarrierAnchors =
+    [
+        ("System.Threading", "ExecutionContext", "set_SecurityContext"),
+        ("System.Threading", "ExecutionContext", ".ctor"),
+        ("System", "Exception", "set_Source"),
+        ("System.Threading.Tasks", "Task", ".ctor"),
+        ("System.Threading.Tasks", "Task", "ContinueWith"),
+        ("System.Threading.Tasks", "Task" + (char)96 + "1", ".ctor"),
+        ("System.Threading.Tasks", "Task" + (char)96 + "1", "TrySetResult"),
+        ("System.Threading.Tasks", "Task" + (char)96 + "1", "TrySetException"),
+        ("System.Threading", "CancellationTokenSource", "Register"),
+    ];
+
+    protected override ulong GetWriteBarrier()
+    {
+        Logger.Verbose("\tLooking for Il2CppCodeGenWriteBarrier via ARMv7 reference-field stores...");
+
+        var votes = new Dictionary<ulong, HashSet<ulong>>();
+        var visitedMethods = new HashSet<ulong>();
+        var boundedBodies = 0;
+
+        foreach (var (@namespace, typeName, methodName) in WriteBarrierAnchors)
+        {
+            var type = ReflectionCache.GetType(typeName, @namespace);
+            var methods = type?.Methods?
+                .Where(method => method.Name == methodName && method.MethodPointer != 0)
+                .ToArray() ?? [];
+
+            foreach (var method in methods)
+            {
+                if (!visitedMethods.Add(method.MethodPointer))
+                    continue;
+
+                // A bounded metadata body is required. The fallback decoder stops at
+                // the first unconditional branch and can silently miss later stores.
+                var bytes = ArmV7Utils.TryGetMethodBodyBytesFast(
+                    _appContext, method.MethodPointer, isCAGen: false);
+
+                if (bytes.Length == 0)
+                {
+                    Logger.VerboseNewline(
+                        $"Skipping {typeName}::{methodName} at 0x{method.MethodPointer:X}: no trustworthy method boundary.");
+                    continue;
+                }
+
+                boundedBodies++;
+                var body = ArmV7Utils.Decode(_appContext, method.MethodPointer, bytes);
+                var targets = FindWriteBarrierCalls(body, method.MethodPointer).Distinct().ToArray();
+
+                foreach (var target in targets)
+                {
+                    if (target == 0
+                        || !_appContext.Binary.TryMapVirtualAddressToRaw(target & ~1UL, out var rawTarget)
+                        || rawTarget < 0
+                        || rawTarget >= _appContext.Binary.RawLength)
+                        continue;
+
+                    if (!votes.TryGetValue(target, out var callers))
+                    {
+                        callers = [];
+                        votes.Add(target, callers);
+                    }
+
+                    // One managed body contributes at most one vote to a target.
+                    callers.Add(method.MethodPointer);
+                }
+
+                Logger.VerboseNewline(
+                    $"ARMv7 write-barrier anchor {typeName}::{methodName} " +
+                    $"(0x{method.MethodPointer:X}): {targets.Length} matching call target(s).");
+            }
+        }
+
+        var ranked = votes
+            .OrderByDescending(pair => pair.Value.Count)
+            .ThenBy(pair => pair.Key)
+            .ToArray();
+
+        if (ranked.Length == 0 || ranked[0].Value.Count < 2)
+        {
+            Logger.VerboseNewline(
+                $"Not found: no call target was corroborated by two independent bounded method bodies " +
+                $"({boundedBodies} bodies inspected).");
+            return 0;
+        }
+
+        if (ranked.Length > 1 && ranked[1].Value.Count == ranked[0].Value.Count)
+        {
+            Logger.WarnNewline(
+                $"Ambiguous ARMv7 write-barrier candidates: 0x{ranked[0].Key:X} and " +
+                $"0x{ranked[1].Key:X} both received {ranked[0].Value.Count} votes. Returning 0.");
+            return 0;
+        }
+
+        var best = ranked[0];
+        Logger.VerboseNewline(
+            $"Found ARMv7 Il2CppCodeGenWriteBarrier candidate at 0x{best.Key:X} " +
+            $"(corroborated by {best.Value.Count} independent method bodies; {boundedBodies} bounded bodies inspected).");
+
+        return best.Key;
+    }
+
+    private readonly record struct RegisterAddress(string Root, long Offset);
+
+    private static string CanonicalRegister(string? name) => name switch
+    {
+        "ip" => "r12",
+        "fp" => "r11",
+        "sl" => "r10",
+        "sb" => "r9",
+        "sp" => "r13",
+        "lr" => "r14",
+        "pc" => "r15",
+        null => "",
+        _ => name
+    };
+
+    internal static ulong[] FindWriteBarrierCallsForTesting(
+        IReadOnlyList<ArmInstruction> body,
+        ulong methodVa) => FindWriteBarrierCalls(body, methodVa).Distinct().ToArray();
+
+    private static IEnumerable<ulong> FindWriteBarrierCalls(
+        IReadOnlyList<ArmInstruction> body,
+        ulong methodVa)
+    {
+        const int storeWindow = 12;
+
+        var registers = new Dictionary<string, RegisterAddress>(StringComparer.Ordinal);
+        var stores = new List<(RegisterAddress Address, RegisterAddress Value, int Index)>();
+        var generation = 0;
+
+        void ResetRegisterState()
+        {
+            registers.Clear();
+            for (var register = 0; register <= 12; register++)
+            {
+                var name = "r" + register;
+                registers[name] = new RegisterAddress($"entry:{generation}:{name}", 0);
+            }
+
+            registers["r13"] = new RegisterAddress($"entry:{generation}:sp", 0);
+            registers["r14"] = new RegisterAddress($"entry:{generation}:lr", 0);
+            generation++;
+        }
+
+        RegisterAddress FreshValue(string register, int index) =>
+            new RegisterAddress($"def:{generation}:{index}:{register}", 0);
+
+        ResetRegisterState();
+
+        for (var index = 0; index < body.Count; index++)
+        {
+            var instruction = body[index];
+            var operands = instruction.Details.Operands;
+            var id = instruction.Id;
+            var mnemonic = instruction.Mnemonic;
+
+            // Do not join values across predicated instructions: this is a linear
+            // scan, not a full path-sensitive data-flow analysis.
+            var condition = instruction.Details.ConditionCode;
+            if (condition is not (ArmConditionCode.ARM_CC_AL or ArmConditionCode.Invalid))
+            {
+                stores.Clear();
+                ResetRegisterState();
+                continue;
+            }
+
+            if (id is ArmInstructionId.ARM_INS_BL or ArmInstructionId.ARM_INS_BLX)
+            {
+                if (registers.TryGetValue("r0", out var barrierAddress)
+                    && registers.TryGetValue("r1", out var barrierValue)
+                    && stores.Any(store =>
+                        index - store.Index <= storeWindow
+                        && store.Address == barrierAddress
+                        && store.Value == barrierValue))
+                {
+                    var target = GetTarget(instruction, methodVa);
+                    if (target != 0)
+                        yield return target;
+                }
+
+                // A call invalidates the AAPCS caller-saved registers and any
+                // store evidence from before the call.
+                stores.Clear();
+                foreach (var register in new[] { "r0", "r1", "r2", "r3", "r12" })
+                    registers[register] = FreshValue(register, index);
+                continue;
+            }
+
+            if (id is ArmInstructionId.ARM_INS_B
+                or ArmInstructionId.ARM_INS_BX
+                or ArmInstructionId.ARM_INS_CBZ
+                or ArmInstructionId.ARM_INS_CBNZ
+                || mnemonic is "tbb" or "tbh")
+            {
+                stores.Clear();
+                ResetRegisterState();
+                continue;
+            }
+
+            // The GC barrier is associated with a 32-bit reference store. Reject
+            // indexed, write-back, stack-relative, and PC-relative addresses.
+            if (id == ArmInstructionId.ARM_INS_STR
+                && operands.Length >= 2
+                && operands[0].Type == ArmOperandType.Register
+                && operands[1].Type == ArmOperandType.Memory
+                && !instruction.Details.WriteBack)
+            {
+                var memory = operands[1].Memory;
+                var baseName = CanonicalRegister(memory.Base?.Name);
+                var indexName = CanonicalRegister(memory.Index?.Name);
+
+                var valueName = CanonicalRegister(operands[0].Register.Name);
+                if (baseName.Length > 0
+                    && baseName is not ("r13" or "r15")
+                    && (indexName.Length == 0 || indexName == "invalid")
+                    && registers.TryGetValue(baseName, out var baseAddress)
+                    && registers.TryGetValue(valueName, out var storedValue))
+                {
+                    stores.Add((
+                        new RegisterAddress(baseAddress.Root, baseAddress.Offset + memory.Displacement),
+                        storedValue,
+                        index));
+                    stores.RemoveAll(store => index - store.Index > storeWindow);
+                }
+
+                continue;
+            }
+
+            // MOV reg, reg preserves a simple base-plus-displacement expression.
+            if (id == ArmInstructionId.ARM_INS_MOV
+                && operands.Length >= 2
+                && operands[0].Type == ArmOperandType.Register)
+            {
+                var destination = CanonicalRegister(operands[0].Register.Name);
+                var source = operands[1];
+
+                if (source.Type == ArmOperandType.Register
+                    && source.ShiftOperation == ArmShiftOperation.Invalid
+                    && registers.TryGetValue(CanonicalRegister(source.Register.Name), out var sourceAddress))
+                {
+                    registers[destination] = sourceAddress;
+                }
+                else
+                {
+                    registers[destination] = FreshValue(destination, index);
+                }
+
+                continue;
+            }
+
+            // ADD/SUB reg, reg, #imm is sufficient for the common IL2CPP pattern
+            // that computes &object->field into r0 before calling the barrier.
+            if (id is ArmInstructionId.ARM_INS_ADD or ArmInstructionId.ARM_INS_SUB
+                && operands.Length == 3
+                && operands[0].Type == ArmOperandType.Register
+                && operands[1].Type == ArmOperandType.Register
+                && operands[2].Type == ArmOperandType.Immediate
+                && operands[2].ShiftOperation == ArmShiftOperation.Invalid)
+            {
+                var destination = CanonicalRegister(operands[0].Register.Name);
+                var source = CanonicalRegister(operands[1].Register.Name);
+                var immediate = operands[2].Immediate;
+                var delta = id == ArmInstructionId.ARM_INS_SUB ? -immediate : immediate;
+
+                if (registers.TryGetValue(source, out var sourceAddress))
+                    registers[destination] = new RegisterAddress(sourceAddress.Root, sourceAddress.Offset + delta);
+                else
+                    registers[destination] = FreshValue(destination, index);
+
+                continue;
+            }
+
+            // These instructions do not define operand 0. All other unhandled
+            // register-destination instructions invalidate that register alias.
+            if (mnemonic is "cmp" or "cmn" or "tst" or "teq" or "nop" or "push"
+                || mnemonic.StartsWith("str", StringComparison.Ordinal)
+                || mnemonic.StartsWith("stm", StringComparison.Ordinal)
+                || mnemonic.StartsWith("vst", StringComparison.Ordinal))
+                continue;
+
+            if (mnemonic == "pop" || mnemonic.StartsWith("ldm", StringComparison.Ordinal))
+            {
+                stores.Clear();
+                ResetRegisterState();
+                continue;
+            }
+
+            if (operands.Length > 0 && operands[0].Type == ArmOperandType.Register)
+            {
+                var destination = CanonicalRegister(operands[0].Register.Name);
+                if (destination.Length > 0 && destination != "r15")
+                    registers[destination] = FreshValue(destination, index);
+            }
+        }
     }
 
     protected override IEnumerable<ulong> FindAllThunkFunctions(ulong addr, uint maxBytesBack = 0, params ulong[] addressesToIgnore) => [];

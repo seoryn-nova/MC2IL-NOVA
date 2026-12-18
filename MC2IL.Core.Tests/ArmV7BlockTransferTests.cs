@@ -337,3 +337,87 @@ public class ArmV7BlockTransferTests
         return new ArmV7InstructionSet.Lifter(method, instructions).Lift().ToArray();
     }
 }
+
+
+
+public class ArmV7WriteBarrierDetectionTests
+{
+    private static ulong[] Find(string hex)
+        => MC2IL.Core.Il2CppApiFunctions.ArmV7KeyFunctionAddresses.FindWriteBarrierCallsForTesting(
+            Decode(hex), 0x1000);
+
+    private static System.Collections.Generic.List<ArmInstruction> Decode(string hex)
+    {
+        using var disassembler = CapstoneDisassembler.CreateArmDisassembler(ArmDisassembleMode.Arm);
+        disassembler.EnableInstructionDetails = true;
+        return disassembler.Iterate(Convert.FromHexString(hex), 0x1000).ToList();
+    }
+
+    [Test]
+    public void DetectsBarrierWhenFieldStorePrecedesAddressSetup()
+    {
+        // str r1, [r4, #4]; add r0, r4, #4; bl 0x2000; bx lr
+        var targets = Find("041084E5040084E2FC0300EB1EFF2FE1");
+        Assert.That(targets, Is.EqualTo(new[] { 0x2000UL }));
+    }
+
+    [Test]
+    public void DetectsBarrierWhenAddressSetupPrecedesFieldStore()
+    {
+        // add r0, r4, #4; str r1, [r4, #4]; bl 0x2000; bx lr
+        var targets = Find("040084E2041084E5FC0300EB1EFF2FE1");
+        Assert.That(targets, Is.EqualTo(new[] { 0x2000UL }));
+    }
+
+    [Test]
+    public void FollowsSimpleRegisterAliasWhenComparingTheStoredSlot()
+    {
+        // mov r5, r4; str r1, [r4, #4]; add r0, r5, #4; bl 0x2000; bx lr
+        var targets = Find("0450A0E1041084E5040085E2FB0300EB1EFF2FE1");
+        Assert.That(targets, Is.EqualTo(new[] { 0x2000UL }));
+    }
+
+    [Test]
+    public void RejectsWhenPassedAddressDoesNotMatchStoredSlot()
+    {
+        // str r1, [r4, #4]; add r0, r4, #8; bl 0x2000; bx lr
+        var targets = Find("041084E5080084E2FC0300EB1EFF2FE1");
+        Assert.That(targets, Is.Empty);
+    }
+
+    [Test]
+    public void RejectsStackLocalStores()
+    {
+        // str r1, [sp, #4]; add r0, sp, #4; bl 0x2000; bx lr
+        var targets = Find("04108DE504008DE2FC0300EB1EFF2FE1");
+        Assert.That(targets, Is.Empty);
+    }
+
+    [Test]
+    public void DoesNotCarryStoreEvidenceAcrossUnconditionalBranch()
+    {
+        // str r1, [r4, #4]; b next-block; add r0, r4, #4; bl 0x2000; bx lr
+        var targets = Find("041084E5000000EA040084E2FB0300EB1EFF2FE1");
+        Assert.That(targets, Is.Empty);
+    }
+
+    [Test]
+    public void DeduplicatesRepeatedCallsToTheSameTargetWithinOneBody()
+    {
+        // Two independent reference-store/barrier sequences call the same helper.
+        var targets = Find(
+            "041084E5040084E2FC0300EB" +
+            "080084E2081084E5080084E2F80300EB1EFF2FE1");
+
+        Assert.That(targets, Is.EqualTo(new[] { 0x2000UL }));
+    }
+
+    [Test]
+    public void RejectsWhenValueArgumentNoLongerMatchesStoredReference()
+    {
+        // Store r1, overwrite the value argument with r2, then call the candidate.
+        var targets = Find("041084E50210A0E1040084E2FB0300EB1EFF2FE1");
+        Assert.That(targets, Is.Empty);
+    }
+
+}
