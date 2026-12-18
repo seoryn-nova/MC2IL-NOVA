@@ -116,7 +116,7 @@ public class ArmV7FreeFire1622TrivialBodyTests
         foreach (var row in NativeFixtureData.Split('\n', StringSplitOptions.RemoveEmptyEntries))
         {
             var fields = row.Split('|');
-            yield return new TestCaseData(fields[0], fields[1][0], fields[2], int.parse(fields[3]))
+            yield return new TestCaseData(fields[0], fields[1][0], fields[2], int.Parse(fields[3]))
                 .SetName("FreeFire1622_{fields[0][2..}");
         }
     }
@@ -143,7 +143,7 @@ public class ArmV7FreeFire1622TrivialBodyTests
         method.RawBytes = new MC2IL.Core.BinarySlice(bytes);
         using var disassembler = CapstoneDisassembler.CreateArmDisassembler(ArmDisassembleMode.Arm);
         disassembler.EnableInstructionDetails = true;
-        var native = dissassembler.Iterate(bytes, Convert.ToInt64(address.Substring(2), 16)).ToList();
+        var native = disassembler.Iterate(bytes, Convert.ToInt64(address.Substring(2), 16)).ToList();
 
         Assert.That(native.Count, Is.EqualTo(bytes.Length / 4));
         Assert.That(native.All(instruction => instruction.Id != ArmInstructionId.Invalid), Is.True);
@@ -161,7 +161,7 @@ public class ArmV7FreeFire1622TrivialBodyTests
         Assert.That(cil.Select(instruction => instruction.OpCode), Is.EqualTo(new[] { OpCode.Move, OpCode.Return }));
         Assert.That(cil[0].Operands[0], Is.EqualTo(new Register(null, "r0")));
         Assert.That(cil[0].Operands[1], Is.EqualTo(new Immediate(expectedR0)));
-        Assert.That(cil[1].Operands, Has.Length.EqualTo(1));
+        Assert.That(cil[1].Operands.Count, Is.EqualTo(1));
         Assert.That(cil[1].Operands[0], Is.EqualTo(new Register(null, "r0")));
     }
 }
