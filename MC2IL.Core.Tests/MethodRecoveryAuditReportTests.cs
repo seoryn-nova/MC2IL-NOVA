@@ -73,7 +73,7 @@ public class MethodRecoveryAuditReportTests
             AsmResolver.DotNet.Signatures.MethodSignature.CreateStatic(module.CorLibTypeFactory.Void));
         type.Methods.Add(emitted);
 
-        var body = new AsmResolver.PE.DotNet.Cil.CilMethodBody();
+        var body = new AsmResolver.DotNet.Code.Cil.CilMethodBody();
         body.Instructions.Add(AsmResolver.PE.DotNet.Cil.CilOpCodes.Ldc_I4_1);
         body.Instructions.Add(AsmResolver.PE.DotNet.Cil.CilOpCodes.Ret);
         emitted.CilMethodBody = body;
