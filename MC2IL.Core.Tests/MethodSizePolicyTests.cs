@@ -11,16 +11,16 @@ public class MethodSizePolicyTests
         Assert.That(MethodAnalysisContext.MaxMethodSizeBytes, Is.EqualTo(-1));
     }
 
-    [TestCase(0UL, 0, "NoNativePointer")]
-    [TestCase(0x1000UL, 0, "ZeroRawBytes")]
-    [TestCase(0x1000UL, 64, "NoDecodedIsil")]
+    [TestCase(0L, 0, "NoNativePointer")]
+    [TestCase(0x1000L, 0, "ZeroRawBytes")]
+    [TestCase(0x1000L, 64, "NoDecodedIsil")]
     public void EmptyIsilIsClassifiedByItsActualInputState(
-        ulong nativePointer,
+        long nativePointer,
         int rawBytes,
         string expected)
     {
         Assert.That(
-            MethodRecoveryAuditReport.ClassifyMissingIsil(nativePointer, rawBytes, 0),
+            MethodRecoveryAuditReport.ClassifyMissingIsil((ulong)nativePointer, rawBytes, 0),
             Is.EqualTo(expected));
     }
 
