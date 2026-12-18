@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -19,6 +20,8 @@ namespace MC2IL.Core.OutputFormats;
 
 public class AsmResolverDllOutputFormatIlRecovery : AsmResolverDllOutputFormat
 {
+    private readonly ConcurrentBag<MethodRecoveryAuditEntry> _recoveryAuditEntries = new();
+
     public override string OutputFormatId => "dll_il_recovery";
 
     public override string OutputFormatName => "DLL files with IL Recovery";
@@ -42,6 +45,14 @@ public class AsmResolverDllOutputFormatIlRecovery : AsmResolverDllOutputFormat
         return assemblies;
     }
 
+    protected override void OnAssembliesBuilt(
+        ApplicationAnalysisContext context,
+        string outputRoot,
+        IReadOnlyList<AssemblyDefinition> assemblies)
+    {
+        MethodRecoveryAuditReport.Write(context, _recoveryAuditEntries, outputRoot);
+    }
+
     protected override void FillMethodBody(MethodDefinition methodDefinition, MethodAnalysisContext methodContext)
     {
         var module = methodDefinition.DeclaringModule!;
@@ -51,15 +62,29 @@ public class AsmResolverDllOutputFormatIlRecovery : AsmResolverDllOutputFormat
                          moduleName.StartsWith("mscorlib");
 
         if (!methodDefinition.IsManagedMethodWithBody())
+        {
+            _recoveryAuditEntries.Add(MethodRecoveryAuditReport.Capture(
+                methodContext,
+                "NoManagedBody",
+                0,
+                "The metadata method is not eligible for a managed CIL body."));
             return;
+        }
 
         methodDefinition.CilMethodBody = new();
         var instructions = methodDefinition.CilMethodBody.Instructions;
 
         if (shouldSkip)
         {
-            if (!FrameworkPropertyRecovery.TryEmitGetter(methodContext, methodDefinition))
+            var emittedGetter = FrameworkPropertyRecovery.TryEmitGetter(methodContext, methodDefinition);
+            if (!emittedGetter)
                 FillMethodBodyWithStub(methodDefinition);
+
+            _recoveryAuditEntries.Add(MethodRecoveryAuditReport.Capture(
+                methodContext,
+                emittedGetter ? "FrameworkPropertyGetter" : "FrameworkStub",
+                methodDefinition.CilMethodBody.Instructions.Count,
+                "Framework assembly bodies are intentionally not decompiled by this output format."));
             return;
         }
 
@@ -73,6 +98,11 @@ public class AsmResolverDllOutputFormatIlRecovery : AsmResolverDllOutputFormat
             instructions.Add(CilOpCodes.Ldstr, "Method body excluded by --recover-only.");
             instructions.Add(CilOpCodes.Newobj, exceptionCtor);
             instructions.Add(CilOpCodes.Throw);
+            _recoveryAuditEntries.Add(MethodRecoveryAuditReport.Capture(
+                methodContext,
+                "ExcludedByRecoveryScope",
+                methodDefinition.CilMethodBody.Instructions.Count,
+                "Method was intentionally excluded by --recover-only."));
             return;
         }
 
@@ -86,11 +116,40 @@ public class AsmResolverDllOutputFormatIlRecovery : AsmResolverDllOutputFormat
             {
                 Interlocked.Increment(ref StubbedMethodCount);
                 FillMethodBodyWithStub(methodDefinition);
+
+                var status = MethodRecoveryAuditReport.ClassifyMissingIsil(
+                    methodContext.UnderlyingPointer,
+                    methodContext.RawBytes.Length,
+                    methodContext.ConvertedIsil.Count);
+                var detail = status switch
+                {
+                    "NoNativePointer" => "Metadata contains no native method pointer.",
+                    "ZeroRawBytes" => "A native pointer exists, but no bounded machine-code bytes were mapped.",
+                    "NoDecodedIsil" => "Machine-code bytes were available, but the instruction-set lifter returned no ISIL.",
+                    _ => "ISIL output was empty for an unclassified reason."
+                };
+
+                _recoveryAuditEntries.Add(MethodRecoveryAuditReport.Capture(
+                    methodContext,
+                    status,
+                    methodDefinition.CilMethodBody.Instructions.Count,
+                    detail));
             }
             else
             {
                 IlGenerator.GenerateIl(methodContext, methodDefinition);
                 Interlocked.Increment(ref SuccessfulMethodCount);
+
+                var notImplementedCount = methodContext.ConvertedIsil.Count(
+                    instruction => instruction.OpCode == MC2IL.Core.ISIL.OpCode.NotImplemented);
+                var status = MethodRecoveryAuditReport.ClassifyGeneratedBody(
+                    notImplementedCount,
+                    methodContext.AnalysisWarnings.Count);
+
+                _recoveryAuditEntries.Add(MethodRecoveryAuditReport.Capture(
+                    methodContext,
+                    status,
+                    methodDefinition.CilMethodBody.Instructions.Count));
             }
 
             //WriteControlFlowGraph(methodContext, Path.Combine(Environment.CurrentDirectory, "MC2IL", "bin", "Debug", "net9.0", "mc2il_out", "cfg"));
@@ -121,9 +180,17 @@ public class AsmResolverDllOutputFormatIlRecovery : AsmResolverDllOutputFormat
             instructions.Add(CilOpCodes.Ldstr, detail);
             instructions.Add(CilOpCodes.Newobj, exceptionCtor);
             instructions.Add(CilOpCodes.Throw);
-        }
 
-        methodContext.ReleaseAnalysisData();
+            _recoveryAuditEntries.Add(MethodRecoveryAuditReport.Capture(
+                methodContext,
+                "AnalysisOrCodegenFailed",
+                methodDefinition.CilMethodBody.Instructions.Count,
+                detail));
+        }
+        finally
+        {
+            methodContext.ReleaseAnalysisData();
+        }
     }
 
     public static void WriteControlFlowGraph(MethodAnalysisContext method, string outputPath)
