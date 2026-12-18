@@ -27,15 +27,17 @@ public class MethodRecoveryAuditReportTests
     [TestCase(0x1000UL, 2049, 0, 2048, "SkippedByMethodSizeLimit")]
     [TestCase(0x1000UL, 128, 0, -1, "NoDecodedIsil")]
     [TestCase(0x1000UL, 128, 1, -1, "UnexpectedEmptyIsilState")]
+    [TestCase(0UL, 0, 0, -1, "GenericVariantsWithoutNativePointer", 2)]
     public void MissingIsilIsClassifiedByTheFirstObservableCause(
         ulong nativePointer,
         int rawBytes,
         int isilCount,
         int maxMethodSizeBytes,
-        string expected)
+        string expected,
+        int genericVariantCount = 0)
     {
         Assert.That(
-            MethodRecoveryAuditReport.ClassifyMissingIsil(nativePointer, rawBytes, isilCount, maxMethodSizeBytes),
+            MethodRecoveryAuditReport.ClassifyMissingIsil(nativePointer, rawBytes, isilCount, maxMethodSizeBytes, genericVariantCount),
             Is.EqualTo(expected));
     }
 

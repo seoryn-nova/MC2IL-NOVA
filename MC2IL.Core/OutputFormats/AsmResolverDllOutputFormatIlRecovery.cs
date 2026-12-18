@@ -124,10 +124,12 @@ public class AsmResolverDllOutputFormatIlRecovery : AsmResolverDllOutputFormat
                     methodContext.UnderlyingPointer,
                     methodContext.RawBytes.Length,
                     methodContext.ConvertedIsil.Count,
-                    MethodAnalysisContext.MaxMethodSizeBytes);
+                    MethodAnalysisContext.MaxMethodSizeBytes,
+                    MethodRecoveryAuditReport.GetGenericVariantCount(methodContext));
                 var detail = status switch
                 {
                     "NoNativePointer" => "Metadata contains no native method pointer.",
+                    "GenericVariantsWithoutNativePointer" => "This MethodDefinition has generic variants in the metadata registration, but no direct native pointer was resolved for the definition.",
                     "ZeroRawBytes" => "A native pointer exists, but no bounded machine-code bytes were mapped.",
                     "SkippedByMethodSizeLimit" => $"Machine-code body exceeded the configured limit of {MethodAnalysisContext.MaxMethodSizeBytes} bytes.",
                     "NoDecodedIsil" => "Machine-code bytes were available, but the instruction-set lifter returned no ISIL.",

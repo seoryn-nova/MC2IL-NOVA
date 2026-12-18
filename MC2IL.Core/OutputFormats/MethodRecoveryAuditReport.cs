@@ -23,6 +23,7 @@ internal sealed class MethodRecoveryAuditEntry
     public string Status { get; init; } = string.Empty;
     public bool IsMetadataDefinition { get; init; }
     public uint MetadataToken { get; init; }
+    public int GenericVariantCount { get; init; }
     public bool IsAbstractMetadataMethod { get; init; }
     public string MetadataFlagsHex { get; init; } = string.Empty;
     public string MetadataImplementationFlagsHex { get; init; } = string.Empty;
@@ -46,10 +47,11 @@ public static class MethodRecoveryAuditReport
         ulong nativePointer,
         int rawBytes,
         int isilCount,
-        int maxMethodSizeBytes = -1)
+        int maxMethodSizeBytes = -1,
+        int genericVariantCount = 0)
     {
         if (nativePointer == 0)
-            return "NoNativePointer";
+            return genericVariantCount > 0 ? "GenericVariantsWithoutNativePointer" : "NoNativePointer";
         if (rawBytes == 0)
             return "ZeroRawBytes";
         if (maxMethodSizeBytes > 0 && rawBytes > maxMethodSizeBytes)
@@ -66,6 +68,14 @@ public static class MethodRecoveryAuditReport
         if (warningCount > 0)
             return "GeneratedWithWarnings";
         return "Generated";
+    }
+
+    internal static int GetGenericVariantCount(MethodAnalysisContext method)
+    {
+        return method.Definition is { } definition
+            && method.AppContext.Binary.ConcreteGenericMethods.TryGetValue(definition, out var variants)
+            ? variants.Count
+            : 0;
     }
 
     internal static MethodRecoveryAuditEntry Capture(
@@ -87,6 +97,7 @@ public static class MethodRecoveryAuditReport
             Status = status,
             IsMetadataDefinition = method.Definition is not null,
             MetadataToken = metadataDefinition?.token ?? 0,
+            GenericVariantCount = GetGenericVariantCount(method),
             IsAbstractMetadataMethod = metadataDefinition?.Attributes.HasFlag(System.Reflection.MethodAttributes.Abstract) ?? false,
             MetadataFlagsHex = metadataDefinition is null ? string.Empty : $"0x{metadataDefinition.flags:X4}",
             MetadataImplementationFlagsHex = metadataDefinition is null ? string.Empty : $"0x{metadataDefinition.iflags:X4}",
@@ -160,6 +171,10 @@ public static class MethodRecoveryAuditReport
             entry.Status == "NoNativePointer" && entry.IsAbstractMetadataMethod));
         writer.WriteNumber("NoNativePointerConcreteMetadataMethods", metadataMethods.Count(entry =>
             entry.Status == "NoNativePointer" && !entry.IsAbstractMetadataMethod));
+        writer.WriteNumber("MethodsWithGenericVariants", methods.Count(entry => entry.GenericVariantCount > 0));
+        writer.WriteNumber("TotalGenericVariants", methods.Sum(entry => (long)entry.GenericVariantCount));
+        writer.WriteNumber("GenericVariantMethodsWithoutDirectNativePointer", methods.Count(entry =>
+            entry.Status == "GenericVariantsWithoutNativePointer"));
         writer.WriteNumber("MethodsWithNativePointers", methods.Count(entry => entry.NativePointer != "0x00000000"));
         writer.WriteNumber("MethodsWithRawMachineCode", methods.Count(entry => entry.RawMachineCodeBytes > 0));
         writer.WriteNumber("GeneratedCilBodies", methods.Count(entry =>
@@ -190,6 +205,7 @@ public static class MethodRecoveryAuditReport
             writer.WriteString("Status", entry.Status);
             writer.WriteBoolean("IsMetadataDefinition", entry.IsMetadataDefinition);
             writer.WriteNumber("MetadataToken", entry.MetadataToken);
+            writer.WriteNumber("GenericVariantCount", entry.GenericVariantCount);
             writer.WriteBoolean("IsAbstractMetadataMethod", entry.IsAbstractMetadataMethod);
             writer.WriteString("MetadataFlagsHex", entry.MetadataFlagsHex);
             writer.WriteString("MetadataImplementationFlagsHex", entry.MetadataImplementationFlagsHex);
