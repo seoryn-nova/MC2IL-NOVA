@@ -407,7 +407,13 @@ public static class IlGenerator
                     branchTargets.Any(target => ReferenceEquals(target, candidate)))
                 || generated[^1] is not { OpCode: var storeOpcode, Operand: var storedLocal }
                 || storeOpcode != CilOpCodes.Stloc
-                || !ReferenceEquals(storedLocal, cilLocal))
+                || !ReferenceEquals(storedLocal, cilLocal)
+                // A previous single-use inliner can remove the source ldloc and leave its
+                // value on the evaluation stack. In that case this assignment's generated IL
+                // may be only stloc; removing it would leak the incoming value. Require the
+                // complete generated sequence to be stack-neutral when entered with an empty
+                // stack before suppressing it.
+                || !HasStandaloneStackEffect(generated, body, generated.Count, 0))
                 continue;
 
             // A single-use inliner can move this value onto the evaluation stack by replacing
