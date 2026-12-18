@@ -24,6 +24,7 @@ internal sealed class MethodRecoveryAuditEntry
     public bool IsMetadataDefinition { get; init; }
     public uint MetadataToken { get; init; }
     public int GenericVariantCount { get; init; }
+    public bool IsGenericMethodDefinition { get; init; }
     public bool IsAbstractMetadataMethod { get; init; }
     public bool IsInternalCallMetadataMethod { get; init; }
     public string MetadataImplementationCodeType { get; init; } = string.Empty;
@@ -53,13 +54,16 @@ public static class MethodRecoveryAuditReport
         int isilCount,
         int maxMethodSizeBytes = -1,
         int genericVariantCount = 0,
-        bool isInternalCall = false)
+        bool isInternalCall = false,
+        bool isGenericMethodDefinition = false)
     {
         if (nativePointer == 0)
         {
             if (genericVariantCount > 0)
                 return "GenericVariantsWithoutNativePointer";
-            return isInternalCall ? "InternalCallWithoutNativePointer" : "NoNativePointer";
+            if (isInternalCall)
+                return "InternalCallWithoutNativePointer";
+            return isGenericMethodDefinition ? "UninstantiatedGenericMethodDefinition" : "NoNativePointer";
         }
         if (rawBytes == 0)
             return "ZeroRawBytes";
@@ -91,6 +95,9 @@ public static class MethodRecoveryAuditReport
         => method.Definition is { } definition
             && (definition.iflags & (ushort)System.Reflection.MethodImplAttributes.InternalCall) != 0;
 
+    internal static bool IsGenericMethodDefinition(MethodAnalysisContext method)
+        => method.Definition?.GenericContainer is not null;
+
     internal static string GetImplementationCodeType(ushort implementationFlags)
         => (implementationFlags & 0x0003) switch
         {
@@ -121,6 +128,7 @@ public static class MethodRecoveryAuditReport
             IsMetadataDefinition = method.Definition is not null,
             MetadataToken = metadataDefinition?.token ?? 0,
             GenericVariantCount = GetGenericVariantCount(method),
+            IsGenericMethodDefinition = IsGenericMethodDefinition(method),
             IsAbstractMetadataMethod = metadataDefinition?.Attributes.HasFlag(System.Reflection.MethodAttributes.Abstract) ?? false,
             IsInternalCallMetadataMethod = metadataDefinition is not null && (metadataDefinition.iflags & (ushort)System.Reflection.MethodImplAttributes.InternalCall) != 0,
             MetadataImplementationCodeType = metadataDefinition is null ? string.Empty : GetImplementationCodeType(metadataDefinition.iflags),
@@ -198,6 +206,8 @@ public static class MethodRecoveryAuditReport
             entry.Status == "NoNativePointer" && !entry.IsAbstractMetadataMethod));
         writer.WriteNumber("InternalCallMetadataMethodsWithoutDirectNativePointer", metadataMethods.Count(entry =>
             entry.Status == "InternalCallWithoutNativePointer"));
+        writer.WriteNumber("UninstantiatedGenericMethodDefinitionsWithoutNativePointer", metadataMethods.Count(entry =>
+            entry.Status == "UninstantiatedGenericMethodDefinition"));
         writer.WriteNumber("MethodsWithGenericVariants", methods.Count(entry => entry.GenericVariantCount > 0));
         writer.WriteNumber("TotalGenericVariants", methods.Sum(entry => (long)entry.GenericVariantCount));
         writer.WriteNumber("GenericVariantMethodsWithoutDirectNativePointer", methods.Count(entry =>
@@ -234,6 +244,7 @@ public static class MethodRecoveryAuditReport
             writer.WriteBoolean("IsMetadataDefinition", entry.IsMetadataDefinition);
             writer.WriteNumber("MetadataToken", entry.MetadataToken);
             writer.WriteNumber("GenericVariantCount", entry.GenericVariantCount);
+            writer.WriteBoolean("IsGenericMethodDefinition", entry.IsGenericMethodDefinition);
             writer.WriteBoolean("CilStackAuditFailed", entry.HasCilStackAuditFailure);
             writer.WriteBoolean("IsAbstractMetadataMethod", entry.IsAbstractMetadataMethod);
             writer.WriteBoolean("IsInternalCallMetadataMethod", entry.IsInternalCallMetadataMethod);

@@ -28,6 +28,7 @@ public class MethodRecoveryAuditReportTests
     [TestCase(0x1000UL, 128, 1, -1, "UnexpectedEmptyIsilState")]
     [TestCase(0UL, 0, 0, -1, "GenericVariantsWithoutNativePointer", 2)]
     [TestCase(0UL, 0, 0, -1, "InternalCallWithoutNativePointer", 0, true)]
+    [TestCase(0UL, 0, 0, -1, "UninstantiatedGenericMethodDefinition", 0, false, true)]
     public void MissingIsilIsClassifiedByTheFirstObservableCause(
         ulong nativePointer,
         int rawBytes,
@@ -35,10 +36,11 @@ public class MethodRecoveryAuditReportTests
         int maxMethodSizeBytes,
         string expected,
         int genericVariantCount = 0,
-        bool isInternalCall = false)
+        bool isInternalCall = false,
+        bool isGenericMethodDefinition = false)
     {
         Assert.That(
-            MethodRecoveryAuditReport.ClassifyMissingIsil(nativePointer, rawBytes, isilCount, maxMethodSizeBytes, genericVariantCount, isInternalCall),
+            MethodRecoveryAuditReport.ClassifyMissingIsil(nativePointer, rawBytes, isilCount, maxMethodSizeBytes, genericVariantCount, isInternalCall, isGenericMethodDefinition),
             Is.EqualTo(expected));
     }
 
