@@ -23,6 +23,9 @@ internal sealed class MethodRecoveryAuditEntry
     public string Status { get; init; } = string.Empty;
     public bool IsMetadataDefinition { get; init; }
     public uint MetadataToken { get; init; }
+    public bool IsAbstractMetadataMethod { get; init; }
+    public string MetadataFlagsHex { get; init; } = string.Empty;
+    public string MetadataImplementationFlagsHex { get; init; } = string.Empty;
     public string NativePointer { get; init; } = string.Empty;
     public int RawMachineCodeBytes { get; init; }
     public int IsilInstructionCount { get; init; }
@@ -74,6 +77,7 @@ public static class MethodRecoveryAuditReport
     {
         var isil = method.ConvertedIsil;
         var unsupportedCount = isil?.Count(instruction => instruction.OpCode == OpCode.NotImplemented) ?? 0;
+        var metadataDefinition = method.Definition;
 
         return new MethodRecoveryAuditEntry
         {
@@ -82,7 +86,10 @@ public static class MethodRecoveryAuditReport
             Method = method.FullNameWithSignature,
             Status = status,
             IsMetadataDefinition = method.Definition is not null,
-            MetadataToken = method.Definition?.token ?? 0,
+            MetadataToken = metadataDefinition?.token ?? 0,
+            IsAbstractMetadataMethod = metadataDefinition?.Attributes.HasFlag(System.Reflection.MethodAttributes.Abstract) ?? false,
+            MetadataFlagsHex = metadataDefinition is null ? string.Empty : $"0x{metadataDefinition.flags:X4}",
+            MetadataImplementationFlagsHex = metadataDefinition is null ? string.Empty : $"0x{metadataDefinition.iflags:X4}",
             NativePointer = $"0x{method.UnderlyingPointer:X8}",
             RawMachineCodeBytes = method.RawBytes.Length,
             IsilInstructionCount = isil?.Count ?? 0,
@@ -149,6 +156,10 @@ public static class MethodRecoveryAuditReport
         writer.WriteNumber("UnexpectedAuditEntries", Math.Max(0, metadataMethods.Length - expectedMethodDefinitions));
         writer.WriteNumber("AllMethodAuditEntries", methods.Length);
         writer.WriteNumber("SyntheticMethodsAudited", syntheticMethods.Length);
+        writer.WriteNumber("NoNativePointerAbstractMetadataMethods", metadataMethods.Count(entry =>
+            entry.Status == "NoNativePointer" && entry.IsAbstractMetadataMethod));
+        writer.WriteNumber("NoNativePointerConcreteMetadataMethods", metadataMethods.Count(entry =>
+            entry.Status == "NoNativePointer" && !entry.IsAbstractMetadataMethod));
         writer.WriteNumber("MethodsWithNativePointers", methods.Count(entry => entry.NativePointer != "0x00000000"));
         writer.WriteNumber("MethodsWithRawMachineCode", methods.Count(entry => entry.RawMachineCodeBytes > 0));
         writer.WriteNumber("GeneratedCilBodies", methods.Count(entry =>
@@ -179,6 +190,9 @@ public static class MethodRecoveryAuditReport
             writer.WriteString("Status", entry.Status);
             writer.WriteBoolean("IsMetadataDefinition", entry.IsMetadataDefinition);
             writer.WriteNumber("MetadataToken", entry.MetadataToken);
+            writer.WriteBoolean("IsAbstractMetadataMethod", entry.IsAbstractMetadataMethod);
+            writer.WriteString("MetadataFlagsHex", entry.MetadataFlagsHex);
+            writer.WriteString("MetadataImplementationFlagsHex", entry.MetadataImplementationFlagsHex);
             writer.WriteString("NativePointer", entry.NativePointer);
             writer.WriteNumber("RawMachineCodeBytes", entry.RawMachineCodeBytes);
             writer.WriteNumber("IsilInstructionCount", entry.IsilInstructionCount);
