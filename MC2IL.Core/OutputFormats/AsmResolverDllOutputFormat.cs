@@ -46,6 +46,7 @@ public abstract class AsmResolverDllOutputFormat : MC2ILOutputFormat
     public sealed override void DoOutput(ApplicationAnalysisContext context, string outputRoot)
     {
         var ret = BuildAssemblies(context);
+        OnAssembliesBuilt(context, outputRoot, ret);
 
         var start = DateTime.Now;
         Logger.Verbose("Generating PE images...", "DllOutput");
@@ -77,6 +78,17 @@ public abstract class AsmResolverDllOutputFormat : MC2ILOutputFormat
 
         if (TotalMethodCount != 0)
             Logger.InfoNewline($"Generated CIL bodies: {SuccessfulMethodCount} / {TotalMethodCount}; empty/unavailable bodies: {StubbedMethodCount}; analysis/codegen failures: {FailedMethodCount}. Generated bodies may still be partial.", "DllOutput");
+    }
+
+    /// <summary>
+    /// Called after all assembly and method bodies have been populated, before PE images are written.
+    /// Derived formats can write sidecar diagnostics into the selected output directory here.
+    /// </summary>
+    protected virtual void OnAssembliesBuilt(
+        ApplicationAnalysisContext context,
+        string outputRoot,
+        IReadOnlyList<AssemblyDefinition> assemblies)
+    {
     }
 
     public virtual List<AssemblyDefinition> BuildAssemblies(ApplicationAnalysisContext context)
