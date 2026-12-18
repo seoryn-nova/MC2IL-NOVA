@@ -1,0 +1,182 @@
+using System;
+using System.Collections.Concurrent;
+using System.IO;
+using System.Linq;
+using System.Text.Json;
+using MC2IL.Core.ISIL;
+using MC2IL.Core.Model.Contexts;
+using MC2IL.Core.Utils.AsmResolver;
+
+namespace MC2IL.Core.OutputFormats;
+
+/// <summary>
+/// Captures the outcome of processing each metadata method definition during DLL IL recovery.
+/// A generated body is not automatically considered complete: unsupported ISIL instructions
+/// and analysis warnings are recorded separately for downstream review.
+/// </summary>
+internal sealed class MethodRecoveryAuditEntry
+{
+    public string Assembly { get; init; } = string.Empty;
+    public string Type { get; init; } = string.Empty;
+    public string Method { get; init; } = string.Empty;
+    public string Status { get; init; } = string.Empty;
+    public string NativePointer { get; init; } = string.Empty;
+    public int RawMachineCodeBytes { get; init; }
+    public int IsilInstructionCount { get; init; }
+    public int NotImplementedInstructionCount { get; init; }
+    public int CilInstructionCount { get; init; }
+    public string? Detail { get; init; }
+    public string[] AnalysisWarnings { get; init; } = [];
+}
+
+/// <summary>
+/// Thread-safe collector and deterministic JSON writer for a complete per-method recovery audit.
+/// </summary>
+public static class MethodRecoveryAuditReport
+{
+    public static string ClassifyMissingIsil(
+        ulong nativePointer,
+        int rawBytes,
+        int isilCount,
+        int maxMethodSizeBytes = -1)
+    {
+        if (nativePointer == 0)
+            return "NoNativePointer";
+        if (rawBytes == 0)
+            return "ZeroRawBytes";
+        if (maxMethodSizeBytes > 0 && rawBytes > maxMethodSizeBytes)
+            return "SkippedByMethodSizeLimit";
+        if (isilCount == 0)
+            return "NoDecodedIsil";
+        return "UnexpectedEmptyIsilState";
+    }
+
+    public static string ClassifyGeneratedBody(int notImplementedCount, int warningCount)
+    {
+        if (notImplementedCount > 0)
+            return "GeneratedWithNotImplemented";
+        if (warningCount > 0)
+            return "GeneratedWithWarnings";
+        return "Generated";
+    }
+
+    internal static MethodRecoveryAuditEntry Capture(
+        MethodAnalysisContext method,
+        string status,
+        int cilInstructionCount,
+        string? detail = null)
+    {
+        var isil = method.ConvertedIsil;
+        var unsupportedCount = isil?.Count(instruction => instruction.OpCode == OpCode.NotImplemented) ?? 0;
+
+        return new MethodRecoveryAuditEntry
+        {
+            Assembly = method.DeclaringType?.DeclaringAssembly.Name ?? string.Empty,
+            Type = method.DeclaringType?.FullName ?? string.Empty,
+            Method = method.FullNameWithSignature,
+            Status = status,
+            NativePointer = $"0x{method.UnderlyingPointer:X8}",
+            RawMachineCodeBytes = method.RawBytes.Length,
+            IsilInstructionCount = isil?.Count ?? 0,
+            NotImplementedInstructionCount = unsupportedCount,
+            CilInstructionCount = cilInstructionCount,
+            Detail = detail,
+            AnalysisWarnings = method.AnalysisWarnings.ToArray()
+        };
+    }
+
+    internal static void Write(
+        ApplicationAnalysisContext context,
+        ConcurrentBag<MethodRecoveryAuditEntry> entries,
+        string outputRoot)
+    {
+        Directory.CreateDirectory(outputRoot);
+
+        var methods = entries
+            .OrderBy(entry => entry.Assembly, StringComparer.Ordinal)
+            .ThenBy(entry => entry.Type, StringComparer.Ordinal)
+            .ThenBy(entry => entry.Method, StringComparer.Ordinal)
+            .ThenBy(entry => entry.NativePointer, StringComparer.Ordinal)
+            .ToArray();
+
+        var expectedMethodDefinitions = context.AllTypes
+            .Where(type => !AsmResolverAssemblyPopulator.IsTypeContextModule(type))
+            .Sum(type => type.Methods.Count);
+
+        var statusCounts = methods
+            .GroupBy(entry => entry.Status, StringComparer.Ordinal)
+            .OrderBy(group => group.Key, StringComparer.Ordinal)
+            .ToDictionary(group => group.Key, group => group.Count(), StringComparer.Ordinal);
+
+        var path = Path.Combine(outputRoot, "recovery-audit.json");
+        using var stream = File.Create(path);
+        using var writer = new Utf8JsonWriter(stream, new JsonWriterOptions
+        {
+            Indented = true
+        });
+
+        writer.WriteStartObject();
+        writer.WriteNumber("SchemaVersion", 1);
+        writer.WriteString("GeneratedAtUtc", DateTime.UtcNow);
+
+        writer.WritePropertyName("Target");
+        writer.WriteStartObject();
+        writer.WriteString("UnityVersion", context.UnityVersion.ToString());
+        writer.WriteNumber("MetadataVersion", context.MetadataVersion);
+        writer.WriteNumber("MaxMethodSizeBytes", MethodAnalysisContext.MaxMethodSizeBytes);
+        writer.WriteString("InstructionSet", context.InstructionSet.GetType().FullName);
+        writer.WriteEndObject();
+
+        writer.WritePropertyName("Totals");
+        writer.WriteStartObject();
+        writer.WriteNumber("MethodDefinitionsExpected", expectedMethodDefinitions);
+        writer.WriteNumber("MethodDefinitionsAudited", methods.Length);
+        writer.WriteNumber("AuditEntriesMissing", Math.Max(0, expectedMethodDefinitions - methods.Length));
+        writer.WriteNumber("UnexpectedAuditEntries", Math.Max(0, methods.Length - expectedMethodDefinitions));
+        writer.WriteNumber("MethodsWithNativePointers", methods.Count(entry => entry.NativePointer != "0x00000000"));
+        writer.WriteNumber("MethodsWithRawMachineCode", methods.Count(entry => entry.RawMachineCodeBytes > 0));
+        writer.WriteNumber("GeneratedCilBodies", methods.Count(entry =>
+            entry.Status is "FrameworkPropertyGetter" or "Generated" or "GeneratedWithWarnings" or "GeneratedWithNotImplemented"));
+        writer.WriteNumber("MethodsWithNotImplementedInstructions", methods.Count(entry => entry.NotImplementedInstructionCount > 0));
+        writer.WriteNumber("MethodsWithAnalysisWarnings", methods.Count(entry => entry.AnalysisWarnings.Length > 0));
+        writer.WriteNumber("TotalRawMachineCodeBytes", methods.Sum(entry => (long)entry.RawMachineCodeBytes));
+        writer.WriteNumber("TotalIsilInstructions", methods.Sum(entry => (long)entry.IsilInstructionCount));
+        writer.WriteNumber("TotalNotImplementedInstructions", methods.Sum(entry => (long)entry.NotImplementedInstructionCount));
+        writer.WriteNumber("TotalCilInstructions", methods.Sum(entry => (long)entry.CilInstructionCount));
+        writer.WriteEndObject();
+
+        writer.WritePropertyName("StatusCounts");
+        writer.WriteStartObject();
+        foreach (var pair in statusCounts)
+            writer.WriteNumber(pair.Key, pair.Value);
+        writer.WriteEndObject();
+
+        writer.WritePropertyName("Methods");
+        writer.WriteStartArray();
+        foreach (var entry in methods)
+        {
+            writer.WriteStartObject();
+            writer.WriteString("Assembly", entry.Assembly);
+            writer.WriteString("Type", entry.Type);
+            writer.WriteString("Method", entry.Method);
+            writer.WriteString("Status", entry.Status);
+            writer.WriteString("NativePointer", entry.NativePointer);
+            writer.WriteNumber("RawMachineCodeBytes", entry.RawMachineCodeBytes);
+            writer.WriteNumber("IsilInstructionCount", entry.IsilInstructionCount);
+            writer.WriteNumber("NotImplementedInstructionCount", entry.NotImplementedInstructionCount);
+            writer.WriteNumber("CilInstructionCount", entry.CilInstructionCount);
+            writer.WriteString("Detail", entry.Detail);
+
+            writer.WritePropertyName("AnalysisWarnings");
+            writer.WriteStartArray();
+            foreach (var warning in entry.AnalysisWarnings)
+                writer.WriteStringValue(warning);
+            writer.WriteEndArray();
+
+            writer.WriteEndObject();
+        }
+        writer.WriteEndArray();
+        writer.WriteEndObject();
+        writer.Flush();
+    }
+}
