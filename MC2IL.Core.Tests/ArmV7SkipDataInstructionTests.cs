@@ -20,6 +20,7 @@ public class ArmV7SkipDataInstructionTests
         var body = disassembler.Iterate(Convert.FromHexString("FFFFFFFF"), 0x1000).ToList();
 
         Assert.That(body, Has.Count.EqualTo(1));
+        Assert.That(body[0].IsSkippedData, Is.True);
         Assert.That(body[0].Mnemonic, Is.EqualTo(".byte"));
 
         Assert.That(
