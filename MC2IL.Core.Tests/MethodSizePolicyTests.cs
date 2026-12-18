@@ -1,4 +1,5 @@
 using MC2IL.Core.Model.Contexts;
+using MC2IL.Core.OutputFormats;
 
 namespace MC2IL.Core.Tests;
 
