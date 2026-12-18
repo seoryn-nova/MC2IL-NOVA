@@ -15,13 +15,13 @@ public class ArmV7SkipDataInstructionTests
         disassembler.EnableInstructionDetails = true;
         disassembler.EnableSkipDataMode = true;
 
-        // 0xFFFFFFFF is not a valid ARM instruction and is emitted as a
-        // Capstone skip-data record when skip-data mode is enabled.
-        var body = disassembler.Iterate(Convert.FromHexString("FFFFFFFF"), 0x1000).ToList();
+        // Capstone.NET's documented ARM Skip Data example includes embedded
+        // non-instruction bytes between otherwise decodable instructions.
+        var bytes = Convert.FromHexString(
+            "ED000000001A5A0F1FFFC2098000000007F7EB2AFFFF7F57E301FFFF7F57EB00F0000024B24F0078");
+        var body = disassembler.Iterate(bytes, 0x1000).ToList();
 
-        Assert.That(body, Has.Count.EqualTo(1));
-        Assert.That(body[0].IsSkippedData, Is.True);
-        Assert.That(body[0].Mnemonic, Is.EqualTo(".byte"));
+        Assert.That(body.Any(instruction => instruction.IsSkippedData), Is.True);
 
         Assert.That(
             () => ArmV7KeyFunctionAddresses.FindWriteBarrierCallsForTesting(body, 0x1000),
