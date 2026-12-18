@@ -5,8 +5,7 @@ using System.Linq;
 using System.Text.Json;
 using MC2IL.Core.Model.Contexts;
 using MC2IL.Core.OutputFormats;
-using ReflectionMethodAttributes = System.Reflection.MethodAttributes;
-using ReflectionTypeAttributes = System.Reflection.TypeAttributes;
+using AsmResolver.PE.DotNet.Metadata.Tables;
 using NUnit.Framework;
 
 namespace MC2IL.Core.Tests;
@@ -68,12 +67,12 @@ public class MethodRecoveryAuditReportTests
         var type = new AsmResolver.DotNet.TypeDefinition(
             "Tests",
             "AuditOutput",
-            ReflectionTypeAttributes.Public);
+            TypeAttributes.Public);
         module.TopLevelTypes.Add(type);
 
         var emitted = new AsmResolver.DotNet.MethodDefinition(
             "Emitted",
-            ReflectionMethodAttributes.Public | ReflectionMethodAttributes.Static,
+            MethodAttributes.Public | MethodAttributes.Static,
             AsmResolver.DotNet.Signatures.MethodSignature.CreateStatic(module.CorLibTypeFactory.Void));
         type.Methods.Add(emitted);
 
