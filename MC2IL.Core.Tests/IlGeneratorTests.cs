@@ -217,6 +217,49 @@ public class IlGeneratorTests
     }
 
     [Test]
+    public void DeadLocalCleanupKeepsStackInputWhenSourceLoadWasInlined()
+    {
+        var module = new ModuleDefinition("StackInputCleanup.dll");
+        var type = new TypeDefinition("Tests", "StackInputCleanup", TypeAttributes.Public);
+        module.TopLevelTypes.Add(type);
+        var factory = module.CorLibTypeFactory;
+        var method = new MethodDefinition("Recovered", MethodAttributes.Static,
+            MethodSignature.CreateStatic(factory.Void));
+        type.Methods.Add(method);
+
+        var body = new CilMethodBody();
+        method.CilMethodBody = body;
+        var deadLocal = new CilLocalVariable(factory.Int32);
+        body.LocalVariables.Add(deadLocal);
+
+        // The preceding producer has already placed its value on the stack.
+        // Single-use inlining removed its original local store and this move's ldloc,
+        // leaving only the destination stloc in the generated instruction sequence.
+        body.Instructions.Add(CilOpCodes.Ldc_I4_1);
+        var destinationStore = new CilInstruction(CilOpCodes.Stloc, deadLocal);
+        body.Instructions.Add(destinationStore);
+        body.Instructions.Add(CilOpCodes.Ret);
+        Assert.That(body.ComputeMaxStack(), Is.EqualTo(1));
+
+        var destination = new LocalVariable("dead", new Register(null, "r0"));
+        var inlinedSource = new LocalVariable("source", new Register(null, "r1"));
+        var source = new Instruction(0, OpCode.Move, destination, inlinedSource);
+        var instructionMap = new Dictionary<Instruction, List<CilInstruction>>
+        {
+            [source] = [destinationStore]
+        };
+        var locals = new Dictionary<LocalVariable, CilLocalVariable>
+        {
+            [destination] = deadLocal
+        };
+
+        IlGenerator.RemoveDeadLocalAssignments(body, instructionMap, locals);
+
+        Assert.That(destinationStore.OpCode, Is.EqualTo(CilOpCodes.Stloc));
+        Assert.That(body.ComputeMaxStack(), Is.EqualTo(1));
+    }
+
+    [Test]
     public void DeadLocalCleanupKeepsAssignmentsWithInteriorBranchTargets()
     {
         var module = new ModuleDefinition("BranchTargetCleanup.dll");
