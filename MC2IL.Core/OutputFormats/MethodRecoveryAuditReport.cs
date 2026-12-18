@@ -33,12 +33,18 @@ internal sealed class MethodRecoveryAuditEntry
 /// </summary>
 public static class MethodRecoveryAuditReport
 {
-    public static string ClassifyMissingIsil(ulong nativePointer, int rawBytes, int isilCount)
+    public static string ClassifyMissingIsil(
+        ulong nativePointer,
+        int rawBytes,
+        int isilCount,
+        int maxMethodSizeBytes = -1)
     {
         if (nativePointer == 0)
             return "NoNativePointer";
         if (rawBytes == 0)
             return "ZeroRawBytes";
+        if (maxMethodSizeBytes > 0 && rawBytes > maxMethodSizeBytes)
+            return "SkippedByMethodSizeLimit";
         if (isilCount == 0)
             return "NoDecodedIsil";
         return "UnexpectedEmptyIsilState";
@@ -112,6 +118,7 @@ public static class MethodRecoveryAuditReport
         writer.WriteStartObject();
         writer.WriteString("UnityVersion", context.UnityVersion.ToString());
         writer.WriteNumber("MetadataVersion", context.MetadataVersion);
+        writer.WriteNumber("MaxMethodSizeBytes", MethodAnalysisContext.MaxMethodSizeBytes);
         writer.WriteString("InstructionSet", context.InstructionSet.GetType().FullName);
         writer.WriteEndObject();
 
