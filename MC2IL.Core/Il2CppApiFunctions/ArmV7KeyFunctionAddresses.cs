@@ -356,7 +356,7 @@ public class ArmV7KeyFunctionAddresses : BaseKeyFunctionAddresses
             // Capstone skip-data records (for example, ".byte") have no
             // architecture-specific detail structure. Treat them as a boundary
             // instead of asking for Details, which throws InvalidOperationException.
-            if (mnemonic == ".byte")
+            if (instruction.IsSkippedData)
             {
                 stores.Clear();
                 ResetRegisterState();
