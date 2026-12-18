@@ -351,13 +351,25 @@ public class ArmV7KeyFunctionAddresses : BaseKeyFunctionAddresses
         for (var index = 0; index < body.Count; index++)
         {
             var instruction = body[index];
-            var operands = instruction.Details.Operands;
-            var id = instruction.Id;
             var mnemonic = instruction.Mnemonic;
+
+            // Capstone skip-data records (for example, ".byte") have no
+            // architecture-specific detail structure. Treat them as a boundary
+            // instead of asking for Details, which throws InvalidOperationException.
+            if (instruction.IsSkippedData)
+            {
+                stores.Clear();
+                ResetRegisterState();
+                continue;
+            }
+
+            var details = instruction.Details;
+            var operands = details.Operands;
+            var id = instruction.Id;
 
             // Do not join values across predicated instructions: this is a linear
             // scan, not a full path-sensitive data-flow analysis.
-            var condition = instruction.Details.ConditionCode;
+            var condition = details.ConditionCode;
             if (condition is not (ArmConditionCode.ARM_CC_AL or ArmConditionCode.Invalid))
             {
                 stores.Clear();
@@ -404,7 +416,7 @@ public class ArmV7KeyFunctionAddresses : BaseKeyFunctionAddresses
                 && operands.Length >= 2
                 && operands[0].Type == ArmOperandType.Register
                 && operands[1].Type == ArmOperandType.Memory
-                && !instruction.Details.WriteBack)
+                && !details.WriteBack)
             {
                 var memory = operands[1].Memory;
                 var baseName = CanonicalRegister(memory.Base?.Name);
