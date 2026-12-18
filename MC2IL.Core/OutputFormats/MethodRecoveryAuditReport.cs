@@ -20,6 +20,8 @@ internal sealed class MethodRecoveryAuditEntry
     public string Type { get; init; } = string.Empty;
     public string Method { get; init; } = string.Empty;
     public string Status { get; init; } = string.Empty;
+    public bool IsMetadataDefinition { get; init; }
+    public uint MetadataToken { get; init; }
     public string NativePointer { get; init; } = string.Empty;
     public int RawMachineCodeBytes { get; init; }
     public int IsilInstructionCount { get; init; }
@@ -75,6 +77,8 @@ public static class MethodRecoveryAuditReport
             Type = method.DeclaringType?.FullName ?? string.Empty,
             Method = method.FullNameWithSignature,
             Status = status,
+            IsMetadataDefinition = method.Definition is not null,
+            MetadataToken = method.Definition?.token ?? 0,
             NativePointer = $"0x{method.UnderlyingPointer:X8}",
             RawMachineCodeBytes = method.RawBytes.Length,
             IsilInstructionCount = isil?.Count ?? 0,
@@ -99,9 +103,14 @@ public static class MethodRecoveryAuditReport
             .ThenBy(entry => entry.NativePointer, StringComparer.Ordinal)
             .ToArray();
 
+        // Synthetic helper methods are included in the DLL build and the per-method list,
+        // but they are not IL2CPP metadata MethodDefinition rows. Keep those populations
+        // separate so the coverage ratio measures the source metadata exactly.
+        var metadataMethods = methods.Where(entry => entry.IsMetadataDefinition).ToArray();
+        var syntheticMethods = methods.Where(entry => !entry.IsMetadataDefinition).ToArray();
         var expectedMethodDefinitions = context.AllTypes
-            .Where(type => !AsmResolverAssemblyPopulator.IsTypeContextModule(type))
-            .Sum(type => type.Methods.Count);
+            .Where(type => type.Definition is not null && !AsmResolverAssemblyPopulator.IsTypeContextModule(type))
+            .Sum(type => type.Methods.Count(method => method.Definition is not null));
 
         var statusCounts = methods
             .GroupBy(entry => entry.Status, StringComparer.Ordinal)
@@ -116,7 +125,7 @@ public static class MethodRecoveryAuditReport
         });
 
         writer.WriteStartObject();
-        writer.WriteNumber("SchemaVersion", 1);
+        writer.WriteNumber("SchemaVersion", 2);
         writer.WriteString("GeneratedAtUtc", DateTime.UtcNow);
 
         writer.WritePropertyName("Target");
@@ -130,9 +139,11 @@ public static class MethodRecoveryAuditReport
         writer.WritePropertyName("Totals");
         writer.WriteStartObject();
         writer.WriteNumber("MethodDefinitionsExpected", expectedMethodDefinitions);
-        writer.WriteNumber("MethodDefinitionsAudited", methods.Length);
-        writer.WriteNumber("AuditEntriesMissing", Math.Max(0, expectedMethodDefinitions - methods.Length));
-        writer.WriteNumber("UnexpectedAuditEntries", Math.Max(0, methods.Length - expectedMethodDefinitions));
+        writer.WriteNumber("MethodDefinitionsAudited", metadataMethods.Length);
+        writer.WriteNumber("AuditEntriesMissing", Math.Max(0, expectedMethodDefinitions - metadataMethods.Length));
+        writer.WriteNumber("UnexpectedAuditEntries", Math.Max(0, metadataMethods.Length - expectedMethodDefinitions));
+        writer.WriteNumber("AllMethodAuditEntries", methods.Length);
+        writer.WriteNumber("SyntheticMethodsAudited", syntheticMethods.Length);
         writer.WriteNumber("MethodsWithNativePointers", methods.Count(entry => entry.NativePointer != "0x00000000"));
         writer.WriteNumber("MethodsWithRawMachineCode", methods.Count(entry => entry.RawMachineCodeBytes > 0));
         writer.WriteNumber("GeneratedCilBodies", methods.Count(entry =>
@@ -160,6 +171,8 @@ public static class MethodRecoveryAuditReport
             writer.WriteString("Type", entry.Type);
             writer.WriteString("Method", entry.Method);
             writer.WriteString("Status", entry.Status);
+            writer.WriteBoolean("IsMetadataDefinition", entry.IsMetadataDefinition);
+            writer.WriteNumber("MetadataToken", entry.MetadataToken);
             writer.WriteString("NativePointer", entry.NativePointer);
             writer.WriteNumber("RawMachineCodeBytes", entry.RawMachineCodeBytes);
             writer.WriteNumber("IsilInstructionCount", entry.IsilInstructionCount);
