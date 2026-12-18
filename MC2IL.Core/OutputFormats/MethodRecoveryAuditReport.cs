@@ -113,7 +113,7 @@ internal static class MethodRecoveryAuditReport
                 MethodsWithNativePointers = methods.Count(entry => entry.NativePointer != "0x00000000"),
                 MethodsWithRawMachineCode = methods.Count(entry => entry.RawMachineCodeBytes > 0),
                 GeneratedCilBodies = methods.Count(entry =>
-                    entry.Status is "Generated" or "GeneratedWithWarnings" or "GeneratedWithNotImplemented"),
+                    entry.Status is "FrameworkPropertyGetter" or "Generated" or "GeneratedWithWarnings" or "GeneratedWithNotImplemented"),
                 MethodsWithNotImplementedInstructions = methods.Count(entry => entry.NotImplementedInstructionCount > 0),
                 MethodsWithAnalysisWarnings = methods.Count(entry => entry.AnalysisWarnings.Length > 0),
                 TotalRawMachineCodeBytes = methods.Sum(entry => (long)entry.RawMachineCodeBytes),
