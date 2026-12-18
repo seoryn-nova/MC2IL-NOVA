@@ -411,4 +411,13 @@ public class ArmV7WriteBarrierDetectionTests
 
         Assert.That(targets, Is.EqualTo(new[] { 0x2000UL }));
     }
+
+    [Test]
+    public void RejectsWhenValueArgumentNoLongerMatchesStoredReference()
+    {
+        // Store r1, overwrite the value argument with r2, then call the candidate.
+        var targets = Find("041084E50210A0E1040084E2FB0300EB1EFF2FE1");
+        Assert.That(targets, Is.Empty);
+    }
+
 }
