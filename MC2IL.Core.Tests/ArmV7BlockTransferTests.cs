@@ -343,7 +343,7 @@ public class ArmV7BlockTransferTests
 public class ArmV7WriteBarrierDetectionTests
 {
     private static ulong[] Find(string hex)
-        => ArmV7KeyFunctionAddresses.FindWriteBarrierCallsForTesting(
+        => MC2IL.Core.Il2CppApiFunctions.ArmV7KeyFunctionAddresses.FindWriteBarrierCallsForTesting(
             Decode(hex), 0x1000);
 
     private static System.Collections.Generic.List<ArmInstruction> Decode(string hex)
