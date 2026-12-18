@@ -50,9 +50,9 @@ public class MethodRecoveryAuditReportTests
     [TestCase(0x0002, "OPTIL")]
     [TestCase(0x0003, "Runtime")]
     [TestCase(0x1000, "IL")]
-    public void MetadataImplementationCodeTypeUsesTheMethodImplCodeTypeMask(ushort flags, string expected)
+    public void MetadataImplementationCodeTypeUsesTheMethodImplCodeTypeMask(int flags, string expected)
     {
-        Assert.That(MethodRecoveryAuditReport.GetImplementationCodeType(flags), Is.EqualTo(expected));
+        Assert.That(MethodRecoveryAuditReport.GetImplementationCodeType(checked((ushort)flags)), Is.EqualTo(expected));
     }
 
     [TestCase(0, 0, "Generated")]
