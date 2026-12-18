@@ -25,6 +25,8 @@ internal sealed class MethodRecoveryAuditEntry
     public uint MetadataToken { get; init; }
     public int GenericVariantCount { get; init; }
     public bool IsAbstractMetadataMethod { get; init; }
+    public bool IsInternalCallMetadataMethod { get; init; }
+    public string MetadataImplementationCodeType { get; init; } = string.Empty;
     public string MetadataFlagsHex { get; init; } = string.Empty;
     public string MetadataImplementationFlagsHex { get; init; } = string.Empty;
     public string NativePointer { get; init; } = string.Empty;
@@ -50,10 +52,15 @@ public static class MethodRecoveryAuditReport
         int rawBytes,
         int isilCount,
         int maxMethodSizeBytes = -1,
-        int genericVariantCount = 0)
+        int genericVariantCount = 0,
+        bool isInternalCall = false)
     {
         if (nativePointer == 0)
-            return genericVariantCount > 0 ? "GenericVariantsWithoutNativePointer" : "NoNativePointer";
+        {
+            if (genericVariantCount > 0)
+                return "GenericVariantsWithoutNativePointer";
+            return isInternalCall ? "InternalCallWithoutNativePointer" : "NoNativePointer";
+        }
         if (rawBytes == 0)
             return "ZeroRawBytes";
         if (maxMethodSizeBytes > 0 && rawBytes > maxMethodSizeBytes)
@@ -80,6 +87,20 @@ public static class MethodRecoveryAuditReport
             : 0;
     }
 
+    internal static bool IsInternalCall(MethodAnalysisContext method)
+        => method.Definition is { } definition
+            && (definition.iflags & (ushort)System.Reflection.MethodImplAttributes.InternalCall) != 0;
+
+    internal static string GetImplementationCodeType(ushort implementationFlags)
+        => (implementationFlags & 0x0003) switch
+        {
+            0x0000 => "IL",
+            0x0001 => "Native",
+            0x0002 => "OPTIL",
+            0x0003 => "Runtime",
+            _ => "Unknown"
+        };
+
     internal static MethodRecoveryAuditEntry Capture(
         MethodAnalysisContext method,
         string status,
@@ -101,6 +122,8 @@ public static class MethodRecoveryAuditReport
             MetadataToken = metadataDefinition?.token ?? 0,
             GenericVariantCount = GetGenericVariantCount(method),
             IsAbstractMetadataMethod = metadataDefinition?.Attributes.HasFlag(System.Reflection.MethodAttributes.Abstract) ?? false,
+            IsInternalCallMetadataMethod = metadataDefinition is not null && (metadataDefinition.iflags & (ushort)System.Reflection.MethodImplAttributes.InternalCall) != 0,
+            MetadataImplementationCodeType = metadataDefinition is null ? string.Empty : GetImplementationCodeType(metadataDefinition.iflags),
             MetadataFlagsHex = metadataDefinition is null ? string.Empty : $"0x{metadataDefinition.flags:X4}",
             MetadataImplementationFlagsHex = metadataDefinition is null ? string.Empty : $"0x{metadataDefinition.iflags:X4}",
             NativePointer = $"0x{method.UnderlyingPointer:X8}",
@@ -173,6 +196,8 @@ public static class MethodRecoveryAuditReport
             entry.Status == "NoNativePointer" && entry.IsAbstractMetadataMethod));
         writer.WriteNumber("NoNativePointerConcreteMetadataMethods", metadataMethods.Count(entry =>
             entry.Status == "NoNativePointer" && !entry.IsAbstractMetadataMethod));
+        writer.WriteNumber("InternalCallMetadataMethodsWithoutDirectNativePointer", metadataMethods.Count(entry =>
+            entry.Status == "InternalCallWithoutNativePointer"));
         writer.WriteNumber("MethodsWithGenericVariants", methods.Count(entry => entry.GenericVariantCount > 0));
         writer.WriteNumber("TotalGenericVariants", methods.Sum(entry => (long)entry.GenericVariantCount));
         writer.WriteNumber("GenericVariantMethodsWithoutDirectNativePointer", methods.Count(entry =>
@@ -211,6 +236,8 @@ public static class MethodRecoveryAuditReport
             writer.WriteNumber("GenericVariantCount", entry.GenericVariantCount);
             writer.WriteBoolean("CilStackAuditFailed", entry.HasCilStackAuditFailure);
             writer.WriteBoolean("IsAbstractMetadataMethod", entry.IsAbstractMetadataMethod);
+            writer.WriteBoolean("IsInternalCallMetadataMethod", entry.IsInternalCallMetadataMethod);
+            writer.WriteString("MetadataImplementationCodeType", entry.MetadataImplementationCodeType);
             writer.WriteString("MetadataFlagsHex", entry.MetadataFlagsHex);
             writer.WriteString("MetadataImplementationFlagsHex", entry.MetadataImplementationFlagsHex);
             writer.WriteString("NativePointer", entry.NativePointer);

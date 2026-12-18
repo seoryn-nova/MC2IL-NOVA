@@ -27,17 +27,30 @@ public class MethodRecoveryAuditReportTests
     [TestCase(0x1000UL, 128, 0, -1, "NoDecodedIsil")]
     [TestCase(0x1000UL, 128, 1, -1, "UnexpectedEmptyIsilState")]
     [TestCase(0UL, 0, 0, -1, "GenericVariantsWithoutNativePointer", 2)]
+    [TestCase(0UL, 0, 0, -1, "InternalCallWithoutNativePointer", 0, true)]
     public void MissingIsilIsClassifiedByTheFirstObservableCause(
         ulong nativePointer,
         int rawBytes,
         int isilCount,
         int maxMethodSizeBytes,
         string expected,
-        int genericVariantCount = 0)
+        int genericVariantCount = 0,
+        bool isInternalCall = false)
     {
         Assert.That(
-            MethodRecoveryAuditReport.ClassifyMissingIsil(nativePointer, rawBytes, isilCount, maxMethodSizeBytes, genericVariantCount),
+            MethodRecoveryAuditReport.ClassifyMissingIsil(nativePointer, rawBytes, isilCount, maxMethodSizeBytes, genericVariantCount, isInternalCall),
             Is.EqualTo(expected));
+    }
+
+
+    [TestCase(0x0000, "IL")]
+    [TestCase(0x0001, "Native")]
+    [TestCase(0x0002, "OPTIL")]
+    [TestCase(0x0003, "Runtime")]
+    [TestCase(0x1000, "IL")]
+    public void MetadataImplementationCodeTypeUsesTheMethodImplCodeTypeMask(ushort flags, string expected)
+    {
+        Assert.That(MethodRecoveryAuditReport.GetImplementationCodeType(flags), Is.EqualTo(expected));
     }
 
     [TestCase(0, 0, "Generated")]
