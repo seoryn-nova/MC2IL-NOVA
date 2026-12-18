@@ -132,8 +132,8 @@ public static class MethodRecoveryAuditReport
 
         writer.WritePropertyName("StatusCounts");
         writer.WriteStartObject();
-        foreach (var (status, count) in statusCounts)
-            writer.WriteNumber(status, count);
+        foreach (var pair in statusCounts)
+            writer.WriteNumber(pair.Key, pair.Value);
         writer.WriteEndObject();
 
         writer.WritePropertyName("Methods");
