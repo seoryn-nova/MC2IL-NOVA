@@ -217,6 +217,57 @@ public class IlGeneratorTests
     }
 
     [Test]
+    public void DeadLocalCleanupKeepsAssignmentsWithInteriorBranchTargets()
+    {
+        var module = new ModuleDefinition("BranchTargetCleanup.dll");
+        var type = new TypeDefinition("Tests", "BranchTargetCleanup", TypeAttributes.Public);
+        module.TopLevelTypes.Add(type);
+        var factory = module.CorLibTypeFactory;
+        var method = new MethodDefinition("Recovered", MethodAttributes.Static,
+            MethodSignature.CreateStatic(factory.Void));
+        type.Methods.Add(method);
+
+        var body = new CilMethodBody();
+        method.CilMethodBody = body;
+        var deadLocal = new CilLocalVariable(factory.Int32);
+        body.LocalVariables.Add(deadLocal);
+
+        // The branch arrives at stloc with one value already on the stack.
+        // Removing the complete producer sequence would also remove that pop.
+        var branchInput = new CilInstruction(CilOpCodes.Ldc_I4_1);
+        var branch = new CilInstruction(CilOpCodes.Br);
+        var producerLoad = new CilInstruction(CilOpCodes.Ldc_I4_2);
+        var producerStore = new CilInstruction(CilOpCodes.Stloc, deadLocal);
+        branch.Operand = new CilInstructionLabel(producerStore);
+
+        body.Instructions.Add(branchInput);
+        body.Instructions.Add(branch);
+        body.Instructions.Add(producerLoad);
+        body.Instructions.Add(producerStore);
+        body.Instructions.Add(CilOpCodes.Ret);
+
+        Assert.That(body.ComputeMaxStack(), Is.EqualTo(1));
+
+        var destination = new LocalVariable("dead", new Register(null, "r0"));
+        var source = new Instruction(0, OpCode.Move, destination, Imm(2));
+        var generated = new List<CilInstruction> { producerLoad, producerStore };
+        var instructionMap = new Dictionary<Instruction, List<CilInstruction>>
+        {
+            [source] = generated
+        };
+        var locals = new Dictionary<LocalVariable, CilLocalVariable>
+        {
+            [destination] = deadLocal
+        };
+
+        IlGenerator.RemoveDeadLocalAssignments(body, instructionMap, locals);
+
+        Assert.That(producerLoad.OpCode, Is.EqualTo(CilOpCodes.Ldc_I4_2));
+        Assert.That(producerStore.OpCode, Is.EqualTo(CilOpCodes.Stloc));
+        Assert.That(body.ComputeMaxStack(), Is.EqualTo(1));
+    }
+
+    [Test]
     public void DeadNativeMemoryAssignmentWithCallBasedAddressKeepsTheEvaluationStackBalanced()
     {
         var module = new ModuleDefinition("NativeMemoryCleanup.dll");
