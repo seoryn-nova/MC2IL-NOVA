@@ -215,4 +215,64 @@ public class IlGeneratorTests
             return definition;
         }
     }
+
+    [Test]
+    public void DeadNativeMemoryAssignmentWithCallBasedAddressKeepsTheEvaluationStackBalanced()
+    {
+        var module = new ModuleDefinition("NativeMemoryCleanup.dll");
+        var type = new TypeDefinition("Tests", "NativeMemoryCleanup", TypeAttributes.Public);
+        module.TopLevelTypes.Add(type);
+        var factory = module.CorLibTypeFactory;
+        var method = new MethodDefinition("Recovered", MethodAttributes.Static,
+            MethodSignature.CreateStatic(factory.Void));
+        type.Methods.Add(method);
+
+        var body = new CilMethodBody();
+        method.CilMethodBody = body;
+        var addressBase = new CilLocalVariable(factory.Int32);
+        var deadValue = new CilLocalVariable(factory.Int32);
+        body.LocalVariables.Add(addressBase);
+        body.LocalVariables.Add(deadValue);
+
+        // Model a native address expression that calls a getter while constructing
+        // its address: base + GetAddress(), followed by an indirect load and dead stloc.
+        var addressGetter = new MethodDefinition("GetAddress", MethodAttributes.Public | MethodAttributes.Static,
+            MethodSignature.CreateStatic(factory.Int32));
+        type.Methods.Add(addressGetter);
+
+        var generated = new List<CilInstruction>
+        {
+            new(CilOpCodes.Ldloc, addressBase),
+            new(CilOpCodes.Conv_U),
+            new(CilOpCodes.Call, addressGetter),
+            new(CilOpCodes.Conv_U),
+            new(CilOpCodes.Add),
+            new(CilOpCodes.Ldind_I4),
+            new(CilOpCodes.Stloc, deadValue)
+        };
+        foreach (var instruction in generated)
+            body.Instructions.Add(instruction);
+        body.Instructions.Add(CilOpCodes.Ret);
+
+        var destination = new LocalVariable("dead", new Register(null, "r1"));
+        var memoryBase = new LocalVariable("base", new Register(null, "r0"));
+        var source = new Instruction(0, OpCode.Move, destination,
+            new MemoryOperand(memoryBase, addend: 4));
+        var instructionMap = new Dictionary<Instruction, List<CilInstruction>>
+        {
+            [source] = generated
+        };
+        var locals = new Dictionary<LocalVariable, CilLocalVariable>
+        {
+            [destination] = deadValue
+        };
+
+        IlGenerator.RemoveDeadLocalAssignments(body, instructionMap, locals);
+
+        Assert.That(generated.Any(instruction => instruction.OpCode == CilOpCodes.Call), Is.True);
+        Assert.That(generated.Any(instruction => instruction.OpCode == CilOpCodes.Add), Is.True);
+        Assert.That(generated.Any(instruction => instruction.OpCode == CilOpCodes.Ldind_I4), Is.True);
+        Assert.That(generated.Any(instruction => instruction.OpCode == CilOpCodes.Stloc), Is.True);
+        Assert.That(body.ComputeMaxStack(), Is.EqualTo(2));
+    }
 }

@@ -355,7 +355,7 @@ public static class IlGenerator
             .ToDictionary(pair => pair.Key, pair => pair.Value);
     }
 
-    private static void RemoveDeadLocalAssignments(CilMethodBody body,
+    internal static void RemoveDeadLocalAssignments(CilMethodBody body,
         Dictionary<Instruction, List<CilInstruction>> instructionMap,
         Dictionary<LocalVariable, CilLocalVariable> locals)
     {
@@ -398,16 +398,14 @@ public static class IlGenerator
             // no remaining reads, but the producer instructions are still live stack input. Only
             // erase a dead assignment while its terminal store is still present.
             var pureValue = value is LocalVariable or Immediate or StringLiteral or FloatLiteral or DoubleLiteral or TypeAnalysisContext;
-            var diagnosticCall = value is MemoryOperand
-                ? generated.FindLastIndex(emitted => emitted.OpCode.Code is CilCode.Call or CilCode.Callvirt)
-                : -1;
-            if (!pureValue && diagnosticCall < 0)
+            if (!pureValue)
                 continue;
 
-            // Keep any unsupported-read diagnostic, but drop its dead typed placeholder. Pure
-            // native-only handle stores can be erased entirely; nops preserve branch labels.
-            var firstInstructionToRemove = diagnosticCall >= 0 ? diagnosticCall + 1 : 0;
-            for (var i = firstInstructionToRemove; i < generated.Count; i++)
+            // Native memory reads can build their address with calls, conversions, and arithmetic.
+            // Removing only the tail after a call can leave earlier address values on the evaluation
+            // stack. Keep non-pure assignments until a stack-effect-aware dead-store proof exists.
+            // Nops preserve branch labels for the pure, side-effect-free assignments removed here.
+            for (var i = 0; i < generated.Count; i++)
             {
                 generated[i].OpCode = CilOpCodes.Nop;
                 generated[i].Operand = null;
