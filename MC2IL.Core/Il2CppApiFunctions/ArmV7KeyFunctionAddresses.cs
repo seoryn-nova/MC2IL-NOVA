@@ -326,7 +326,7 @@ public class ArmV7KeyFunctionAddresses : BaseKeyFunctionAddresses
         const int storeWindow = 12;
 
         var registers = new Dictionary<string, RegisterAddress>(StringComparer.Ordinal);
-        var stores = new List<(RegisterAddress Address, int Index)>();
+        var stores = new List<(RegisterAddress Address, RegisterAddress Value, int Index)>();
         var generation = 0;
 
         void ResetRegisterState()
@@ -367,10 +367,12 @@ public class ArmV7KeyFunctionAddresses : BaseKeyFunctionAddresses
 
             if (id is ArmInstructionId.ARM_INS_BL or ArmInstructionId.ARM_INS_BLX)
             {
-                if (registers.TryGetValue("r0", out var barrierArgument)
+                if (registers.TryGetValue("r0", out var barrierAddress)
+                    && registers.TryGetValue("r1", out var barrierValue)
                     && stores.Any(store =>
                         index - store.Index <= storeWindow
-                        && store.Address == barrierArgument))
+                        && store.Address == barrierAddress
+                        && store.Value == barrierValue))
                 {
                     var target = GetTarget(instruction, methodVa);
                     if (target != 0)
@@ -408,13 +410,16 @@ public class ArmV7KeyFunctionAddresses : BaseKeyFunctionAddresses
                 var baseName = CanonicalRegister(memory.Base?.Name);
                 var indexName = CanonicalRegister(memory.Index?.Name);
 
+                var valueName = CanonicalRegister(operands[0].Register.Name);
                 if (baseName.Length > 0
                     && baseName is not ("r13" or "r15")
                     && (indexName.Length == 0 || indexName == "invalid")
-                    && registers.TryGetValue(baseName, out var baseAddress))
+                    && registers.TryGetValue(baseName, out var baseAddress)
+                    && registers.TryGetValue(valueName, out var storedValue))
                 {
                     stores.Add((
                         new RegisterAddress(baseAddress.Root, baseAddress.Offset + memory.Displacement),
+                        storedValue,
                         index));
                     stores.RemoveAll(store => index - store.Index > storeWindow);
                 }
@@ -450,7 +455,8 @@ public class ArmV7KeyFunctionAddresses : BaseKeyFunctionAddresses
                 && operands.Length == 3
                 && operands[0].Type == ArmOperandType.Register
                 && operands[1].Type == ArmOperandType.Register
-                && operands[2].Type == ArmOperandType.Immediate)
+                && operands[2].Type == ArmOperandType.Immediate
+                && operands[2].ShiftOperation == ArmShiftOperation.Invalid)
             {
                 var destination = CanonicalRegister(operands[0].Register.Name);
                 var source = CanonicalRegister(operands[1].Register.Name);
