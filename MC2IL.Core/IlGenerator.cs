@@ -307,6 +307,7 @@ public static class IlGenerator
             EmitUnrecoveredReturn(context, definition, writeLine);
         }
 
+        int? validatedMaxStack = null;
         if (!disableCilOptimizations)
         {
             if (traceCilOptimizations)
@@ -325,12 +326,12 @@ public static class IlGenerator
             if (traceCilOptimizations)
                 AuditCilOptimizationStage(body, context, "REMOVE_UNREAD_SIMPLE_LOCAL_STORES");
 
-            RemoveDeadLocalAssignments(body, instructionMap, locals);
+            validatedMaxStack = RemoveDeadLocalAssignments(body, instructionMap, locals, context);
             if (traceCilOptimizations)
                 AuditCilOptimizationStage(body, context, "REMOVE_DEAD_LOCAL_ASSIGNMENTS");
         }
 
-        SetRecoveredMaxStack(body, context, disableCilOptimizations);
+        SetRecoveredMaxStack(body, context, disableCilOptimizations, validatedMaxStack);
     }
 
     private static Dictionary<LocalVariable, CilLocalVariable> FindSingleUseCilLocals(CilMethodBody body,
@@ -355,9 +356,10 @@ public static class IlGenerator
             .ToDictionary(pair => pair.Key, pair => pair.Value);
     }
 
-    internal static void RemoveDeadLocalAssignments(CilMethodBody body,
+    internal static int? RemoveDeadLocalAssignments(CilMethodBody body,
         Dictionary<Instruction, List<CilInstruction>> instructionMap,
-        Dictionary<LocalVariable, CilLocalVariable> locals)
+        Dictionary<LocalVariable, CilLocalVariable> locals,
+        MethodAnalysisContext? context = null)
     {
         // A dead assignment can only be suppressed as a whole when control enters at its
         // first emitted instruction. If a branch targets an interior instruction (typically
@@ -375,6 +377,7 @@ public static class IlGenerator
             .ToArray();
 
         var readLocals = new HashSet<CilLocalVariable>();
+        var removedInstructions = new List<(CilInstruction Instruction, CilOpCode OpCode, object? Operand)>();
         foreach (var instruction in body.Instructions)
         {
             if (instruction.Operand is CilLocalVariable local
@@ -403,6 +406,7 @@ public static class IlGenerator
                 || !locals.TryGetValue(destination, out var cilLocal)
                 || readLocals.Contains(cilLocal)
                 || generated.Count == 0
+                || !IsContiguousGeneratedSequence(body, generated)
                 || generated.Skip(1).Any(candidate =>
                     branchTargets.Any(target => ReferenceEquals(target, candidate)))
                 || generated[^1] is not { OpCode: var storeOpcode, Operand: var storedLocal }
@@ -430,9 +434,52 @@ public static class IlGenerator
             // Nops preserve branch labels for the pure, side-effect-free assignments removed here.
             for (var i = 0; i < generated.Count; i++)
             {
-                generated[i].OpCode = CilOpCodes.Nop;
-                generated[i].Operand = null;
+                var instruction = generated[i];
+                removedInstructions.Add((instruction, instruction.OpCode, instruction.Operand));
+                instruction.OpCode = CilOpCodes.Nop;
+                instruction.Operand = null;
             }
+        }
+
+        if (removedInstructions.Count == 0)
+            return null;
+
+        // The sequence-local proof is intentionally conservative, but it is not a substitute
+        // for validating the complete method. Keep the rewrite only when all branch and
+        // exception-handler paths still have a consistent evaluation-stack height.
+        try
+        {
+            return body.ComputeMaxStack();
+        }
+        catch (StackImbalanceException exception)
+        {
+            for (var i = removedInstructions.Count - 1; i >= 0; i--)
+            {
+                var removed = removedInstructions[i];
+                removed.Instruction.OpCode = removed.OpCode;
+                removed.Instruction.Operand = removed.Operand;
+            }
+
+            int? restoredMaxStack = null;
+            try
+            {
+                restoredMaxStack = body.ComputeMaxStack();
+            }
+            catch (StackImbalanceException)
+            {
+                // Preserve the original body; the caller's final audit reports any
+                // imbalance that existed before this cleanup stage.
+            }
+
+            var methodName = context == null
+                ? "<unknown>"
+                : $"{context.FullNameWithSignature} RVA=0x{context.Rva:X}";
+            var warning =
+                $"CIL_DEAD_LOCAL_CLEANUP=ROLLBACK Method={methodName} "
+                + $"Reason={exception.Message}. All changes from this cleanup pass were reverted.";
+            Logger.WarnNewline(warning, "IlGenerator");
+            context?.AddWarning(warning);
+            return restoredMaxStack;
         }
     }
 
@@ -713,11 +760,12 @@ public static class IlGenerator
     private static void SetRecoveredMaxStack(
         CilMethodBody body,
         MethodAnalysisContext context,
-        bool reportSuccessfulAudit)
+        bool reportSuccessfulAudit,
+        int? validatedMaxStack = null)
     {
         try
         {
-            body.MaxStack = body.ComputeMaxStack();
+            body.MaxStack = validatedMaxStack ?? body.ComputeMaxStack();
             if (reportSuccessfulAudit)
             {
                 Logger.InfoNewline(
@@ -1356,6 +1404,24 @@ public static class IlGenerator
         // Stack forwarding may have removed a load from the producer. It can only be
         // relocated if the remaining instructions still compute a value on their own.
         return HasStandaloneStackEffect(producerIl, body, producerIl.Count - 1, 1);
+    }
+
+    private static bool IsContiguousGeneratedSequence(
+        CilMethodBody body,
+        IReadOnlyList<CilInstruction> generated)
+    {
+        if (generated.Count == 0)
+            return false;
+
+        var start = body.Instructions.IndexOf(generated[0]);
+        if (start < 0 || start + generated.Count > body.Instructions.Count)
+            return false;
+
+        for (var i = 0; i < generated.Count; i++)
+            if (!ReferenceEquals(body.Instructions[start + i], generated[i]))
+                return false;
+
+        return true;
     }
 
     private static bool HasStandaloneStackEffect(List<CilInstruction> instructions, CilMethodBody body,
