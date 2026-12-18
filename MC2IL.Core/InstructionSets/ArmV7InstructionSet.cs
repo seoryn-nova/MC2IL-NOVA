@@ -197,8 +197,13 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
                     && instruction.Details.Operands.LastOrDefault() is { Type: ArmOperandType.Immediate } target)
                     resetAt.Add(unchecked((uint)target.Immediate) & ~1U);
 
-            foreach (var instruction in native)
+            // Collapse adjacent instructions guarded by the same ARM condition when the
+            // condition flags remain stable. This avoids synthetic PHIs for register values
+            // that are only live on the matching predicate path.
+            var guardedUntilIndex = 0;
+            for (var instructionIndex = 0; instructionIndex < native.Count; instructionIndex++)
             {
+                var instruction = native[instructionIndex];
                 if (resetAt.Contains(instruction.Address)) _constants.Clear();
                 var start = _result.Count;
                 if (instruction.Id == ArmInstructionId.Invalid)
@@ -208,8 +213,28 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
                     var condition = instruction.Details.ConditionCode;
                     var predicated = condition is not (ArmConditionCode.ARM_CC_AL or ArmConditionCode.Invalid)
                         && instruction.Id != ArmInstructionId.ARM_INS_B;
-                    if (predicated)
-                        Branch(instruction.Address + instruction.Bytes.Length, Not(Condition(condition)));
+                    if (predicated && instructionIndex >= guardedUntilIndex)
+                    {
+                        var groupEnd = GetPredicatedGroupEndExclusive(instructionIndex, resetAt);
+                        if (groupEnd >= native.Count)
+                        {
+                            // There is no decoded in-method instruction to receive the
+                            // false-predicate branch. Do not index past the body or silently
+                            // emit this final predicated group as unconditional code.
+                            var unsupported = Add(OpCode.NotImplemented, new StringLiteral(
+                                $"ARMv7: terminal predicated group at 0x{instruction.Address:X} has no in-method fallthrough target"));
+                            _constants.Clear();
+                            for (var groupIndex = instructionIndex; groupIndex < groupEnd; groupIndex++)
+                            {
+                                if (!_labels.ContainsKey(native[groupIndex].Address))
+                                    _labels.Add(native[groupIndex].Address, unsupported);
+                            }
+                            break;
+                        }
+
+                        guardedUntilIndex = groupEnd;
+                        Branch(native[groupEnd].Address, Not(Condition(condition)));
+                    }
                     LiftInstruction(instruction);
                     if (predicated) _constants.Clear();
                 }
@@ -228,6 +253,63 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
                 }
             }
             return _result;
+        }
+
+        private int GetPredicatedGroupEndExclusive(int start, HashSet<long> branchTargets)
+        {
+            var first = native[start];
+            var condition = first.Details.ConditionCode;
+
+            // A flag-writing first instruction changes the condition observed by the next
+            // instruction, so it must retain its own one-instruction guard.
+            if (first.Details.UpdateFlags || IsControlFlowInstruction(first))
+                return start + 1;
+
+            var end = start + 1;
+            while (end < native.Count)
+            {
+                var candidate = native[end];
+                if (branchTargets.Contains(candidate.Address)
+                    || candidate.Id == ArmInstructionId.Invalid
+                    || candidate.Details.ConditionCode != condition
+                    || candidate.Details.ConditionCode is ArmConditionCode.ARM_CC_AL or ArmConditionCode.Invalid
+                    || candidate.Id == ArmInstructionId.ARM_INS_B
+                    || IsControlFlowInstruction(candidate))
+                    break;
+
+                end++;
+
+                // Include the flag writer, but do not group any instruction after it:
+                // subsequent predicates observe the newly written flags.
+                if (candidate.Details.UpdateFlags)
+                    break;
+            }
+
+            // The synthetic guard must target an instruction with a label in this method.
+            // If the run reaches the end of the decoded body, preserve the original one-instruction
+            // lowering rather than creating an unresolved grouped branch target.
+            return end < native.Count ? end : start + 1;
+        }
+
+        private static bool IsControlFlowInstruction(ArmInstruction instruction)
+        {
+            if (instruction.Id is ArmInstructionId.ARM_INS_B
+                or ArmInstructionId.ARM_INS_BL
+                or ArmInstructionId.ARM_INS_BLX
+                or ArmInstructionId.ARM_INS_BX
+                or ArmInstructionId.ARM_INS_CBZ
+                or ArmInstructionId.ARM_INS_CBNZ
+                or ArmInstructionId.ARM_INS_TBB
+                or ArmInstructionId.ARM_INS_TBH)
+                return true;
+
+            var operands = instruction.Details.Operands;
+            if (operands.FirstOrDefault() is { Type: ArmOperandType.Register, Register.Name: "pc" })
+                return true;
+
+            return (instruction.Mnemonic.StartsWith("ldm", StringComparison.Ordinal)
+                    || instruction.Mnemonic.StartsWith("pop", StringComparison.Ordinal))
+                && operands.Any(operand => operand is { Type: ArmOperandType.Register, Register.Name: "pc" });
         }
 
         private void LiftInstruction(ArmInstruction instruction)
@@ -613,7 +695,6 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
             var memoryOperand = operands[^1].Memory;
             var baseName = memoryOperand.Base?.Name;
             if (baseName is null or "" or "invalid" || memoryOperand.Index != null
-                
                 || instruction.Details.WriteBack && memoryOperand.Displacement != 0)
                 return false;
 
@@ -869,15 +950,72 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
 
         private void Call(ulong address)
         {
-            if (!method.AppContext.MethodsByAddress.TryGetValue(address, out var candidates)
-                && method.AppContext.MethodsByAddress.TryGetValue(address & ~1UL, out candidates))
-                address &= ~1UL;
+            if (TryGetMethodCandidates(address, out var candidates, out var matchedAddress))
+            {
+                address = matchedAddress;
+            }
+            else
+            {
+                // Some IL2CPP call sites target a short ARM branch veneer rather than
+                // the managed method pointer recorded in metadata. Resolve only a
+                // recognised, bounded veneer chain, and only accept a final address
+                // that is actually present in MethodsByAddress.
+                var currentAddress = address;
+                for (var hop = 0; hop < 4; hop++)
+                {
+                    if (!TryResolveArmLdrIpAddPcVeneer(currentAddress, out var nextAddress)
+                        || nextAddress == currentAddress)
+                        break;
+
+                    currentAddress = nextAddress;
+                    if (!TryGetMethodCandidates(currentAddress, out candidates, out matchedAddress))
+                        continue;
+
+                    address = matchedAddress;
+                    break;
+                }
+            }
+
             var callee = candidates is { Count: 1 } ? candidates[0] : null;
             var call = callee?.IsVoid == true ? Add(OpCode.CallVoid, new Immediate((long)address))
                 : Add(OpCode.Call, new Immediate((long)address), Reg("r0"));
             if (callee?.IsVoid == true) call.ImplicitDefinition = Reg("r0");
             call.AddOperands(callee != null ? Convention.ResolveForCall(callee) : Convention.ResolveForUnmanaged(method.AppContext, address));
             InvalidateCall();
+        }
+
+        private bool TryGetMethodCandidates(
+            ulong requestedAddress,
+            out List<MethodAnalysisContext>? candidates,
+            out ulong matchedAddress)
+        {
+            if (method.AppContext.MethodsByAddress.TryGetValue(requestedAddress, out candidates))
+            {
+                matchedAddress = requestedAddress;
+                return true;
+            }
+
+            matchedAddress = requestedAddress & ~1UL;
+            return method.AppContext.MethodsByAddress.TryGetValue(matchedAddress, out candidates);
+        }
+
+        private bool TryResolveArmLdrIpAddPcVeneer(ulong address, out ulong targetAddress)
+        {
+            targetAddress = 0;
+            if ((address & 3UL) != 0 || address > ulong.MaxValue - 11)
+                return false;
+
+            var binary = method.AppContext.Binary;
+            if (!binary.TryMapVirtualAddressToRaw(address, out var rawStart)
+                || rawStart < 0
+                || rawStart > binary.RawLength - 12
+                || !binary.TryMapVirtualAddressToRaw(address + 11, out var rawLastByte)
+                || rawLastByte != rawStart + 11)
+                return false;
+
+            var bytes = binary.GetRawBinaryContent().Slice((int)rawStart, 12).ToArray();
+            return ArmV7VeneerUtils.TryResolveArmLdrIpAddPcVeneer(
+                address, bytes, binary.IsLittleEndian, out targetAddress);
         }
 
         private void IndirectTailBranch(IOperand target)

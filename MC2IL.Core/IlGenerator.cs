@@ -41,6 +41,16 @@ public static class IlGenerator
     public static void GenerateIl(MethodAnalysisContext context, MethodDefinition definition)
     {
         var graph = context.ControlFlowGraph!;
+        // Diagnostic-only switch used to separate ISIL-to-CIL generation defects from
+        // defects introduced by optional post-generation expression/branch optimizers.
+        var disableCilOptimizations = string.Equals(
+            Environment.GetEnvironmentVariable("MC2IL_DISABLE_CIL_OPTIMIZATIONS"),
+            "1",
+            StringComparison.Ordinal);
+        var traceCilOptimizations = string.Equals(
+            Environment.GetEnvironmentVariable("MC2IL_TRACE_CIL_OPTIMIZATIONS"),
+            "1",
+            StringComparison.Ordinal);
         var assembly = context.DeclaringType!.DeclaringAssembly;
         var module = definition.DeclaringModule!;
         var factory = module.CorLibTypeFactory;
@@ -188,32 +198,42 @@ public static class IlGenerator
             }
         }
 
-        // Keep simple temporaries out of logging calls, conditions, and returns. Run this after
-        // generating every block so a single-use value can also be traced across a call's fallthrough.
-        // Recover direct field expressions when IL2CPP kept one field value alive across
-        // a null guard and an immediate member read. Calls and writes form barriers.
-        InlineRepeatedFieldReads(graph, instructionMap, locals, body);
-        RemoveDominatedStackSlotInitializers(graph, instructionMap);
-        var inlineLocals = FindSingleUseCilLocals(body, locals);
-        foreach (var block in graph.Blocks)
+        if (!disableCilOptimizations)
         {
-            if (block == graph.EntryBlock || block == graph.ExitBlock)
-                continue;
-
-            for (var i = 0; i < block.Instructions.Count; i++)
+            // Keep simple temporaries out of logging calls, conditions, and returns. Run this after
+            // generating every block so a single-use value can also be traced across a call's fallthrough.
+            // Recover direct field expressions when IL2CPP kept one field value alive across
+            // a null guard and an immediate member read. Calls and writes form barriers.
+            InlineRepeatedFieldReads(graph, instructionMap, locals, body);
+            RemoveDominatedStackSlotInitializers(graph, instructionMap);
+            var inlineLocals = FindSingleUseCilLocals(body, locals);
+            foreach (var block in graph.Blocks)
             {
-                InlineReferenceComparisonInputs(block, i, graph, instructionMap, inlineLocals, body);
-                // Keep the field and ldlen together so the comparison can inline the full expression.
-                InlineSingleUseArrayLengthReceiver(block, i, graph, instructionMap, inlineLocals, body);
-                InlineSingleUseFirstInput(block, i, graph, instructionMap, inlineLocals);
-                InlineSingleUseComparisonInput(block, i, graph, instructionMap, inlineLocals, body);
-                InlineSingleUseCallArguments(block, i, graph, instructionMap, inlineLocals, body);
-                if (fieldReadLocals != null)
-                    InlineSingleUseFieldReceiver(block, i, graph, fieldReadLocals, instructionMap, inlineLocals, body);
-                InlineSingleUseLogArgument(block, i, graph, instructionMap, inlineLocals);
-                InlineSingleUseBranchCondition(block, i, graph, instructionMap, inlineLocals);
-                InlineSingleUseReturnValue(block, i, graph, instructionMap, inlineLocals);
+                if (block == graph.EntryBlock || block == graph.ExitBlock)
+                    continue;
+
+                for (var i = 0; i < block.Instructions.Count; i++)
+                {
+                    InlineReferenceComparisonInputs(block, i, graph, instructionMap, inlineLocals, body);
+                    // Keep the field and ldlen together so the comparison can inline the full expression.
+                    InlineSingleUseArrayLengthReceiver(block, i, graph, instructionMap, inlineLocals, body);
+                    InlineSingleUseFirstInput(block, i, graph, instructionMap, inlineLocals);
+                    InlineSingleUseComparisonInput(block, i, graph, instructionMap, inlineLocals, body);
+                    InlineSingleUseCallArguments(block, i, graph, instructionMap, inlineLocals, body);
+                    if (fieldReadLocals != null)
+                        InlineSingleUseFieldReceiver(block, i, graph, fieldReadLocals, instructionMap, inlineLocals, body);
+                    InlineSingleUseLogArgument(block, i, graph, instructionMap, inlineLocals);
+                    InlineSingleUseBranchCondition(block, i, graph, instructionMap, inlineLocals);
+                    InlineSingleUseReturnValue(block, i, graph, instructionMap, inlineLocals);
+                }
             }
+
+        }
+        else
+        {
+            Logger.WarnNewline(
+                $"CIL_DIAGNOSTIC_MODE=NO_OPT Method={context.FullNameWithSignature}",
+                "IlGenerator");
         }
 
         var exitEntry = new CilInstruction(CilOpCodes.Ret);
@@ -287,12 +307,30 @@ public static class IlGenerator
             EmitUnrecoveredReturn(context, definition, writeLine);
         }
 
-        CilSingleUseMathInliner.Run(body, locals);
-        CilBranchCleanup.Run(body);
-        // The expression passes can leave their original constant stack-slot initializer unread.
-        RemoveUnreadSimpleLocalStores(body);
-        RemoveDeadLocalAssignments(body, instructionMap, locals);
-        SetRecoveredMaxStack(body);
+        if (!disableCilOptimizations)
+        {
+            if (traceCilOptimizations)
+                AuditCilOptimizationStage(body, context, "EARLY_EXPRESSION_AND_BRANCH_FIXUPS");
+
+            CilSingleUseMathInliner.Run(body, locals);
+            if (traceCilOptimizations)
+                AuditCilOptimizationStage(body, context, "CIL_SINGLE_USE_MATH_INLINER");
+
+            CilBranchCleanup.Run(body);
+            if (traceCilOptimizations)
+                AuditCilOptimizationStage(body, context, "CIL_BRANCH_CLEANUP");
+
+            // The expression passes can leave their original constant stack-slot initializer unread.
+            RemoveUnreadSimpleLocalStores(body);
+            if (traceCilOptimizations)
+                AuditCilOptimizationStage(body, context, "REMOVE_UNREAD_SIMPLE_LOCAL_STORES");
+
+            RemoveDeadLocalAssignments(body, instructionMap, locals);
+            if (traceCilOptimizations)
+                AuditCilOptimizationStage(body, context, "REMOVE_DEAD_LOCAL_ASSIGNMENTS");
+        }
+
+        SetRecoveredMaxStack(body, context, disableCilOptimizations);
     }
 
     private static Dictionary<LocalVariable, CilLocalVariable> FindSingleUseCilLocals(CilMethodBody body,
@@ -348,9 +386,17 @@ public static class IlGenerator
             var generated = pair.Value;
             if (source is not { OpCode: OpCode.Move, Operands: [LocalVariable destination, var value] }
                 || !locals.TryGetValue(destination, out var cilLocal)
-                || readLocals.Contains(cilLocal))
+                || readLocals.Contains(cilLocal)
+                || generated.Count == 0
+                || generated[^1] is not { OpCode: var storeOpcode, Operand: var storedLocal }
+                || storeOpcode != CilOpCodes.Stloc
+                || !ReferenceEquals(storedLocal, cilLocal))
                 continue;
 
+            // A single-use inliner can move this value onto the evaluation stack by replacing
+            // the producer's stloc and the consumer's ldloc with nops. In that case the local has
+            // no remaining reads, but the producer instructions are still live stack input. Only
+            // erase a dead assignment while its terminal store is still present.
             var pureValue = value is LocalVariable or Immediate or StringLiteral or FloatLiteral or DoubleLiteral or TypeAnalysisContext;
             var diagnosticCall = value is MemoryOperand
                 ? generated.FindLastIndex(emitted => emitted.OpCode.Code is CilCode.Call or CilCode.Callvirt)
@@ -620,14 +666,55 @@ public static class IlGenerator
     private static bool IsNonThrowingFloatDivision(Instruction instruction) =>
         instruction.Destination is LocalVariable { Type.FullName: "System.Single" or "System.Double" };
 
-    private static void SetRecoveredMaxStack(CilMethodBody body)
+    private static void AuditCilOptimizationStage(
+        CilMethodBody body,
+        MethodAnalysisContext context,
+        string stage)
+    {
+        try
+        {
+            var maxStack = body.ComputeMaxStack();
+            Logger.InfoNewline(
+                $"CIL_OPT_AUDIT=PASS Stage={stage} Method={context.FullNameWithSignature} "
+                + $"RVA=0x{context.Rva:X} Instructions={body.Instructions.Count} MaxStack={maxStack}",
+                "IlGenerator");
+        }
+        catch (StackImbalanceException exception)
+        {
+            Logger.WarnNewline(
+                $"CIL_OPT_AUDIT=FAIL Stage={stage} Method={context.FullNameWithSignature} "
+                + $"RVA=0x{context.Rva:X} Instructions={body.Instructions.Count} "
+                + $"Exception={exception.Message}",
+                "IlGenerator");
+        }
+    }
+
+    private static void SetRecoveredMaxStack(
+        CilMethodBody body,
+        MethodAnalysisContext context,
+        bool reportSuccessfulAudit)
     {
         try
         {
             body.MaxStack = body.ComputeMaxStack();
+            if (reportSuccessfulAudit)
+            {
+                Logger.InfoNewline(
+                    $"CIL_STACK_AUDIT=PASS Method={context.FullNameWithSignature} "
+                    + $"RVA=0x{context.Rva:X} Instructions={body.Instructions.Count} MaxStack={body.MaxStack}",
+                    "IlGenerator");
+            }
         }
-        catch (StackImbalanceException)
+        catch (StackImbalanceException exception)
         {
+            var warning =
+                $"CIL_STACK_AUDIT=FAIL Method={context.FullNameWithSignature} "
+                + $"RVA=0x{context.Rva:X} Instructions={body.Instructions.Count} "
+                + $"Exception={exception.Message}. The body is retained for inspection; "
+                + "the fallback MaxStack value does not repair an unbalanced CIL body.";
+            Logger.WarnNewline(warning, "IlGenerator");
+            context.AddWarning(warning);
+
             // Keep partially recovered bodies available for inspection. In a balanced CIL
             // method each loop has zero net stack growth, so the total push count is an
             // upper bound. This fallback sets the header only; it cannot balance the CIL.
