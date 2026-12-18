@@ -106,6 +106,64 @@ public class MethodRecoveryAuditReportTests
         }
     }
 
+
+    [Test]
+    public void NoNativePointerTotalsSeparateAbstractAndConcreteMetadataMethods()
+    {
+        var entries = new ConcurrentBag<MethodRecoveryAuditEntry>
+        {
+            new()
+            {
+                Assembly = "Test",
+                Type = "IExpectedAbstract",
+                Method = "System.Void IExpectedAbstract::Run()",
+                Status = "NoNativePointer",
+                IsMetadataDefinition = true,
+                MetadataToken = 0x06000001,
+                IsAbstractMetadataMethod = true,
+                MetadataFlagsHex = "0x05C6",
+                MetadataImplementationFlagsHex = "0x0000",
+                NativePointer = "0x00000000"
+            },
+            new()
+            {
+                Assembly = "Test",
+                Type = "UnexpectedConcrete",
+                Method = "System.Void UnexpectedConcrete::Run()",
+                Status = "NoNativePointer",
+                IsMetadataDefinition = true,
+                MetadataToken = 0x06000002,
+                IsAbstractMetadataMethod = false,
+                MetadataFlagsHex = "0x0096",
+                MetadataImplementationFlagsHex = "0x0000",
+                NativePointer = "0x00000000"
+            }
+        };
+
+        var outputRoot = Path.Combine(Path.GetTempPath(), "mc2il-audit-no-pointer-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            MethodRecoveryAuditReport.Write(_context, entries, outputRoot);
+
+            using var report = JsonDocument.Parse(File.ReadAllText(Path.Combine(outputRoot, "recovery-audit.json")));
+            var totals = report.RootElement.GetProperty("Totals");
+
+            Assert.That(totals.GetProperty("NoNativePointerAbstractMetadataMethods").GetInt32(), Is.EqualTo(1));
+            Assert.That(totals.GetProperty("NoNativePointerConcreteMetadataMethods").GetInt32(), Is.EqualTo(1));
+
+            var methods = report.RootElement.GetProperty("Methods").EnumerateArray().ToArray();
+            Assert.That(methods.Single(method => method.GetProperty("Type").GetString() == "IExpectedAbstract")
+                .GetProperty("IsAbstractMetadataMethod").GetBoolean(), Is.True);
+            Assert.That(methods.Single(method => method.GetProperty("Type").GetString() == "UnexpectedConcrete")
+                .GetProperty("MetadataImplementationFlagsHex").GetString(), Is.EqualTo("0x0000"));
+        }
+        finally
+        {
+            if (Directory.Exists(outputRoot))
+                Directory.Delete(outputRoot, recursive: true);
+        }
+    }
+
     [Test]
     public void AuditTotalsSeparateMetadataDefinitionsFromSyntheticMethods()
     {
