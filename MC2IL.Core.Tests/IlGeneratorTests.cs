@@ -311,6 +311,56 @@ public class IlGeneratorTests
     }
 
     [Test]
+    public void DeadLocalCleanupRejectsNonContiguousGeneratedSequences()
+    {
+        var module = new ModuleDefinition("NonContiguousCleanup.dll");
+        var type = new TypeDefinition("Tests", "NonContiguousCleanup", TypeAttributes.Public);
+        module.TopLevelTypes.Add(type);
+        var factory = module.CorLibTypeFactory;
+        var method = new MethodDefinition("Recovered", MethodAttributes.Static,
+            MethodSignature.CreateStatic(factory.Void));
+        type.Methods.Add(method);
+
+        var body = new CilMethodBody();
+        method.CilMethodBody = body;
+        var deadLocal = new CilLocalVariable(factory.Int32);
+        body.LocalVariables.Add(deadLocal);
+
+        // These two instructions are mapped to one source move, but another
+        // stack operation separates them in the actual method body. Treating the
+        // map entry as one contiguous expression would delete the value consumed
+        // by the intervening pop and leave the method with an underflow.
+        var mappedLoad = new CilInstruction(CilOpCodes.Ldc_I4_1);
+        var interveningPop = new CilInstruction(CilOpCodes.Pop);
+        var interveningLoad = new CilInstruction(CilOpCodes.Ldc_I4_2);
+        var mappedStore = new CilInstruction(CilOpCodes.Stloc, deadLocal);
+        body.Instructions.Add(mappedLoad);
+        body.Instructions.Add(interveningPop);
+        body.Instructions.Add(interveningLoad);
+        body.Instructions.Add(mappedStore);
+        body.Instructions.Add(CilOpCodes.Ret);
+
+        Assert.That(body.ComputeMaxStack(), Is.EqualTo(1));
+
+        var destination = new LocalVariable("dead", new Register(null, "r0"));
+        var source = new Instruction(0, OpCode.Move, destination, Imm(1));
+        var instructionMap = new Dictionary<Instruction, List<CilInstruction>>
+        {
+            [source] = [mappedLoad, mappedStore]
+        };
+        var locals = new Dictionary<LocalVariable, CilLocalVariable>
+        {
+            [destination] = deadLocal
+        };
+
+        IlGenerator.RemoveDeadLocalAssignments(body, instructionMap, locals);
+
+        Assert.That(mappedLoad.OpCode, Is.EqualTo(CilOpCodes.Ldc_I4_1));
+        Assert.That(mappedStore.OpCode, Is.EqualTo(CilOpCodes.Stloc));
+        Assert.That(body.ComputeMaxStack(), Is.EqualTo(1));
+    }
+
+    [Test]
     public void DeadNativeMemoryAssignmentWithCallBasedAddressKeepsTheEvaluationStackBalanced()
     {
         var module = new ModuleDefinition("NativeMemoryCleanup.dll");
