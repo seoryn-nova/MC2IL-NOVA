@@ -240,6 +240,32 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
                 }
                 if (_result.Count == start) Add(OpCode.Nop);
                 if (!_labels.ContainsKey(instruction.Address)) _labels.Add(instruction.Address, _result[start]);
+
+                // Do not lift literal pools or adjacent functions as part of this body.
+                // If a previously encountered in-method branch targets a later block,
+                // resume at that exact decoded instruction instead of scanning the gap.
+                if (IsUnconditionalLinearTerminator(instruction))
+                {
+                    var nextTarget = _branches
+                        .Select(branch => branch.Address)
+                        .Where(target => target > instruction.Address && !_labels.ContainsKey(target))
+                        .Distinct()
+                        .OrderBy(target => target)
+                        .FirstOrDefault();
+
+                    if (nextTarget == 0)
+                        break;
+
+                    var targetIndex = native.FindIndex(candidate => candidate.Address == nextTarget);
+                    if (targetIndex <= instructionIndex)
+                    {
+                        method.AnalysisWarnings.Add(
+                            $"ARMv7: forward branch target 0x{nextTarget:X} was not present in the decoded method body.");
+                        break;
+                    }
+
+                    instructionIndex = targetIndex - 1;
+                }
             }
 
             foreach (var (branch, address) in _branches)
@@ -310,6 +336,38 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
             return (instruction.Mnemonic.StartsWith("ldm", StringComparison.Ordinal)
                     || instruction.Mnemonic.StartsWith("pop", StringComparison.Ordinal))
                 && operands.Any(operand => operand is { Type: ArmOperandType.Register, Register.Name: "pc" });
+        }
+
+        private static bool IsUnconditionalLinearTerminator(ArmInstruction instruction)
+        {
+            if (instruction.Details.ConditionCode is not (ArmConditionCode.ARM_CC_AL or ArmConditionCode.Invalid))
+                return false;
+
+            var operands = instruction.Details.Operands;
+
+            // A direct unconditional branch either names an in-body target (handled by
+            // the pending-target logic above) or is lifted as a tail call and return.
+            if (instruction.Id == ArmInstructionId.ARM_INS_B)
+                return true;
+
+            if (instruction.Id == ArmInstructionId.ARM_INS_BX)
+                return operands.FirstOrDefault() is { Type: ArmOperandType.Register, Register.Name: "lr" };
+
+            if (instruction.Id == ArmInstructionId.ARM_INS_POP)
+                return operands.Any(operand => operand is { Type: ArmOperandType.Register, Register.Name: "pc" });
+
+            if (instruction.Id is ArmInstructionId.ARM_INS_LDM or ArmInstructionId.ARM_INS_LDMIB
+                or ArmInstructionId.ARM_INS_LDMDA or ArmInstructionId.ARM_INS_LDMDB)
+            {
+                return instruction.Details.WriteBack
+                    && operands.FirstOrDefault() is { Type: ArmOperandType.Register, Register.Name: "sp" }
+                    && operands.Any(operand => operand is { Type: ArmOperandType.Register, Register.Name: "pc" });
+            }
+
+            return instruction.Id == ArmInstructionId.ARM_INS_MOV
+                && operands.Length == 2
+                && operands[0] is { Type: ArmOperandType.Register, Register.Name: "pc" }
+                && operands[1] is { Type: ArmOperandType.Register, Register.Name: "lr" };
         }
 
         private void LiftInstruction(ArmInstruction instruction)
