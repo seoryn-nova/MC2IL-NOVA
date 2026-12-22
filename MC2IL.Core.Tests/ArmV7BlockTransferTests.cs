@@ -309,12 +309,14 @@ public class ArmV7BlockTransferTests
     }
 
     [Test]
-    public void PredicationGroupStopsBeforeAnInstructionTargetedByAnInternalBranch()
+    public void UnconditionalBranchSkipsUnreachablePredicatedCodeAndEntersTargetPrelude()
     {
-        // cmp r0, #0 ; b 0x100c ; moveq r1, #1 ; addeq r2, r2, #1 ; mov r3, r4
-        // The raw byte slice is attached by Lift(), so the branch is resolved as internal.
+        // cmp r0, #0 ; b 0x100c ; unreachable moveq r1, #1 ;
+        // target: addeq r2, r2, #1 ; mov r3, r4
+        // The branch must skip the unreachable MOVEQ and enter the ADD's predicate prelude.
         var code = Lift("000050E3000000EA0110A003012082020430A0E1");
         var guards = code.Where(instruction => instruction.OpCode == OpCode.ConditionalJump).ToArray();
+        var branch = code.Single(instruction => instruction.OpCode == OpCode.Jump);
         var branchTarget = code.Single(instruction =>
             instruction.OpCode == OpCode.Add
             && instruction.Operands[0] is Register { Name: "r2" });
@@ -322,17 +324,19 @@ public class ArmV7BlockTransferTests
             instruction.OpCode == OpCode.Move
             && instruction.Operands[0] is Register { Name: "r3" });
 
-        Assert.That(guards, Has.Length.EqualTo(2));
+        Assert.That(guards, Has.Length.EqualTo(1));
+        Assert.That(code.Any(instruction =>
+            instruction.OpCode == OpCode.Move
+            && instruction.Operands[0] is Register { Name: "r1" }), Is.False);
 
-        // The internal branch enters the Add's predication prelude. It must not jump
-        // past the condition evaluation directly into the Add body.
-        var branchTargetEntry = guards[0].Operands[0] as Instruction;
+        // The direct branch must target the entry prelude (NOT + guard), not the ADD body.
+        var branchTargetEntry = branch.Operands[0] as Instruction;
         Assert.That(branchTargetEntry, Is.Not.Null);
         Assert.That(branchTargetEntry!.OpCode, Is.EqualTo(OpCode.Not));
-        var branchTargetEntryIndex = Array.IndexOf(code, branchTargetEntry);
-        Assert.That(code[branchTargetEntryIndex + 1], Is.SameAs(guards[1]));
-        Assert.That(Array.IndexOf(code, branchTarget), Is.GreaterThan(Array.IndexOf(code, guards[1])));
-        Assert.That(guards[1].Operands[0], Is.SameAs(fallthrough));
+        var targetEntryIndex = Array.IndexOf(code, branchTargetEntry);
+        Assert.That(code[targetEntryIndex + 1], Is.SameAs(guards[0]));
+        Assert.That(Array.IndexOf(code, branchTarget), Is.GreaterThan(Array.IndexOf(code, guards[0])));
+        Assert.That(guards[0].Operands[0], Is.SameAs(fallthrough));
     }
 
     [Test]
