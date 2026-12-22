@@ -383,14 +383,19 @@ public class ArmV7BlockTransferTests
             "0080BDE8",
             method);
 
-        var forwardBranch = code.Single(instruction => instruction.OpCode == OpCode.Jump);
+        var jumps = code.Where(instruction => instruction.OpCode == OpCode.Jump).ToArray();
         var backwardBranch = code.Single(instruction => instruction.OpCode == OpCode.ConditionalJump);
         var loopBody = code.Single(instruction =>
             instruction.OpCode == OpCode.Move
             && instruction.Operands[0] is Register { Name: "r1" });
 
-        Assert.That(forwardBranch.Operands[0], Is.InstanceOf<Instruction>());
+        Assert.That(jumps, Has.Length.EqualTo(2));
+        Assert.That(jumps[0].Operands[0], Is.InstanceOf<Instruction>());
         Assert.That(backwardBranch.Operands[0], Is.SameAs(loopBody));
+
+        // The loop body is emitted after the condition/exit block. Its natural fallthrough
+        // must become an explicit jump back to the already-emitted condition block.
+        Assert.That(jumps[1].Operands[0], Is.SameAs(jumps[0].Operands[0]));
         Assert.That(code.Any(instruction => instruction.OpCode == OpCode.NotImplemented), Is.False);
         Assert.That(code.Count(instruction => instruction.OpCode == OpCode.Return), Is.EqualTo(1));
     }
