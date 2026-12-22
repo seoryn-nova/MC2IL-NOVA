@@ -801,7 +801,6 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
         {
             var details = instruction.Details;
             var operands = details.Operands;
-            // A transfer involving PC or user-mode registers has semantics beyond a series of word moves.
             if (details.IsUserMode || operands.Length < 2
                 || operands[0] is not { Type: ArmOperandType.Register, Register.Name: { } baseName }
                 || baseName is "pc" or "invalid" or "")
@@ -815,18 +814,37 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
             if (baseName != "sp")
                 return false;
 
-            var registers = new Register[operands.Length - 1];
+            // LDM sp!, {..., pc} is the common ARM return epilogue. The PC register is
+            // the highest register in the ascending transfer list, so it occupies the
+            // final stack slot. Model the ordinary register restores, full stack writeback,
+            // and managed return rather than degrading the entire instruction to NI.
+            var hasPc = operands.Skip(1).Any(operand =>
+                operand is { Type: ArmOperandType.Register, Register.Name: "pc" });
+            var returns = hasPc && load && details.WriteBack
+                && operands[^1] is { Type: ArmOperandType.Register, Register.Name: "pc" };
+            if (hasPc && !returns)
+                return false;
+
+            var registers = new Register?[operands.Length - 1];
             for (var i = 0; i < registers.Length; i++)
             {
                 if (operands[i + 1] is not { Type: ArmOperandType.Register, Register.Name: { } name }
-                    || name is "pc" or "sp" or "invalid" or ""
-                    || details.WriteBack && name == baseName)
+                    || name is "sp" or "invalid" or "")
                     return false;
+
+                if (name == "pc")
+                {
+                    if (!returns || i != registers.Length - 1)
+                        return false;
+                    continue;
+                }
+
                 registers[i] = Reg(name);
             }
 
             const int wordSize = 4;
-            var byteCount = registers.Length * wordSize;
+            // Count PC as a transferred word even though it becomes a CIL Return.
+            var byteCount = (operands.Length - 1) * wordSize;
             // The lowest-numbered register always transfers at the lowest address, even for DA and DB.
             var firstOffset = id switch
             {
@@ -838,9 +856,12 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
 
             for (var i = 0; i < registers.Length; i++)
             {
+                if (registers[i] is not { } register)
+                    continue;
+
                 var offset = firstOffset + i * wordSize;
                 IOperand address = new StackOffset(offset);
-                var transfer = load ? Move(registers[i], address) : Add(OpCode.Move, address, registers[i]);
+                var transfer = load ? Move(register, address) : Add(OpCode.Move, address, register);
                 transfer.MemoryAccessSize = wordSize;
             }
 
@@ -851,6 +872,10 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
                 var delta = decrement ? -byteCount : byteCount;
                 Add(OpCode.ShiftStack, new Immediate(delta));
             }
+
+            if (returns)
+                Return();
+
             return true;
         }
 
