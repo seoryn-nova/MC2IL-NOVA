@@ -16,6 +16,18 @@ public class ArmV7BlockTransferTests
         public override ulong UnderlyingPointer => thumb ? 0x1001UL : 0x1000UL;
     }
 
+    private sealed class SyntheticVoidMethod(ApplicationAnalysisContext app)
+        : MethodAnalysisContext(null, app.SystemTypes.SystemObjectType)
+    {
+        private readonly ApplicationAnalysisContext _app = app;
+
+        public override ulong UnderlyingPointer => 0x1000UL;
+        public override string DefaultName => "SyntheticVoidMethod";
+        public override TypeAnalysisContext DefaultReturnType => _app.SystemTypes.SystemVoidType;
+        public override MethodAttributes DefaultAttributes => MethodAttributes.Private | MethodAttributes.Static;
+        public override MethodImplAttributes DefaultImplAttributes => MethodImplAttributes.Managed;
+    }
+
     [TestCase("12008DE8", 0)] // STMIA sp, {r1, r4}
     [TestCase("12008DE9", 4)] // STMIB
     [TestCase("12000DE8", -4)] // STMDA
@@ -297,12 +309,14 @@ public class ArmV7BlockTransferTests
     }
 
     [Test]
-    public void PredicationGroupStopsBeforeAnInstructionTargetedByAnInternalBranch()
+    public void UnconditionalBranchSkipsUnreachablePredicatedCodeAndEntersTargetPrelude()
     {
-        // cmp r0, #0 ; b 0x100c ; moveq r1, #1 ; addeq r2, r2, #1 ; mov r3, r4
-        // The raw byte slice is attached by Lift(), so the branch is resolved as internal.
+        // cmp r0, #0 ; b 0x100c ; unreachable moveq r1, #1 ;
+        // target: addeq r2, r2, #1 ; mov r3, r4
+        // The branch must skip the unreachable MOVEQ and enter the ADD's predicate prelude.
         var code = Lift("000050E3000000EA0110A003012082020430A0E1");
         var guards = code.Where(instruction => instruction.OpCode == OpCode.ConditionalJump).ToArray();
+        var branch = code.Single(instruction => instruction.OpCode == OpCode.Jump);
         var branchTarget = code.Single(instruction =>
             instruction.OpCode == OpCode.Add
             && instruction.Operands[0] is Register { Name: "r2" });
@@ -310,17 +324,75 @@ public class ArmV7BlockTransferTests
             instruction.OpCode == OpCode.Move
             && instruction.Operands[0] is Register { Name: "r3" });
 
-        Assert.That(guards, Has.Length.EqualTo(2));
+        Assert.That(guards, Has.Length.EqualTo(1));
+        Assert.That(code.Any(instruction =>
+            instruction.OpCode == OpCode.Move
+            && instruction.Operands[0] is Register { Name: "r1" }), Is.False);
 
-        // The internal branch enters the Add's predication prelude. It must not jump
-        // past the condition evaluation directly into the Add body.
-        var branchTargetEntry = guards[0].Operands[0] as Instruction;
+        // The direct branch must target the entry prelude (NOT + guard), not the ADD body.
+        var branchTargetEntry = branch.Operands[0] as Instruction;
         Assert.That(branchTargetEntry, Is.Not.Null);
         Assert.That(branchTargetEntry!.OpCode, Is.EqualTo(OpCode.Not));
-        var branchTargetEntryIndex = Array.IndexOf(code, branchTargetEntry);
-        Assert.That(code[branchTargetEntryIndex + 1], Is.SameAs(guards[1]));
-        Assert.That(Array.IndexOf(code, branchTarget), Is.GreaterThan(Array.IndexOf(code, guards[1])));
-        Assert.That(guards[1].Operands[0], Is.SameAs(fallthrough));
+        var targetEntryIndex = Array.IndexOf(code, branchTargetEntry);
+        Assert.That(code[targetEntryIndex + 1], Is.SameAs(guards[0]));
+        Assert.That(Array.IndexOf(code, branchTarget), Is.GreaterThan(Array.IndexOf(code, guards[0])));
+        Assert.That(guards[0].Operands[0], Is.SameAs(fallthrough));
+    }
+
+    [Test]
+    public void ReturnSkipsLiteralPoolAndResumesAtPendingForwardBranchTarget()
+    {
+        MC2IL.Core.MC2ILApi.ResetInternalState();
+        var appContext = TestGameLoader.LoadSimple2019Game();
+        var method = new SyntheticVoidMethod(appContext);
+
+        // cmp r0, #0; beq 0x1010; pop {pc}; literal-pool word;
+        // target: mov r0, #2; pop {pc}; trailing adjacent code/data.
+        // The words at 0x100C and 0x1018 decode as valid MOVs but must not be lifted.
+        var code = Lift("000050E30100000A0080BDE80100A0E30200A0E30080BDE80300A0E3", method);
+
+        var returnValueMoves = code.Where(instruction =>
+            instruction.OpCode == OpCode.Move
+            && instruction.Operands[0] is Register { Name: "r0" }).ToArray();
+
+        Assert.That(returnValueMoves, Has.Length.EqualTo(1));
+        Assert.That(returnValueMoves[0].Operands[1], Is.EqualTo(new Immediate(2)));
+
+        var branch = code.Single(instruction => instruction.OpCode == OpCode.ConditionalJump);
+        Assert.That(branch.Operands[0], Is.SameAs(returnValueMoves[0]));
+        Assert.That(code.Count(instruction => instruction.OpCode == OpCode.Return), Is.EqualTo(2));
+    }
+
+    [Test]
+    public void ForwardBranchCanSkipBlockThatIsLaterReachedByBackwardLoopBranch()
+    {
+        MC2IL.Core.MC2ILApi.ResetInternalState();
+        var appContext = TestGameLoader.LoadSimple2019Game();
+        var method = new SyntheticVoidMethod(appContext);
+
+        // cmp r0, #0; b 0x1010; skipped mov r1, #1; mov r3, r4;
+        // loop condition: cmp r2, #3; blt 0x1008; pop {pc}.
+        // The entry branch skips the loop body, but the later back-edge reaches it.
+        var code = Lift(
+            "000050E3" +
+            "010000EA" +
+            "0110A0E3" +
+            "0430A0E1" +
+            "030052E3" +
+            "FBFFFFBA" +
+            "0080BDE8",
+            method);
+
+        var forwardBranch = code.Single(instruction => instruction.OpCode == OpCode.Jump);
+        var backwardBranch = code.Single(instruction => instruction.OpCode == OpCode.ConditionalJump);
+        var loopBody = code.Single(instruction =>
+            instruction.OpCode == OpCode.Move
+            && instruction.Operands[0] is Register { Name: "r1" });
+
+        Assert.That(forwardBranch.Operands[0], Is.InstanceOf<Instruction>());
+        Assert.That(backwardBranch.Operands[0], Is.SameAs(loopBody));
+        Assert.That(code.Any(instruction => instruction.OpCode == OpCode.NotImplemented), Is.False);
+        Assert.That(code.Count(instruction => instruction.OpCode == OpCode.Return), Is.EqualTo(1));
     }
 
     private static Instruction[] Lift(string bytes, bool thumb = false)

@@ -200,10 +200,28 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
             // Collapse adjacent instructions guarded by the same ARM condition when the
             // condition flags remain stable. This avoids synthetic PHIs for register values
             // that are only live on the matching predicate path.
+            //
+            // Walk reachable blocks rather than assuming every skipped byte range is dead.
+            // A forward unconditional branch can skip over a loop body whose back-edge is
+            // only discovered later (for example Recycle's B -> loop condition -> BLT body).
+            // Keep a visited-address set so a back-edge can cause an earlier block to be
+            // emitted once without duplicating already-lifted blocks or entering literal pools.
             var guardedUntilIndex = 0;
-            for (var instructionIndex = 0; instructionIndex < native.Count; instructionIndex++)
+            var visitedAddresses = new HashSet<long>();
+            var instructionIndex = 0;
+            while (instructionIndex < native.Count)
             {
                 var instruction = native[instructionIndex];
+
+                if (!visitedAddresses.Add(instruction.Address))
+                {
+                    if (!TryResumePendingBranch(ref instructionIndex))
+                        break;
+
+                    guardedUntilIndex = 0;
+                    continue;
+                }
+
                 if (resetAt.Contains(instruction.Address)) _constants.Clear();
                 var start = _result.Count;
                 if (instruction.Id == ArmInstructionId.Invalid)
@@ -240,6 +258,17 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
                 }
                 if (_result.Count == start) Add(OpCode.Nop);
                 if (!_labels.ContainsKey(instruction.Address)) _labels.Add(instruction.Address, _result[start]);
+
+                if (IsUnconditionalLinearTerminator(instruction))
+                {
+                    if (!TryResumePendingBranch(ref instructionIndex))
+                        break;
+
+                    guardedUntilIndex = 0;
+                    continue;
+                }
+
+                instructionIndex++;
             }
 
             foreach (var (branch, address) in _branches)
@@ -310,6 +339,63 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
             return (instruction.Mnemonic.StartsWith("ldm", StringComparison.Ordinal)
                     || instruction.Mnemonic.StartsWith("pop", StringComparison.Ordinal))
                 && operands.Any(operand => operand is { Type: ArmOperandType.Register, Register.Name: "pc" });
+        }
+
+        private bool TryResumePendingBranch(ref int instructionIndex)
+        {
+            var pendingTargets = _branches
+                .Select(branch => branch.Address)
+                .Where(target => !_labels.ContainsKey(target))
+                .Distinct()
+                .OrderBy(target => target);
+
+            foreach (var target in pendingTargets)
+            {
+                var targetIndex = native.FindIndex(candidate => candidate.Address == target);
+                if (targetIndex < 0)
+                {
+                    method.AnalysisWarnings.Add(
+                        $"ARMv7: branch target 0x{target:X} was not present in the decoded method body.");
+                    continue;
+                }
+
+                instructionIndex = targetIndex;
+                return true;
+            }
+
+            return false;
+        }
+
+        private static bool IsUnconditionalLinearTerminator(ArmInstruction instruction)
+        {
+            if (instruction.Details.ConditionCode is not (ArmConditionCode.ARM_CC_AL or ArmConditionCode.Invalid))
+                return false;
+
+            var operands = instruction.Details.Operands;
+
+            // A direct unconditional branch either names an in-body target (handled by
+            // the pending-target logic above) or is lifted as a tail call and return.
+            if (instruction.Id == ArmInstructionId.ARM_INS_B)
+                return true;
+
+            if (instruction.Id == ArmInstructionId.ARM_INS_BX)
+                return operands.FirstOrDefault() is { Type: ArmOperandType.Register, Register.Name: "lr" };
+
+            if (instruction.Id == ArmInstructionId.ARM_INS_POP)
+                return operands.Any(operand => operand is { Type: ArmOperandType.Register, Register.Name: "pc" });
+
+            if (instruction.Id is ArmInstructionId.ARM_INS_LDM or ArmInstructionId.ARM_INS_LDMIB
+                or ArmInstructionId.ARM_INS_LDMDA or ArmInstructionId.ARM_INS_LDMDB)
+            {
+                return instruction.Details.WriteBack
+                    && operands.FirstOrDefault() is { Type: ArmOperandType.Register, Register.Name: "sp" }
+                    && operands.Any(operand => operand is { Type: ArmOperandType.Register, Register.Name: "pc" });
+            }
+
+            return instruction.Id == ArmInstructionId.ARM_INS_MOV
+                && operands.Length == 2
+                && operands[0] is { Type: ArmOperandType.Register, Register.Name: "pc" }
+                && operands[1] is { Type: ArmOperandType.Register, Register.Name: "lr" };
         }
 
         private void LiftInstruction(ArmInstruction instruction)
@@ -743,7 +829,6 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
         {
             var details = instruction.Details;
             var operands = details.Operands;
-            // A transfer involving PC or user-mode registers has semantics beyond a series of word moves.
             if (details.IsUserMode || operands.Length < 2
                 || operands[0] is not { Type: ArmOperandType.Register, Register.Name: { } baseName }
                 || baseName is "pc" or "invalid" or "")
@@ -757,18 +842,37 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
             if (baseName != "sp")
                 return false;
 
-            var registers = new Register[operands.Length - 1];
+            // LDM sp!, {..., pc} is the common ARM return epilogue. The PC register is
+            // the highest register in the ascending transfer list, so it occupies the
+            // final stack slot. Model the ordinary register restores, full stack writeback,
+            // and managed return rather than degrading the entire instruction to NI.
+            var hasPc = operands.Skip(1).Any(operand =>
+                operand is { Type: ArmOperandType.Register, Register.Name: "pc" });
+            var returns = hasPc && load && details.WriteBack
+                && operands[^1] is { Type: ArmOperandType.Register, Register.Name: "pc" };
+            if (hasPc && !returns)
+                return false;
+
+            var registers = new Register?[operands.Length - 1];
             for (var i = 0; i < registers.Length; i++)
             {
                 if (operands[i + 1] is not { Type: ArmOperandType.Register, Register.Name: { } name }
-                    || name is "pc" or "sp" or "invalid" or ""
-                    || details.WriteBack && name == baseName)
+                    || name is "sp" or "invalid" or "")
                     return false;
+
+                if (name == "pc")
+                {
+                    if (!returns || i != registers.Length - 1)
+                        return false;
+                    continue;
+                }
+
                 registers[i] = Reg(name);
             }
 
             const int wordSize = 4;
-            var byteCount = registers.Length * wordSize;
+            // Count PC as a transferred word even though it becomes a CIL Return.
+            var byteCount = (operands.Length - 1) * wordSize;
             // The lowest-numbered register always transfers at the lowest address, even for DA and DB.
             var firstOffset = id switch
             {
@@ -780,9 +884,12 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
 
             for (var i = 0; i < registers.Length; i++)
             {
+                if (registers[i] is not { } register)
+                    continue;
+
                 var offset = firstOffset + i * wordSize;
                 IOperand address = new StackOffset(offset);
-                var transfer = load ? Move(registers[i], address) : Add(OpCode.Move, address, registers[i]);
+                var transfer = load ? Move(register, address) : Add(OpCode.Move, address, register);
                 transfer.MemoryAccessSize = wordSize;
             }
 
@@ -793,6 +900,10 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
                 var delta = decrement ? -byteCount : byteCount;
                 Add(OpCode.ShiftStack, new Immediate(delta));
             }
+
+            if (returns)
+                Return();
+
             return true;
         }
 
