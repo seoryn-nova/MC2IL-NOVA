@@ -200,10 +200,28 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
             // Collapse adjacent instructions guarded by the same ARM condition when the
             // condition flags remain stable. This avoids synthetic PHIs for register values
             // that are only live on the matching predicate path.
+            //
+            // Walk reachable blocks rather than assuming every skipped byte range is dead.
+            // A forward unconditional branch can skip over a loop body whose back-edge is
+            // only discovered later (for example Recycle's B -> loop condition -> BLT body).
+            // Keep a visited-address set so a back-edge can cause an earlier block to be
+            // emitted once without duplicating already-lifted blocks or entering literal pools.
             var guardedUntilIndex = 0;
-            for (var instructionIndex = 0; instructionIndex < native.Count; instructionIndex++)
+            var visitedAddresses = new HashSet<long>();
+            var instructionIndex = 0;
+            while (instructionIndex < native.Count)
             {
                 var instruction = native[instructionIndex];
+
+                if (!visitedAddresses.Add(instruction.Address))
+                {
+                    if (!TryResumePendingBranch(ref instructionIndex))
+                        break;
+
+                    guardedUntilIndex = 0;
+                    continue;
+                }
+
                 if (resetAt.Contains(instruction.Address)) _constants.Clear();
                 var start = _result.Count;
                 if (instruction.Id == ArmInstructionId.Invalid)
@@ -241,31 +259,16 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
                 if (_result.Count == start) Add(OpCode.Nop);
                 if (!_labels.ContainsKey(instruction.Address)) _labels.Add(instruction.Address, _result[start]);
 
-                // Do not lift literal pools or adjacent functions as part of this body.
-                // If a previously encountered in-method branch targets a later block,
-                // resume at that exact decoded instruction instead of scanning the gap.
                 if (IsUnconditionalLinearTerminator(instruction))
                 {
-                    var nextTarget = _branches
-                        .Select(branch => branch.Address)
-                        .Where(target => target > instruction.Address && !_labels.ContainsKey(target))
-                        .Distinct()
-                        .OrderBy(target => target)
-                        .FirstOrDefault();
-
-                    if (nextTarget == 0)
+                    if (!TryResumePendingBranch(ref instructionIndex))
                         break;
 
-                    var targetIndex = native.FindIndex(candidate => candidate.Address == nextTarget);
-                    if (targetIndex <= instructionIndex)
-                    {
-                        method.AnalysisWarnings.Add(
-                            $"ARMv7: forward branch target 0x{nextTarget:X} was not present in the decoded method body.");
-                        break;
-                    }
-
-                    instructionIndex = targetIndex - 1;
+                    guardedUntilIndex = 0;
+                    continue;
                 }
+
+                instructionIndex++;
             }
 
             foreach (var (branch, address) in _branches)
@@ -336,6 +339,31 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
             return (instruction.Mnemonic.StartsWith("ldm", StringComparison.Ordinal)
                     || instruction.Mnemonic.StartsWith("pop", StringComparison.Ordinal))
                 && operands.Any(operand => operand is { Type: ArmOperandType.Register, Register.Name: "pc" });
+        }
+
+        private bool TryResumePendingBranch(ref int instructionIndex)
+        {
+            var pendingTargets = _branches
+                .Select(branch => branch.Address)
+                .Where(target => !_labels.ContainsKey(target))
+                .Distinct()
+                .OrderBy(target => target);
+
+            foreach (var target in pendingTargets)
+            {
+                var targetIndex = native.FindIndex(candidate => candidate.Address == target);
+                if (targetIndex < 0)
+                {
+                    method.AnalysisWarnings.Add(
+                        $"ARMv7: branch target 0x{target:X} was not present in the decoded method body.");
+                    continue;
+                }
+
+                instructionIndex = targetIndex;
+                return true;
+            }
+
+            return false;
         }
 
         private static bool IsUnconditionalLinearTerminator(ArmInstruction instruction)
