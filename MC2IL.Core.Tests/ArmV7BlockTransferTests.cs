@@ -16,6 +16,18 @@ public class ArmV7BlockTransferTests
         public override ulong UnderlyingPointer => thumb ? 0x1001UL : 0x1000UL;
     }
 
+    private sealed class SyntheticVoidMethod(ApplicationAnalysisContext app)
+        : MethodAnalysisContext(null, app.SystemTypes.SystemObjectType)
+    {
+        private readonly ApplicationAnalysisContext _app = app;
+
+        public override ulong UnderlyingPointer => 0x1000UL;
+        public override string DefaultName => "SyntheticVoidMethod";
+        public override TypeAnalysisContext DefaultReturnType => _app.SystemTypes.SystemVoidType;
+        public override MethodAttributes DefaultAttributes => MethodAttributes.Private | MethodAttributes.Static;
+        public override MethodImplAttributes DefaultImplAttributes => MethodImplAttributes.Managed;
+    }
+
     [TestCase("12008DE8", 0)] // STMIA sp, {r1, r4}
     [TestCase("12008DE9", 4)] // STMIB
     [TestCase("12000DE8", -4)] // STMDA
@@ -321,6 +333,30 @@ public class ArmV7BlockTransferTests
         Assert.That(code[branchTargetEntryIndex + 1], Is.SameAs(guards[1]));
         Assert.That(Array.IndexOf(code, branchTarget), Is.GreaterThan(Array.IndexOf(code, guards[1])));
         Assert.That(guards[1].Operands[0], Is.SameAs(fallthrough));
+    }
+
+    [Test]
+    public void ReturnSkipsLiteralPoolAndResumesAtPendingForwardBranchTarget()
+    {
+        MC2IL.Core.Api.MC2ILApi.ResetInternalState();
+        var appContext = TestGameLoader.LoadSimple2019Game();
+        var method = new SyntheticVoidMethod(appContext);
+
+        // cmp r0, #0; beq 0x1010; pop {pc}; literal-pool word;
+        // target: mov r0, #2; pop {pc}.
+        // The word at 0x100C decodes as a valid MOV but is data and must not be lifted.
+        var code = Lift("000050E30100000A0080BDE80100A0E30200A0E30080BDE8", method);
+
+        var returnValueMoves = code.Where(instruction =>
+            instruction.OpCode == OpCode.Move
+            && instruction.Operands[0] is Register { Name: "r0" }).ToArray();
+
+        Assert.That(returnValueMoves, Has.Length.EqualTo(1));
+        Assert.That(returnValueMoves[0].Operands[1], Is.EqualTo(new Immediate(2)));
+
+        var branch = code.Single(instruction => instruction.OpCode == OpCode.ConditionalJump);
+        Assert.That(branch.Operands[0], Is.SameAs(returnValueMoves[0]));
+        Assert.That(code.Count(instruction => instruction.OpCode == OpCode.Return), Is.EqualTo(2));
     }
 
     private static Instruction[] Lift(string bytes, bool thumb = false)
