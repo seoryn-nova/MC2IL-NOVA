@@ -341,6 +341,31 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
                 && operands.Any(operand => operand is { Type: ArmOperandType.Register, Register.Name: "pc" });
         }
 
+        private bool TryResumePendingBranch(ref int instructionIndex)
+        {
+            var pendingTargets = _branches
+                .Select(branch => branch.Address)
+                .Where(target => !_labels.ContainsKey(target))
+                .Distinct()
+                .OrderBy(target => target);
+
+            foreach (var target in pendingTargets)
+            {
+                var targetIndex = native.FindIndex(candidate => candidate.Address == target);
+                if (targetIndex < 0)
+                {
+                    method.AnalysisWarnings.Add(
+                        $"ARMv7: branch target 0x{target:X} was not present in the decoded method body.");
+                    continue;
+                }
+
+                instructionIndex = targetIndex;
+                return true;
+            }
+
+            return false;
+        }
+
         private static bool IsUnconditionalLinearTerminator(ArmInstruction instruction)
         {
             if (instruction.Details.ConditionCode is not (ArmConditionCode.ARM_CC_AL or ArmConditionCode.Invalid))
