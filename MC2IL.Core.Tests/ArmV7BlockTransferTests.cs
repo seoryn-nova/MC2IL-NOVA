@@ -363,6 +363,38 @@ public class ArmV7BlockTransferTests
         Assert.That(code.Count(instruction => instruction.OpCode == OpCode.Return), Is.EqualTo(2));
     }
 
+    [Test]
+    public void ForwardBranchCanSkipBlockThatIsLaterReachedByBackwardLoopBranch()
+    {
+        MC2IL.Core.MC2ILApi.ResetInternalState();
+        var appContext = TestGameLoader.LoadSimple2019Game();
+        var method = new SyntheticVoidMethod(appContext);
+
+        // cmp r0, #0; b 0x1010; skipped mov r1, #1; mov r3, r4;
+        // loop condition: cmp r2, #3; blt 0x1008; pop {pc}.
+        // The entry branch skips the loop body, but the later back-edge reaches it.
+        var code = Lift(
+            "000050E3" +
+            "010000EA" +
+            "0110A0E3" +
+            "0430A0E1" +
+            "030052E3" +
+            "FBFFFFBA" +
+            "0080BDE8",
+            method);
+
+        var forwardBranch = code.Single(instruction => instruction.OpCode == OpCode.Jump);
+        var backwardBranch = code.Single(instruction => instruction.OpCode == OpCode.ConditionalJump);
+        var loopBody = code.Single(instruction =>
+            instruction.OpCode == OpCode.Move
+            && instruction.Operands[0] is Register { Name: "r1" });
+
+        Assert.That(forwardBranch.Operands[0], Is.Not.EqualTo(new StringLiteral("Unresolved")));
+        Assert.That(backwardBranch.Operands[0], Is.SameAs(loopBody));
+        Assert.That(code.Any(instruction => instruction.OpCode == OpCode.NotImplemented), Is.False);
+        Assert.That(code.Count(instruction => instruction.OpCode == OpCode.Return), Is.EqualTo(1));
+    }
+
     private static Instruction[] Lift(string bytes, bool thumb = false)
         => Lift(bytes, new SyntheticMethod(thumb));
 
