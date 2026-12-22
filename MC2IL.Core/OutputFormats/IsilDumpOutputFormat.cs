@@ -19,66 +19,83 @@ public class IsilDumpOutputFormat : MC2ILOutputFormat
     public override void DoOutput(ApplicationAnalysisContext context, string outputRoot)
     {
         outputRoot = Path.Combine(outputRoot, "IsilDump");
+        var recoveryScope = context.RecoveryScope;
 
-        var numAssemblies = context.Assemblies.Count;
-        var i = 1;
-        foreach (var assembly in context.Assemblies)
-        {
-            Logger.InfoNewline($"Processing assembly {i++} of {numAssemblies}: {assembly.Name}", "IsilOutputFormat");
-
-            var assemblyNameClean = assembly.CleanAssemblyName;
-
-            MiscUtils.ExecuteParallel(assembly.Types, type =>
+        // A scoped dump must not silently expand into a full-game analysis. Resolve
+        // the selected methods once per type and skip every type outside the scope.
+        var selectedTypes = context.Assemblies
+            .SelectMany(assembly => assembly.Types.Select(type => (Assembly: assembly, Type: type)))
+            .Where(item => item.Type is not InjectedTypeAnalysisContext)
+            .Select(item => new
             {
-                if (type is InjectedTypeAnalysisContext)
-                    return;
+                item.Assembly,
+                item.Type,
+                Methods = item.Type.Methods
+                    .Where(method => method is not InjectedMethodAnalysisContext
+                        && (recoveryScope == null || recoveryScope.Includes(method)))
+                    .ToArray()
+            })
+            .Where(item => item.Methods.Length > 0)
+            .ToArray();
 
-                if (type.Methods.Count == 0)
-                    return;
+        var numTypes = selectedTypes.Length;
+        for (var typeIndex = 0; typeIndex < selectedTypes.Length; typeIndex++)
+        {
+            var item = selectedTypes[typeIndex];
+            var type = item.Type;
+            var assemblyNameClean = item.Assembly.CleanAssemblyName;
+            Logger.InfoNewline(
+                $"Processing selected type {typeIndex + 1} of {numTypes}: {item.Assembly.Name}/{type.FullName}",
+                "IsilOutputFormat");
 
-                var typeDump = new StringBuilder();
+            var typeDump = new StringBuilder();
+            typeDump.Append("Type: ").AppendLine(type.Definition!.FullName).AppendLine();
 
-                typeDump.Append("Type: ").AppendLine(type.Definition!.FullName).AppendLine();
-
-                foreach (var method in type.Methods)
+            foreach (var method in item.Methods)
+            {
+                typeDump.Append("Method: ").AppendLine(method.Definition!.HumanReadableSignature).AppendLine();
+                typeDump.Append("Native pointer: 0x").AppendLine(method.UnderlyingPointer.ToString("X8"));
+                typeDump.Append("Raw machine-code bytes: ").AppendLine(method.RawBytes.Length.ToString());
+                try
                 {
-                    if (method is InjectedMethodAnalysisContext)
-                        continue;
+                    typeDump.AppendLine("Disassembly:");
+                    typeDump.Append('\t').AppendLine(
+                        context.InstructionSet.PrintAssembly(method).Replace("\n", "\n\t"));
 
-                    typeDump.Append("Method: ").AppendLine(method.Definition!.HumanReadableSignature).AppendLine();
+                    typeDump.AppendLine().AppendLine("ISIL:");
+                    method.Analyze();
 
-                    try
+                    if (method.ConvertedIsil == null || method.ConvertedIsil.Count == 0)
                     {
-                        typeDump.AppendLine("Disassembly:");
-                        typeDump.Append('\t').AppendLine(context.InstructionSet.PrintAssembly(method).Replace("\n", "\n\t"));
-
-                        typeDump.AppendLine().AppendLine("ISIL:");
-
-                        method.Analyze();
-
-                        if (method.ConvertedIsil == null || method.ConvertedIsil.Count == 0)
-                        {
-                            typeDump.AppendLine("No ISIL was generated");
-                            continue;
-                        }
-
+                        typeDump.AppendLine("No ISIL was generated");
+                    }
+                    else
+                    {
                         foreach (var isilInsn in method.ConvertedIsil)
-                        {
                             typeDump.Append('\t').Append(isilInsn).AppendLine();
-                        }
-
-                        method.ReleaseAnalysisData();
-
-                        typeDump.AppendLine();
                     }
-                    catch (Exception e)
+
+                    if (method.AnalysisWarnings.Count > 0)
                     {
-                        typeDump.Append("Method threw an exception while analyzing - ").AppendLine(e.ToString()).AppendLine();
+                        typeDump.AppendLine().AppendLine("Analysis warnings:");
+                        foreach (var warning in method.AnalysisWarnings)
+                            typeDump.Append('\t').AppendLine(warning);
                     }
-                }
 
-                WriteTypeDump(outputRoot, type, typeDump.ToString(), assemblyNameClean);
-            });
+                    typeDump.AppendLine();
+                }
+                catch (Exception e)
+                {
+                    typeDump.Append("Method threw an exception while analyzing - ")
+                        .AppendLine(e.ToString()).AppendLine();
+                }
+                finally
+                {
+                    method.ReleaseAnalysisData();
+                }
+            }
+
+            WriteTypeDump(outputRoot, type, typeDump.ToString(), assemblyNameClean);
         }
     }
 
