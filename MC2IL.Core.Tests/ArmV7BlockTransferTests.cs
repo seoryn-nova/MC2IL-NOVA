@@ -389,7 +389,7 @@ public class ArmV7BlockTransferTests
             instruction.OpCode == OpCode.Move
             && instruction.Operands[0] is Register { Name: "r1" });
 
-        Assert.That(forwardBranch.Operands[0], Is.Not.EqualTo(new StringLiteral("Unresolved")));
+        Assert.That(forwardBranch.Operands[0], Is.InstanceOf<Instruction>());
         Assert.That(backwardBranch.Operands[0], Is.SameAs(loopBody));
         Assert.That(code.Any(instruction => instruction.OpCode == OpCode.NotImplemented), Is.False);
         Assert.That(code.Count(instruction => instruction.OpCode == OpCode.Return), Is.EqualTo(1));
