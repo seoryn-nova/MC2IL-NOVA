@@ -343,9 +343,9 @@ public class ArmV7BlockTransferTests
         var method = new SyntheticVoidMethod(appContext);
 
         // cmp r0, #0; beq 0x1010; pop {pc}; literal-pool word;
-        // target: mov r0, #2; pop {pc}.
-        // The word at 0x100C decodes as a valid MOV but is data and must not be lifted.
-        var code = Lift("000050E30100000A0080BDE80100A0E30200A0E30080BDE8", method);
+        // target: mov r0, #2; pop {pc}; trailing adjacent code/data.
+        // The words at 0x100C and 0x1018 decode as valid MOVs but must not be lifted.
+        var code = Lift("000050E30100000A0080BDE80100A0E30200A0E30080BDE80300A0E3", method);
 
         var returnValueMoves = code.Where(instruction =>
             instruction.OpCode == OpCode.Move
