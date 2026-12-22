@@ -338,7 +338,7 @@ public class ArmV7BlockTransferTests
     [Test]
     public void ReturnSkipsLiteralPoolAndResumesAtPendingForwardBranchTarget()
     {
-        MC2IL.Core.Api.MC2ILApi.ResetInternalState();
+        MC2IL.Core.MC2ILApi.ResetInternalState();
         var appContext = TestGameLoader.LoadSimple2019Game();
         var method = new SyntheticVoidMethod(appContext);
 
