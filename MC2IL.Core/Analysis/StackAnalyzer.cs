@@ -42,6 +42,22 @@ public class StackAnalyzer
 
         analyzer.TraverseGraph(graph, graph.EntryBlock);
 
+        // Some ARM frame-pointer epilogues restore SP with an expression such as
+        // "sub sp, fp, #0x1c". The initial stack-height pass cannot evaluate that
+        // expression because it depends on a frame alias. Resolve aliases once without
+        // rewriting memory operands, convert only proven SP assignments into ShiftStack,
+        // then recompute stack heights before normalizing any stack-relative accesses.
+        if (analyzer.ResolveFrameAliases(graph,
+                normalizeStackPointerAssignments: true,
+                rewriteMemoryOperands: false))
+        {
+            analyzer._inComingState.Clear();
+            analyzer._outGoingState.Clear();
+            analyzer._instructionState.Clear();
+            analyzer._inComingState[graph.EntryBlock] = new StackState();
+            analyzer.TraverseGraph(graph, graph.EntryBlock);
+        }
+
         // The exit block has no outgoing state if it was never reached (e.g. every path loops or
         // throws). That's fine - just skip the end-of-method stack balance check in that case.
         if (analyzer._outGoingState.TryGetValue(graph.ExitBlock, out var outDelta))
@@ -55,7 +71,9 @@ public class StackAnalyzer
             }
         }
 
-        analyzer.ResolveFrameAliases(graph);
+        analyzer.ResolveFrameAliases(graph,
+            normalizeStackPointerAssignments: false,
+            rewriteMemoryOperands: true);
         analyzer.CorrectOffsets(graph, method);
         ReplaceStackWithRegisters(method);
 
@@ -66,8 +84,12 @@ public class StackAnalyzer
     // Track registers that are known to contain a stack-frame-relative address.
     // This is a forward must-analysis: an alias survives a control-flow join only
     // when every predecessor that has been reached agrees on the same offset.
-    private void ResolveFrameAliases(ISILControlFlowGraph graph)
+    private bool ResolveFrameAliases(
+        ISILControlFlowGraph graph,
+        bool normalizeStackPointerAssignments,
+        bool rewriteMemoryOperands)
     {
+        var normalizedStackPointer = false;
         var incomingAliases = new Dictionary<Block, Dictionary<string, int>>();
         var outgoingAliases = new Dictionary<Block, Dictionary<string, int>>();
         var pending = new Queue<Block>();
@@ -152,23 +174,44 @@ public class StackAnalyzer
 
             foreach (var instruction in block.Instructions)
             {
-                if (_instructionState.TryGetValue(instruction, out var state))
+                if (_instructionState.TryGetValue(instruction, out var state) && !state.IsUnknown)
                 {
-                    if (!state.IsUnknown)
-                    for (var i = 0; i < instruction.Operands.Count; i++)
+                    // Convert a proven frame-pointer-based SP assignment into a stack delta.
+                    // This updates the stack-height dataflow for the following instructions.
+                    // Do not guess when the frame alias or current stack height is unknown.
+                    if (normalizeStackPointerAssignments
+                        && instruction.Destination is Register { Name: "sp" }
+                        && TryResolveFrameAlias(instruction, aliases, state.Size,
+                            out var destinationName, out var destinationOffset)
+                        && destinationName == "sp")
                     {
-                        if (instruction.Operands[i] is not MemoryOperand
-                            {
-                                Index: null,
-                                Scale: 0,
-                                Base: Register frameBase
-                            } memory
-                            || !aliases.TryGetValue(frameBase.Name, out var baseOffset))
-                            continue;
+                        var delta = (long)destinationOffset - state.Size;
+                        if (delta is >= int.MinValue and <= int.MaxValue)
+                        {
+                            instruction.OpCode = OpCode.ShiftStack;
+                            instruction.SetOperands(new Immediate(delta));
+                            aliases["sp"] = destinationOffset;
+                            normalizedStackPointer = true;
+                        }
+                    }
 
-                        var resolved = (long)baseOffset + memory.Addend - state.Size;
-                        if (resolved >= int.MinValue && resolved <= int.MaxValue)
-                            instruction.SetOperand(i, new StackOffset((int)resolved));
+                    if (rewriteMemoryOperands)
+                    {
+                        for (var i = 0; i < instruction.Operands.Count; i++)
+                        {
+                            if (instruction.Operands[i] is not MemoryOperand
+                                {
+                                    Index: null,
+                                    Scale: 0,
+                                    Base: Register frameBase
+                                } memory
+                                || !aliases.TryGetValue(frameBase.Name, out var baseOffset))
+                                continue;
+
+                            var resolved = (long)baseOffset + memory.Addend - state.Size;
+                            if (resolved >= int.MinValue && resolved <= int.MaxValue)
+                                instruction.SetOperand(i, new StackOffset((int)resolved));
+                        }
                     }
                 }
 
@@ -181,6 +224,8 @@ public class StackAnalyzer
             if (queued.Add(block))
                 pending.Enqueue(block);
         }
+
+        return normalizedStackPointer;
     }
 
     private Dictionary<string, int> TransferFrameAliases(

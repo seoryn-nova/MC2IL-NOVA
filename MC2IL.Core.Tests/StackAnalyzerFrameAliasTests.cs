@@ -233,4 +233,39 @@ public class StackAnalyzerFrameAliasTests
             w.Contains("Stack height diverges", System.StringComparison.Ordinal)), Is.False);
     }
 
+
+    [Test]
+    public void FramePointerBasedStackRestoreBalancesTheNativeEpilogue()
+    {
+        var fp = new Register(null, "fp");
+        var sp = new Register(null, "sp");
+        var instructions = new List<Instruction>
+        {
+            // push {r4-r8, sb, sl, fp, lr}
+            new(0, OpCode.ShiftStack, new Immediate(-36)),
+
+            // fp = entry SP - 8.
+            new(1, OpCode.Move, fp, new AddressOf(new StackOffset(0x1c))),
+
+            // sub sp, sp, #0xc
+            new(2, OpCode.ShiftStack, new Immediate(-0x0c)),
+
+            // sub sp, fp, #0x1c restores SP to entry SP - 36.
+            new(3, OpCode.Subtract, sp, fp, new Immediate(0x1c)),
+
+            // pop {r4-r8, sb, sl, fp, pc}
+            new(4, OpCode.ShiftStack, new Immediate(36)),
+            new(5, OpCode.Return)
+        };
+
+        var method = new SyntheticMethod
+        {
+            ControlFlowGraph = new ISILControlFlowGraph(instructions)
+        };
+
+        StackAnalyzer.Analyze(method);
+
+        Assert.That(method.AnalysisWarnings.Any(w =>
+            w.Contains("Method ends with non empty stack", System.StringComparison.Ordinal)), Is.False);
+    }
 }
