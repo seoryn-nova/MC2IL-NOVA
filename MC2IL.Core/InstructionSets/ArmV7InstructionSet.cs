@@ -215,6 +215,13 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
 
                 if (!visitedAddresses.Add(instruction.Address))
                 {
+                    // Linear fallthrough has reached a block that was emitted earlier.
+                    // Preserve this CFG edge explicitly; otherwise a loop body emitted
+                    // after its condition/exit block would fall through past the method
+                    // instead of returning to the already-emitted condition block.
+                    _constants.Clear();
+                    Branch(instruction.Address, null);
+
                     if (!TryResumePendingBranch(ref instructionIndex))
                         break;
 
