@@ -91,6 +91,63 @@ public class IlGeneratorTests
     }
 
     [Test]
+    public void NativeMemoryMoveToManagedReferenceDoesNotEmitNumericConversion()
+    {
+        var systemTypes = MC2ILApi.CurrentAppContext!.SystemTypes;
+        var referenceContext = new InjectedTypeAnalysisContext(
+            systemTypes.SystemObjectType.DeclaringAssembly,
+            "Tests",
+            "RecoveredReference",
+            systemTypes.SystemObjectType,
+            ReflectionTypeAttributes.Public);
+
+        var callerContext = new InjectedMethodAnalysisContext(
+            referenceContext,
+            "ReadNativeReference",
+            referenceContext,
+            ReflectionMethodAttributes.Public | ReflectionMethodAttributes.Static,
+            []);
+
+        var destination = new LocalVariable("result", new Register(null, "r0"), referenceContext);
+        var move = new Instruction(0, OpCode.Move, destination,
+            new MemoryOperand(null, addend: 0x1000))
+        {
+            OperandWidth = 32,
+            MemoryAccessSize = 4
+        };
+        callerContext.ControlFlowGraph = new ISILControlFlowGraph(
+        [
+            move,
+            new Instruction(1, OpCode.Return, destination)
+        ]);
+        callerContext.Locals = [destination];
+        callerContext.ParameterLocals = [];
+        callerContext.AnalysisWarnings = [];
+
+        var module = new ModuleDefinition("ManagedReferenceMove.dll",
+            new AssemblyReference("mscorlib", new Version(4, 0, 0, 0)));
+        var typeDefinition = new TypeDefinition("Tests", "RecoveredReference",
+            TypeAttributes.Public, module.CorLibTypeFactory.Object.ToTypeDefOrRef());
+        module.TopLevelTypes.Add(typeDefinition);
+        referenceContext.PutExtraData("AsmResolverType", typeDefinition);
+        var referenceSignature = typeDefinition.ToTypeSignature();
+        var callerDefinition = new MethodDefinition("ReadNativeReference",
+            MethodAttributes.Public | MethodAttributes.Static,
+            MethodSignature.CreateStatic(referenceSignature));
+        typeDefinition.Methods.Add(callerDefinition);
+        callerContext.PutExtraData("AsmResolverMethod", callerDefinition);
+
+        IlGenerator.GenerateIl(callerContext, callerDefinition);
+
+        var il = callerDefinition.CilMethodBody!.Instructions;
+        Assert.That(il.Any(instruction => instruction.OpCode == CilOpCodes.Ldind_Ref), Is.True,
+            "the native reference load must remain a managed reference load");
+        Assert.That(il.Any(instruction => instruction.OpCode == CilOpCodes.Conv_U4), Is.False,
+            "a managed reference must not be converted to an integer before it is stored or returned");
+        Assert.That(callerDefinition.CilMethodBody.ComputeMaxStack(), Is.GreaterThanOrEqualTo(1));
+    }
+
+    [Test]
     public void UnreadLocalCleanupKeepsAddressedAndBranchTargetStores()
     {
         var module = new ModuleDefinition("Test.dll");
