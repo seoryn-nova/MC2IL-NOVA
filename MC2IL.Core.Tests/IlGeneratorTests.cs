@@ -129,6 +129,7 @@ public class IlGeneratorTests
         var typeDefinition = new TypeDefinition("Tests", "RecoveredReference",
             TypeAttributes.Public, module.CorLibTypeFactory.Object.ToTypeDefOrRef());
         module.TopLevelTypes.Add(typeDefinition);
+        referenceContext.PutExtraData("AsmResolverType", typeDefinition);
         var referenceSignature = typeDefinition.ToTypeSignature();
         var callerDefinition = new MethodDefinition("ReadNativeReference",
             MethodAttributes.Public | MethodAttributes.Static,
