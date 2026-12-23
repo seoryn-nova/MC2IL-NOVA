@@ -2878,6 +2878,13 @@ public static class IlGenerator
             return;
 
         var destination = move.Operands[0];
+        // A managed reference is already an opaque object-reference stack value (O).
+        // Applying conv.u4 after ldind.ref changes it into I4 and makes the following
+        // stloc/stfld/stelem invalid. Native pointers and runtime metadata handles are
+        // deliberately excluded by IsManagedReference and keep their width conversion.
+        if (OperandType(destination) is { } destinationType && IsManagedReference(destinationType))
+            return;
+
         // A native word load/store can copy an entire small struct. Once both ends are
         // typed as that struct, CIL must preserve the value without a numeric conversion.
         if (OperandType(destination) is { IsValueType: true, IsEnumType: false } valueType
