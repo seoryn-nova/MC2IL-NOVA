@@ -25,8 +25,24 @@ public static class Il2CppTypeToContext
             ret = GenericInstanceTypeAnalysisContext.GetOrCreate(type, context);
         else if (type.Type is Il2CppTypeEnum.IL2CPP_TYPE_PTR or Il2CppTypeEnum.IL2CPP_TYPE_SZARRAY or Il2CppTypeEnum.IL2CPP_TYPE_ARRAY)
             ret = WrappedTypeAnalysisContext.Create(type, context);
+        else if (type.Type is Il2CppTypeEnum.IL2CPP_TYPE_VAR or Il2CppTypeEnum.IL2CPP_TYPE_MVAR)
+        {
+            var genericParameter = type.GetGenericParameterDef();
+            ret = context.ResolveContextForGenericParameter(genericParameter)
+                  ?? throw new($"Could not resolve generic parameter {genericParameter.Name} (type tag 0x{(uint)type.Type:X2})");
+        }
         else
-            ret = context.ResolveContextForGenericParameter(type.GetGenericParameterDef()) ?? throw new($"Could not resolve type context for type {type.GetGenericParameterDef().Name}");
+        {
+            // Preserve analysis progress when a title emits a type tag that this
+            // MC2IL version does not model (observed in FFNOVA 1.62.2 as 0x17).
+            // System.Object is the least-specific valid managed fallback; keep a
+            // warning with the raw tag and datapoint so the original can be
+            // reverse-engineered without aborting the complete assembly scan.
+            MC2IL.Core.Logging.Logger.WarnNewline(
+                $"Unsupported IL2CPP type tag 0x{(uint)type.Type:X2} (datapoint 0x{type.Datapoint:X}); using System.Object as a recovery placeholder.",
+                nameof(Il2CppTypeToContext));
+            ret = context.SystemTypes.SystemObjectType;
+        }
 
         if (type.Byref == 1)
             //Byref types need to be wrapped in a byref context so that we don't have incorrect method signatures.
