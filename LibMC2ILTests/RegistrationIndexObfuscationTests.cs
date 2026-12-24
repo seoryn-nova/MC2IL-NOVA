@@ -8,6 +8,34 @@ namespace LibMC2ILTests;
 public class RegistrationIndexObfuscationTests
 {
     [Fact]
+    public void DecodesXorMarkedTypedByRefAliasToUInt32()
+    {
+        var method = typeof(Il2CppType).GetMethod(
+            "TryDecodeFfnovaArmV7TypeBits",
+            BindingFlags.NonPublic | BindingFlags.Static);
+
+        Assert.NotNull(method);
+        object?[] args = [0x1F161F1Fu, 0u];
+
+        Assert.True((bool)method.Invoke(null, args)!);
+        Assert.Equal(0x00090000u, (uint)args[1]!);
+    }
+
+    [Fact]
+    public void PreservesGenuineTypedByRefWithoutEncryptedModifierMarker()
+    {
+        var method = typeof(Il2CppType).GetMethod(
+            "TryDecodeFfnovaArmV7TypeBits",
+            BindingFlags.NonPublic | BindingFlags.Static);
+
+        Assert.NotNull(method);
+        object?[] args = [0x00160000u, 0u];
+
+        Assert.False((bool)method.Invoke(null, args)!);
+        Assert.Equal(0x00160000u, (uint)args[1]!);
+    }
+
+    [Fact]
     public void ValidatesByteTypeTagsAgainstTheInt32BackedEnum()
     {
         var method = typeof(LibMC2ILReflectionCache).GetMethod(
