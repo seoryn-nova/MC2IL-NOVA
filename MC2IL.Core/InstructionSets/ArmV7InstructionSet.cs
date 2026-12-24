@@ -582,6 +582,51 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
                         return;
                     }
                     break;
+                case ArmInstructionId.ARM_INS_MLA:
+                case ArmInstructionId.ARM_INS_MLS:
+                    if (ops.Length == 4
+                        && Dest() is { } multiplyAccumulateResult
+                        && Read(1) is { } multiplyLeft
+                        && Read(2) is { } multiplyRight
+                        && Read(3) is { } accumulator)
+                    {
+                        // MLA: Rd = (Rn * Rm) + Ra.
+                        // MLS: Rd = Ra - (Rn * Rm).
+                        // The product and arithmetic are 32-bit ARM register operations.
+                        var product = Reg("armMultiplyAccumulateProduct" + _result.Count);
+                        Integer(OpCode.Multiply, product, multiplyLeft, multiplyRight);
+                        Integer(
+                            id == ArmInstructionId.ARM_INS_MLA ? OpCode.Add : OpCode.Subtract,
+                            multiplyAccumulateResult,
+                            id == ArmInstructionId.ARM_INS_MLA ? product : accumulator,
+                            id == ArmInstructionId.ARM_INS_MLA ? accumulator : product);
+                        return;
+                    }
+                    break;
+                case ArmInstructionId.ARM_INS_UMULL:
+                    if (ops.Length == 4
+                        && Dest(0) is { } lowResult
+                        && Dest(1) is { } highResult
+                        && !string.Equals(lowResult.Name, highResult.Name, StringComparison.Ordinal)
+                        && Read(2) is { } unsignedLeft
+                        && Read(3) is { } unsignedRight)
+                    {
+                        // UMULL RdLo, RdHi, Rn, Rm computes the complete unsigned
+                        // 32x32 -> 64-bit product. Snapshot both inputs before writing either
+                        // destination because ARM permits RdLo/RdHi to alias Rn/Rm.
+                        var left64 = ExtendUnsigned32To64(unsignedLeft);
+                        var right64 = ExtendUnsigned32To64(unsignedRight);
+                        var product64 = Reg("armUnsignedMultiplyLongProduct" + _result.Count);
+                        Add(OpCode.Multiply, product64, left64, right64).OperandWidth = 64;
+
+                        Wrap64To32(lowResult, product64);
+
+                        var high64 = Reg("armUnsignedMultiplyLongHigh" + _result.Count);
+                        Add(OpCode.ShiftRightUnsigned, high64, product64, new Immediate(32)).OperandWidth = 64;
+                        Wrap64To32(highResult, high64);
+                        return;
+                    }
+                    break;
                 case ArmInstructionId.ARM_INS_UBFX:
                     if (Dest() is { } extract && Read(1) is { } word && Read(2) is Immediate { Value: >= 0 and < 32 } shift
                         && Read(3) is Immediate { Value: > 0 and <= 32 } count && shift.Value + count.Value <= 32)
@@ -1259,6 +1304,26 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
                 return;
             }
             Add(op, destination, left, right).OperandWidth = 32;
+        }
+
+        private Register ExtendUnsigned32To64(IOperand source)
+        {
+            var destination = Reg("armUnsignedExtend64_" + _result.Count);
+            Add(
+                OpCode.Convert,
+                destination,
+                source,
+                new NumericConversion(NumericConversionKind.I64ExtendI32Unsigned));
+            return destination;
+        }
+
+        private void Wrap64To32(Register destination, IOperand source)
+        {
+            Add(
+                OpCode.Convert,
+                destination,
+                source,
+                new NumericConversion(NumericConversionKind.I32WrapI64));
         }
 
         private uint? Constant(IOperand value) => value switch
