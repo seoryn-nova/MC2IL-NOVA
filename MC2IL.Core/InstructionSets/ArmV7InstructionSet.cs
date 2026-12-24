@@ -1144,6 +1144,13 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
                 : Add(OpCode.Call, new Immediate((long)address), Reg("r0"));
             if (callee?.IsVoid == true) call.ImplicitDefinition = Reg("r0");
             call.AddOperands(callee != null ? Convention.ResolveForCall(callee) : Convention.ResolveForUnmanaged(method.AppContext, address));
+
+            // For a shared/ambiguous body, retain the maximum outgoing stack area
+            // across candidates. StackAnalyzer converts these relative offsets to
+            // frame locals; the eventual winning signature then selects its slots.
+            if (callee == null && candidates is { Count: > 1 })
+                call.AddOperands(ArmV7CallingConventionResolver.GetRawStackArgumentCaptureSlots(candidates));
+
             InvalidateCall();
         }
 
