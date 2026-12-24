@@ -1,5 +1,5 @@
 using System;
-using System.Collections.Generic;
+using System.Collections.Generic;\nusing System.Linq;
 using MC2IL.Core.ISIL;
 using MC2IL.Core.Model.Contexts;
 
@@ -19,6 +19,41 @@ internal sealed class ArmV7CallingConventionResolver : BaseCallingConventionReso
     protected override (string[] Integer, string[] Float) RawRegisters(ApplicationAnalysisContext app) => (CoreRegisters, []);
     public override IOperand[] ResolveForManaged(MethodAnalysisContext ctx) => Resolve(ctx, incoming: true);
     internal IOperand[] ResolveForCall(MethodAnalysisContext ctx) => Resolve(ctx, incoming: false);
+
+    public override void RemapRawArguments(Instruction call, MethodAnalysisContext resolved, MethodAnalysisContext caller)
+    {
+        var trace = string.Equals(
+                Environment.GetEnvironmentVariable("MC2IL_TRACE_ARMV7_CALL_ARGUMENTS"),
+                "1",
+                StringComparison.Ordinal)
+            && caller.DeclaringType?.FullName == "COW.RoomCreateRuleDataManager"
+            && caller.Name is "GetFirstMapConfig" or "GetMapConfigIDListByRoomType"
+            && (resolved.Name is "ContainsKey" or "get_Item");
+
+        if (trace)
+        {
+            var before = string.Join(" | ", call.Operands.Select((operand, index) =>
+                $"{index}:{operand.GetType().Name}:{operand}"));
+            Console.WriteLine(
+                $"[ARMV7_CALL_ARGUMENT_TRACE] phase=before caller={caller.FullNameWithSignature} " +
+                $"callee={resolved.FullNameWithSignature} opcode={call.OpCode} " +
+                $"argBase={BaseCallingConventionResolver.ArgBase(call)} " +
+                $"expectedRawLayout={HasRawArgumentLayout(call, caller.AppContext)} " +
+                $"operandCount={call.Operands.Count} operands=[{before}]");
+        }
+
+        base.RemapRawArguments(call, resolved, caller);
+
+        if (trace)
+        {
+            var after = string.Join(" | ", call.Operands.Select((operand, index) =>
+                $"{index}:{operand.GetType().Name}:{operand}"));
+            Console.WriteLine(
+                $"[ARMV7_CALL_ARGUMENT_TRACE] phase=after caller={caller.FullName} " +
+                $"callee={resolved.FullName} opcode={call.OpCode} " +
+                $"operandCount={call.Operands.Count} operands=[{after}]");
+        }
+    }
 
     private IOperand[] Resolve(MethodAnalysisContext ctx, bool incoming)
     {
