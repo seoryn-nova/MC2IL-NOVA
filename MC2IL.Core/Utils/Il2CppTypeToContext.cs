@@ -30,9 +30,10 @@ public static class Il2CppTypeToContext
                 // from metadata even though methods still reference their IL2CPP
                 // primitive tags. Resolve these through mscorlib's canonical
                 // System type rather than aborting all generic-method analysis.
-                MC2IL.Core.Logging.Logger.WarnNewline(
-                    $"Primitive type definition {type.Type} is absent from metadata; using the canonical System type.",
-                    nameof(Il2CppTypeToContext));
+                if (context.LibMC2ILContext.TryMarkMissingPrimitiveTypeWarning(type.Type))
+                    MC2IL.Core.Logging.Logger.WarnNewline(
+                        $"Primitive type definition {type.Type} is absent from metadata; using the canonical System type. Further occurrences are suppressed.",
+                        nameof(Il2CppTypeToContext));
                 ret = context.SystemTypes.GetPrimitive(type.Type);
             }
         }
@@ -51,9 +52,10 @@ public static class Il2CppTypeToContext
             // object-reference type into method signatures and CIL analysis.
             // This deliberately does NOT claim the pointed-to signature has
             // been reconstructed.
-            MC2IL.Core.Logging.Logger.WarnNewline(
-                $"Function-pointer signature for datapoint 0x{type.Datapoint:X} is not reconstructed; preserving native-pointer storage as System.IntPtr.",
-                nameof(Il2CppTypeToContext));
+            if (context.LibMC2ILContext.TryMarkFunctionPointerWarning(type.Datapoint))
+                MC2IL.Core.Logging.Logger.WarnNewline(
+                    $"Function-pointer signature for datapoint 0x{type.Datapoint:X} is not reconstructed; preserving native-pointer storage as System.IntPtr. Further occurrences are suppressed.",
+                    nameof(Il2CppTypeToContext));
             ret = context.SystemTypes.SystemIntPtrType;
         }
         else if (type.Type is Il2CppTypeEnum.IL2CPP_TYPE_VAR or Il2CppTypeEnum.IL2CPP_TYPE_MVAR)
