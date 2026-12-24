@@ -83,6 +83,41 @@ public class RegistrationIndexObfuscationTests
     }
 
     [Fact]
+    public void DecodesValueTypeOffsetBeforeRemovingArmV7ObjectHeader()
+    {
+        // 522133339 XOR 0x1F1F1F1F = 68; a value-type instance offset
+        // is then adjusted by the 8-byte ARMv7 IL2CPP object header.
+        Assert.Equal(60, Il2CppRegistrationIndexObfuscation.NormalizeFieldOffset(
+            522133339,
+            isFfnovaArmV7Metadata241: true,
+            is32Bit: true,
+            isValueType: true,
+            isStatic: false));
+    }
+
+    [Fact]
+    public void PreservesStaticValueTypeFieldOffsetWithoutHeaderAdjustment()
+    {
+        Assert.Equal(68, Il2CppRegistrationIndexObfuscation.NormalizeFieldOffset(
+            522133339,
+            isFfnovaArmV7Metadata241: true,
+            is32Bit: true,
+            isValueType: true,
+            isStatic: true));
+    }
+
+    [Fact]
+    public void RetainsLegacyX64ValueTypeHeaderAdjustment()
+    {
+        Assert.Equal(48, Il2CppRegistrationIndexObfuscation.NormalizeFieldOffset(
+            64,
+            isFfnovaArmV7Metadata241: false,
+            is32Bit: false,
+            isValueType: true,
+            isStatic: false));
+    }
+
+    [Fact]
     public void DoesNotDecodeFieldOffsetsForOtherTargets()
     {
         Assert.Equal(522133339, Il2CppRegistrationIndexObfuscation.DecodeFieldOffsetIfObfuscated(
