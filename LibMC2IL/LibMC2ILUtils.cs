@@ -239,8 +239,9 @@ public static class LibMC2ILUtils
         var key = (forWhat.Type, forWhat.Datapoint);
         if (!activePath.Add(key))
         {
-            LibLogger.WarnNewline(
-                $"Recursive IL2CPP type reflection graph detected for {forWhat.Type} datapoint 0x{forWhat.Datapoint:X}; using System.Object at the recursive edge.");
+            if (forWhat.OwningContext.TryMarkRecursiveTypeWarning(key))
+                LibLogger.WarnNewline(
+                    $"Recursive IL2CPP type reflection graph detected for {forWhat.Type} datapoint 0x{forWhat.Datapoint:X}; using System.Object at the recursive edge. Further occurrences are suppressed.");
             return WrapType(forWhat.OwningContext.ReflectionCache.GetType("Object", "System")!);
         }
 
