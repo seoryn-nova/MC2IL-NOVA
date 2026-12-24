@@ -185,6 +185,7 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
         private readonly Dictionary<long, Instruction> _labels = new();
         private readonly List<(Instruction Branch, long Address)> _branches = [];
         private readonly Dictionary<string, uint> _constants = new(StringComparer.Ordinal);
+        private readonly HashSet<int> _fusedUnsignedDivisionInstructionIndices = [];
         private readonly bool _thumb = (method.UnderlyingPointer & 1) != 0;
         private static Register Reg(string name) => new(null, name);
         private static readonly Register Zero = Reg("Z"), Negative = Reg("N"), Overflow = Reg("V"), Carry = Reg("C");
@@ -260,7 +261,10 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
                         guardedUntilIndex = groupEnd;
                         Branch(native[groupEnd].Address, Not(Condition(condition)));
                     }
-                    LiftInstruction(instruction);
+                    var fusedUnsignedDivision = !predicated
+                        && TryLiftUnsignedMagicDivision(instruction, instructionIndex, resetAt);
+                    if (!fusedUnsignedDivision)
+                        LiftInstruction(instruction);
                     if (predicated) _constants.Clear();
                 }
                 if (_result.Count == start) Add(OpCode.Nop);
@@ -273,6 +277,19 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
 
                     guardedUntilIndex = 0;
                     continue;
+                }
+
+                // A fused UMULL + LSR sequence is one semantic unsigned division.
+                // Alias the skipped LSR address to the same ISIL instruction and mark it
+                // visited so branch resolution cannot emit an unrelated fallthrough body.
+                if (!predicated && instruction.Id == ArmInstructionId.ARM_INS_UMULL
+                    && _fusedUnsignedDivisionInstructionIndices.Remove(instructionIndex + 1))
+                {
+                    var skipped = native[instructionIndex + 1];
+                    visitedAddresses.Add(skipped.Address);
+                    if (!_labels.ContainsKey(skipped.Address))
+                        _labels.Add(skipped.Address, _labels[instruction.Address]);
+                    instructionIndex++;
                 }
 
                 instructionIndex++;
@@ -289,6 +306,49 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
                 }
             }
             return _result;
+        }
+
+        private bool TryLiftUnsignedMagicDivision(
+            ArmInstruction instruction,
+            int instructionIndex,
+            HashSet<long> branchTargets)
+        {
+            if (instruction.Id != ArmInstructionId.ARM_INS_UMULL
+                || instruction.Details.ConditionCode is not (ArmConditionCode.ARM_CC_AL or ArmConditionCode.Invalid)
+                || instructionIndex + 1 >= native.Count)
+                return false;
+
+            var operands = instruction.Details.Operands;
+            var next = native[instructionIndex + 1];
+            if (operands.Length != 4
+                || operands[0] is not { Type: ArmOperandType.Register, Register.Name: { } lowName }
+                || operands[1] is not { Type: ArmOperandType.Register, Register.Name: { } highName }
+                || operands[2] is not { Type: ArmOperandType.Register, Register.Name: { } numeratorName }
+                || operands[3] is not { Type: ArmOperandType.Register, Register.Name: { } multiplierName }
+                || next.Id != ArmInstructionId.ARM_INS_LSR
+                || next.Details.ConditionCode is not (ArmConditionCode.ARM_CC_AL or ArmConditionCode.Invalid)
+                || branchTargets.Contains(next.Address)
+                || next.Address != instruction.Address + instruction.Bytes.Length)
+                return false;
+
+            var nextOperands = next.Details.Operands;
+            if (nextOperands.Length != 3
+                || nextOperands[0] is not { Type: ArmOperandType.Register } lowDestination
+                || nextOperands[1] is not { Type: ArmOperandType.Register } highSource
+                || nextOperands[2] is not { Type: ArmOperandType.Immediate, Immediate: 6 }
+                || lowDestination.Register.Name != lowName
+                || highSource.Register.Name != highName
+                || !_constants.TryGetValue(multiplierName, out var multiplier)
+                || multiplier != 0x10624DD3U)
+                return false;
+
+            // The observed FFNOVA reciprocal constant 0x10624DD3 followed by
+            // (high32(product) >> 6) is exactly unsigned division by 1000
+            // for a 32-bit numerator. Keep the rewrite fingerprint-specific:
+            // other UMULL/LSR combinations remain unsupported until modeled.
+            Integer(OpCode.DivideUnsigned, Reg(lowName), Reg(numeratorName), new Immediate(1000));
+            _fusedUnsignedDivisionInstructionIndices.Add(instructionIndex + 1);
+            return true;
         }
 
         private int GetPredicatedGroupEndExclusive(int start, HashSet<long> branchTargets)
@@ -579,6 +639,22 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
                         else
                             Add(OpCode.Convert, narrow, value, new NumericConversion(id == ArmInstructionId.ARM_INS_SXTB
                                 ? NumericConversionKind.I32Extend8Signed : NumericConversionKind.I32Extend16Signed));
+                        return;
+                    }
+                    break;
+                case ArmInstructionId.ARM_INS_MLA:
+                case ArmInstructionId.ARM_INS_MLS:
+                    if (ops.Length == 4 && Dest() is { } multiplyAccumulateDestination
+                        && Read(1) is { } multiplyLeft
+                        && Read(2) is { } multiplyRight
+                        && Read(3) is { } accumulateValue)
+                    {
+                        var product = Reg("armMultiplyAccumulateProduct" + _result.Count);
+                        Integer(OpCode.Multiply, product, multiplyLeft, multiplyRight);
+                        Integer(id == ArmInstructionId.ARM_INS_MLA ? OpCode.Add : OpCode.Subtract,
+                            multiplyAccumulateDestination,
+                            accumulateValue,
+                            product);
                         return;
                     }
                     break;
