@@ -888,10 +888,10 @@ public static class LocalVariables
         if (instruction.OpCode is not (OpCode.Add or OpCode.Subtract or OpCode.Multiply)
             || instruction.OperandWidth is not (32 or 64)
             || instruction.Operands.Count < 3
-            || instruction.Destination is not LocalVariable { Type: { } destinationType })
+            || instruction.Destination is not LocalVariable destination)
             return false;
 
-        var resultType = IntegerResultType(destinationType, method);
+        var resultType = IntegerResultType(destination, method);
         if (resultType == null)
             return false;
 
