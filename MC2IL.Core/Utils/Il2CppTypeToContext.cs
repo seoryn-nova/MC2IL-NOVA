@@ -62,7 +62,7 @@ public static class Il2CppTypeToContext
             {
                 var indexedType = context.Binary.AllTypes[(int)decodedIndex];
                 MC2IL.Core.Logging.Logger.WarnNewline(
-                    $"FNPTR bounded-index probe: raw=0x{rawDatapoint:X}, xor-index={decodedIndex}, table-type={indexedType.Type}, table-name={indexedType}",
+                    $"FNPTR bounded-index probe: raw=0x{rawDatapoint:X}, xor-index={decodedIndex}, table-type=0x{(uint)indexedType.Type:X2}, table-datapoint=0x{indexedType.Datapoint:X}, table-byref={indexedType.Byref}",
                     nameof(Il2CppTypeToContext));
             }
             else
