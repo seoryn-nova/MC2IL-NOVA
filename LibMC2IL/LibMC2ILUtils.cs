@@ -230,7 +230,22 @@ public static class LibMC2ILUtils
     }
 
     public static Il2CppTypeReflectionData GetTypeReflectionData(Il2CppType forWhat)
+        => GetTypeReflectionData(forWhat, new HashSet<(Il2CppTypeEnum Type, ulong Datapoint)>());
+
+    private static Il2CppTypeReflectionData GetTypeReflectionData(
+        Il2CppType forWhat,
+        HashSet<(Il2CppTypeEnum Type, ulong Datapoint)> activePath)
     {
+        var key = (forWhat.Type, forWhat.Datapoint);
+        if (!activePath.Add(key))
+        {
+            LibLogger.WarnNewline(
+                $"Recursive IL2CPP type reflection graph detected for {forWhat.Type} datapoint 0x{forWhat.Datapoint:X}; using System.Object at the recursive edge.");
+            return WrapType(forWhat.OwningContext.ReflectionCache.GetType("Object", "System")!);
+        }
+
+        try
+        {
         var context = forWhat.OwningContext;
         var binary = context.Binary;
         var metadata = context.Metadata;
@@ -295,7 +310,7 @@ public static class LibMC2ILUtils
                 var genericInst = genericClass.Context.ClassInst!;
 
                 var genericParams = genericInst.Types
-                    .Select(GetTypeReflectionData) //Recursive call here
+                    .Select(type => GetTypeReflectionData(type, activePath)) //Recursive call here
                     .ToList();
 
                 return new(context)
@@ -328,7 +343,7 @@ public static class LibMC2ILUtils
                 return new(context)
                 {
                     baseType = null,
-                    arrayType = GetTypeReflectionData(oriType),
+                    arrayType = GetTypeReflectionData(oriType, activePath),
                     arrayRank = 1,
                     isArray = true,
                     isType = false,
@@ -354,13 +369,18 @@ public static class LibMC2ILUtils
             case Il2CppTypeEnum.IL2CPP_TYPE_PTR:
             {
                 var oriType = binary.GetIl2CppTypeFromPointer(forWhat.Data.Type);
-                var ret = GetTypeReflectionData(oriType);
+                var ret = GetTypeReflectionData(oriType, activePath);
                 ret.isPointer = true;
                 return ret;
             }
         }
 
         throw new ArgumentException($"Unknown type {forWhat.Type}");
+        }
+        finally
+        {
+            activePath.Remove(key);
+        }
     }
 
     internal static IEnumerable<int> Range(int start, int count)
