@@ -56,8 +56,18 @@ public abstract class BaseCallingConventionResolver
         var (integerRegisters, floatRegisters) = RawRegisters(app);
         var argBase = ArgBase(call);
 
-        if (call.Operands.Count != argBase + integerRegisters.Length + floatRegisters.Length)
+        var rawArgumentEnd = argBase + integerRegisters.Length + floatRegisters.Length;
+        if (call.Operands.Count < rawArgumentEnd)
             return false;
+
+        if (call.Operands.Count > rawArgumentEnd)
+        {
+            var captured = call.CapturedStackArgumentOperandIndices;
+            if (captured.Count != call.Operands.Count - rawArgumentEnd
+                || captured.Values.Distinct().Count() != captured.Count
+                || captured.Values.Any(index => index < rawArgumentEnd || index >= call.Operands.Count))
+                return false;
+        }
 
         for (var i = 0; i < integerRegisters.Length; i++)
             if (RegisterName(call.Operands[argBase + i]) != integerRegisters[i])
