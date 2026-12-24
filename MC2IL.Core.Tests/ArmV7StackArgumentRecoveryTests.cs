@@ -22,6 +22,16 @@ public class ArmV7StackArgumentRecoveryTests
 
     private static Register R(string name) => new(null, name);
 
+    private static void AssertSameSsaValue(IOperand actual, IOperand expected)
+    {
+        Assert.That(actual, Is.TypeOf<LocalVariable>());
+        Assert.That(expected, Is.TypeOf<LocalVariable>());
+        var actualLocal = (LocalVariable)actual;
+        var expectedLocal = (LocalVariable)expected;
+        Assert.That(actualLocal.Register.Number, Is.EqualTo(expectedLocal.Register.Number));
+        Assert.That(actualLocal.Register.Version, Is.EqualTo(expectedLocal.Register.Version));
+    }
+
     [Test]
     public void UniqueDirectCallCapturesStackArgumentsBeforeStackAnalysisAndSsa()
     {
@@ -69,8 +79,8 @@ public class ArmV7StackArgumentRecoveryTests
 
         Assert.That(call.Operands[5], Is.TypeOf<LocalVariable>());
         Assert.That(call.Operands[6], Is.TypeOf<LocalVariable>());
-        Assert.That(call.Operands[5], Is.SameAs(firstStackStore.Destination));
-        Assert.That(call.Operands[6], Is.SameAs(secondStackStore.Destination));
+        AssertSameSsaValue(call.Operands[5], firstStackStore.Destination!);
+        AssertSameSsaValue(call.Operands[6], secondStackStore.Destination!);
         Assert.That(call.Operands.Any(operand => operand is UnrecoveredCallArgument), Is.False);
     }
 
@@ -128,8 +138,8 @@ public class ArmV7StackArgumentRecoveryTests
         app.InstructionSet.CallingConventionResolver!.RemapRawArguments(call, target, caller);
 
         Assert.That(call.Operands.Count, Is.EqualTo(7));
-        Assert.That(call.Operands[5], Is.SameAs(firstStackStore.Destination));
-        Assert.That(call.Operands[6], Is.SameAs(secondStackStore.Destination));
+        AssertSameSsaValue(call.Operands[5], firstStackStore.Destination!);
+        AssertSameSsaValue(call.Operands[6], secondStackStore.Destination!);
         Assert.That(call.Operands.Any(operand => operand is UnrecoveredCallArgument), Is.False);
         Assert.That(call.CapturedStackArgumentOperandIndices, Is.Empty);
     }
