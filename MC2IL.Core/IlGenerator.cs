@@ -1941,6 +1941,9 @@ public static class IlGenerator
                             case NumericConversionKind.I32WrapI64:
                                 instructions.Add(CilOpCodes.Conv_I4);
                                 break;
+                            case NumericConversionKind.U32WrapU64:
+                                instructions.Add(CilOpCodes.Conv_U4);
+                                break;
                             case NumericConversionKind.I64ExtendI32Signed:
                                 // ARM64 W registers share storage with X registers in ISIL.
                                 // Narrow first so stale upper bits cannot change the sign.
