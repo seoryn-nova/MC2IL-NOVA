@@ -31,8 +31,10 @@ internal sealed class ArmV7CallingConventionResolver : BaseCallingConventionReso
         }
 
         var argBase = call.OpCode == OpCode.CallVoid ? 1 : 2;
-        var beforeStackAnalysis = call.Operands.Skip(argBase).Take(CoreRegisters.Length)
-            .All(operand => operand is Register);
+        var beforeStackAnalysis = true;
+        for (var i = 0; i < CoreRegisters.Length; i++)
+            if (call.Operands[argBase + i] is not Register)
+                beforeStackAnalysis = false;
         var managedArgumentCount = (resolved.IsStatic ? 0 : 1) + resolved.Parameters.Count;
         var nativeArguments = ResolveForCall(resolved);
         if (nativeArguments.Length != managedArgumentCount + 1)
@@ -43,7 +45,9 @@ internal sealed class ArmV7CallingConventionResolver : BaseCallingConventionReso
             managedTypes.Add(resolved.DeclaringType);
         managedTypes.AddRange(resolved.Parameters.Select(parameter => (TypeAnalysisContext?)parameter.ParameterType));
 
-        var originalOperands = call.Operands.ToArray();
+        var originalOperands = new IOperand[call.Operands.Count];
+        for (var i = 0; i < originalOperands.Length; i++)
+            originalOperands[i] = call.Operands[i];
         var operands = new List<IOperand>(argBase + managedArgumentCount);
         for (var i = 0; i < argBase; i++)
             operands.Add(originalOperands[i]);
@@ -117,9 +121,12 @@ internal sealed class ArmV7CallingConventionResolver : BaseCallingConventionReso
 
         var definition = caller.ControlFlowGraph?.Instructions
             .FirstOrDefault(instruction => ReferenceEquals(instruction.Destination, local));
-        var initialized = definition != null && (definition.OpCode != OpCode.Phi
-            || definition.Operands.Skip(1)
-                .All(source => IsDefinitelyInitialized(source, caller, visiting)));
+        var initialized = definition != null;
+        if (definition?.OpCode == OpCode.Phi)
+        {
+            for (var i = 1; i < definition.Operands.Count && initialized; i++)
+                initialized = IsDefinitelyInitialized(definition.Operands[i], caller, visiting);
+        }
 
         visiting.Remove(local);
         return initialized;
