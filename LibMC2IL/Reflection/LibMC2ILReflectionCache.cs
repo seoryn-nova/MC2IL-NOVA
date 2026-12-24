@@ -99,8 +99,8 @@ public sealed class LibMC2ILReflectionCache
                     }
                 }
 
-                if (!Enum.IsDefined(typeof(Il2CppTypeEnum), rawTag)
-                    || !Enum.IsDefined(typeof(Il2CppTypeEnum), decodedTag)
+                if (!Enum.IsDefined(typeof(Il2CppTypeEnum), (Il2CppTypeEnum)rawTag)
+                    || !Enum.IsDefined(typeof(Il2CppTypeEnum), (Il2CppTypeEnum)decodedTag)
                     || rawTag == decodedTag)
                     continue;
 
