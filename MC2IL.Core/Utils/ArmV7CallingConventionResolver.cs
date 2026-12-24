@@ -20,6 +20,61 @@ internal sealed class ArmV7CallingConventionResolver : BaseCallingConventionReso
     public override IOperand[] ResolveForManaged(MethodAnalysisContext ctx) => Resolve(ctx, incoming: true);
     internal IOperand[] ResolveForCall(MethodAnalysisContext ctx) => Resolve(ctx, incoming: false);
 
+    // The caller-aware path is used before StackAnalyzer for unique direct calls.
+    // At that point outgoing stack arguments are still StackOffset operands, so
+    // keep those real locations instead of replacing them with typed defaults.
+    public override void RemapRawArguments(Instruction call, MethodAnalysisContext resolved, MethodAnalysisContext caller)
+    {
+        if (!HasRawArgumentLayout(call, resolved.AppContext))
+        {
+            base.RemapRawArguments(call, resolved, caller);
+            return;
+        }
+
+        var argBase = call.OpCode == OpCode.CallVoid ? 1 : 2;
+        // Late virtual/ambiguous calls have already passed SSA and LocalVariables.
+        // A new StackOffset would no longer be tied to the value stored at this call
+        // site, so preserve the existing diagnostic fallback for those calls.
+        if (call.Operands.Skip(argBase).Take(CoreRegisters.Length).Any(operand => operand is not Register))
+        {
+            base.RemapRawArguments(call, resolved, caller);
+            return;
+        }
+
+        var managedArgumentCount = (resolved.IsStatic ? 0 : 1) + resolved.Parameters.Count;
+        var nativeArguments = ResolveForCall(resolved);
+        // ResolveForCall appends the hidden MethodInfo* after all managed arguments.
+        if (nativeArguments.Length != managedArgumentCount + 1)
+            return;
+
+        var originalOperands = call.Operands.ToArray();
+        var operands = new List<IOperand>(argBase + managedArgumentCount);
+        for (var i = 0; i < argBase; i++)
+            operands.Add(originalOperands[i]);
+
+        foreach (var nativeArgument in nativeArguments.Take(managedArgumentCount))
+        {
+            switch (nativeArgument)
+            {
+                case Register register:
+                {
+                    var registerIndex = Array.IndexOf(CoreRegisters, register.Name);
+                    if (registerIndex < 0)
+                        return;
+                    operands.Add(originalOperands[argBase + registerIndex]);
+                    break;
+                }
+                case StackOffset stackOffset:
+                    operands.Add(stackOffset);
+                    break;
+                default:
+                    return;
+            }
+        }
+
+        call.SetOperands(operands);
+    }
+
     private IOperand[] Resolve(MethodAnalysisContext ctx, bool incoming)
     {
         var result = new List<IOperand>();
