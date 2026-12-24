@@ -529,6 +529,11 @@ public abstract class Il2CppBinary(Stream input) : ClassReadingBinaryReader(inpu
 
     public Il2CppGenericClass GetGenericClassFromPointerOrEncodedIndex(ulong value)
     {
+        // Preserve ordinary, mapped pointers first. Only attempt the index
+        // fallback when the original value is not a file-backed VA.
+        if (TryMapVirtualAddressToRaw(value, out _))
+            return ReadReadableAtVirtualAddress<Il2CppGenericClass>(value);
+
         if (is32Bit && MetadataVersion == 24.1f)
         {
             var decodedIndex = value ^ (uint)Il2CppRegistrationIndexObfuscation.XorKey;
@@ -538,7 +543,7 @@ public abstract class Il2CppBinary(Stream input) : ClassReadingBinaryReader(inpu
             }
         }
 
-        return ReadReadableAtVirtualAddress<Il2CppGenericClass>(value);
+        throw new KeyNotFoundException($"Il2CppGenericClass pointer/index 0x{value:X} is neither a mapped pointer nor a valid encoded index.");
     }
 
     public Il2CppArrayType GetArrayTypeFromPointerOrEncodedIndex(ulong value)
