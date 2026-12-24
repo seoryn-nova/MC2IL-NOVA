@@ -28,6 +28,28 @@ public class Il2CppType : ReadableClass
         return rawIndex;
     }
 
+    // One FFNOVA 1.62.2 ARMv7 metadata record has a valid-to-valid XOR alias:
+    // raw TypedByRef (0x16) decodes to U4 (0x09). Restrict this repair to the
+    // exact datapoint and bitfield fingerprint observed in the metadata audit.
+    private static bool TryDecodeObservedFfnovaU4Alias(ulong datapoint, uint rawBits, out uint decodedBits)
+    {
+        decodedBits = rawBits;
+
+        const ulong observedDatapoint = 0x1F1F1F10UL;
+        const uint observedRawBits = 0x1F161F1Fu;
+        const uint expectedDecodedBits = 0x00090000u;
+
+        if (datapoint != observedDatapoint || rawBits != observedRawBits)
+            return false;
+
+        var candidateBits = rawBits ^ (uint)Il2CppRegistrationIndexObfuscation.XorKey;
+        if (candidateBits != expectedDecodedBits)
+            return false;
+
+        decodedBits = candidateBits;
+        return true;
+    }
+
     private void InitUnionAndFlags()
     {
         // FFNOVA 1.62.2 has a guarded XOR transform on some IL2CPP type
@@ -35,13 +57,20 @@ public class Il2CppType : ReadableClass
         // transformed tag is a defined IL2CPP type.
         if (IsFfnovaArmV7Metadata241)
         {
-            var rawTag = (Il2CppTypeEnum)((Bits >> 16) & 0xFF);
-            if (!Enum.IsDefined(typeof(Il2CppTypeEnum), rawTag))
+            if (TryDecodeObservedFfnovaU4Alias(Datapoint, Bits, out var observedDecodedBits))
             {
-                var candidateBits = Bits ^ (uint)Il2CppRegistrationIndexObfuscation.XorKey;
-                var candidateTag = (Il2CppTypeEnum)((candidateBits >> 16) & 0xFF);
-                if (Enum.IsDefined(typeof(Il2CppTypeEnum), candidateTag))
-                    Bits = candidateBits;
+                Bits = observedDecodedBits;
+            }
+            else
+            {
+                var rawTag = (Il2CppTypeEnum)((Bits >> 16) & 0xFF);
+                if (!Enum.IsDefined(typeof(Il2CppTypeEnum), rawTag))
+                {
+                    var candidateBits = Bits ^ (uint)Il2CppRegistrationIndexObfuscation.XorKey;
+                    var candidateTag = (Il2CppTypeEnum)((candidateBits >> 16) & 0xFF);
+                    if (Enum.IsDefined(typeof(Il2CppTypeEnum), candidateTag))
+                        Bits = candidateBits;
+                }
             }
         }
 
