@@ -35,6 +35,10 @@ public class Instruction : IOperand
     // Native instruction address, retained through early analysis for architecture-specific recovery.
     internal ulong? NativeAddress;
 
+    // ARMv7 stack slots captured at a call site before stack offsets become SSA locals.
+    // Key: offset from the native SP at the call; value: operand index in this call.
+    internal Dictionary<int, int> CapturedStackArgumentOperandIndices { get; } = [];
+
     // Scalar FMIN has native NaN semantics and can be part of an inlined clamp.
     public bool IsLiftedFloatMin;
 
