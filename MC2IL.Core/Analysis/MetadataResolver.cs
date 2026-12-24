@@ -1750,6 +1750,7 @@ public static class MetadataResolver
         void RewriteTailCall(Instruction tailCall, MethodAnalysisContext targetMethod)
         {
             var callingConventions = targetMethod.AppContext.InstructionSet.CallingConventionResolver;
+            var capturedStackArguments = tailCall.CapturedStackArgumentOperandIndices.ToArray();
             var operands = new List<IOperand> { targetMethod };
             LocalVariable? result = null;
 
@@ -1765,6 +1766,17 @@ public static class MetadataResolver
 
             operands.AddRange(tailCall.Operands.Skip(2));
             tailCall.SetOperands(operands);
+
+            // Rebuilding IndirectCall as CallVoid removes the raw return-register placeholder.
+            // Rebase the captured stack-slot indices to the new call layout before remapping.
+            var captureIndexShift = targetMethod.IsVoid ? -1 : 0;
+            foreach (var capture in capturedStackArguments)
+            {
+                var rebasedIndex = capture.Value + captureIndexShift;
+                if (rebasedIndex >= 0 && rebasedIndex < tailCall.Operands.Count)
+                    tailCall.CapturedStackArgumentOperandIndices[capture.Key] = rebasedIndex;
+            }
+
             tailCall.OpCode = targetMethod.IsVoid ? OpCode.CallVoid : OpCode.Call;
             callingConventions?.RemapRawArguments(tailCall, targetMethod, method);
 
