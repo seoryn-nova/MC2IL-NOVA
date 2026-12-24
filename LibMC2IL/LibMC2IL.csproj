@@ -37,6 +37,7 @@
 
     <ItemGroup>
         <ProjectReference Include="..\WasmDisassembler\WasmDisassembler.csproj" />
+        <InternalsVisibleTo Include="LibMC2ILTests" />
     </ItemGroup>
 
     <ItemGroup Condition="'$(TargetFramework)' == 'netstandard2.0'">
