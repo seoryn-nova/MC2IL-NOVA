@@ -683,6 +683,7 @@ public static class LocalVariables
                 case OpCode.Add or OpCode.Subtract or OpCode.Multiply:
                     changed |= PropagateArithmetic(instruction, method)
                         || PropagateIntegerArithmetic(instruction, method);
+                    changed |= PropagateIntegerArithmeticInputs(instruction, method);
                     break;
                 case OpCode.Divide or OpCode.DivideUnsigned or OpCode.Modulo or OpCode.ModuloUnsigned:
                     changed |= PropagateArithmetic(instruction, method) || PropagateIntegerResult(instruction, method);
@@ -875,6 +876,50 @@ public static class LocalVariables
             return false;
 
         return SetTypeIfUnknown(destination, resultType);
+    }
+
+    // When a typed arithmetic result has one known integer input and one unknown local,
+    // the unknown input must use the same integer stack type. This recovers intermediates such
+    // as ARMv7 MLS: (uint)config - (unknown uint product), where the product was left untyped
+    // because its own multiply combines a uint register with an int immediate register.
+    // We deliberately require an exact-width, same-type peer; mixed or ambiguous inputs remain unknown.
+    private static bool PropagateIntegerArithmeticInputs(Instruction instruction, MethodAnalysisContext method)
+    {
+        if (instruction.OpCode is not (OpCode.Add or OpCode.Subtract or OpCode.Multiply)
+            || instruction.OperandWidth is not (32 or 64)
+            || instruction.Operands.Count < 3
+            || instruction.Destination is not LocalVariable destination)
+            return false;
+
+        var resultType = IntegerResultType(destination, method);
+        if (resultType == null)
+            return false;
+
+        var expectedWidth = resultType.FullName switch
+        {
+            "System.Int32" or "System.UInt32" => 32,
+            "System.Int64" or "System.UInt64" => 64,
+            _ => 0,
+        };
+        if (expectedWidth != instruction.OperandWidth)
+            return false;
+
+        var left = instruction.Operands[1];
+        var right = instruction.Operands[2];
+
+        if (left is LocalVariable { Type: null } unknownLeft
+            && right is not LocalVariable { Type: null }
+            && IntegerResultType(right, method) is { } rightType
+            && ReferenceEquals(rightType, resultType))
+            return SetTypeIfUnknown(unknownLeft, resultType);
+
+        if (right is LocalVariable { Type: null } unknownRight
+            && left is not LocalVariable { Type: null }
+            && IntegerResultType(left, method) is { } leftType
+            && ReferenceEquals(leftType, resultType))
+            return SetTypeIfUnknown(unknownRight, resultType);
+
+        return false;
     }
 
     // Logical operations on boolean flags stay boolean. Without this edge, negated/composed
