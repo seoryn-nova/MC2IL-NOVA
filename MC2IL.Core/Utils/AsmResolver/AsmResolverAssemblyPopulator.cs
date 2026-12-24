@@ -586,9 +586,19 @@ public static class AsmResolverAssemblyPopulator
             foreach (var entry in getMethodsToCreate)
             {
                 var (interfaceProperty, interfaceType, getMethod) = entry;
+                // One managed method can appear multiple times in the IL2CPP
+                // override list for duplicate interface mappings. AsmResolver
+                // permits a method to own only one MethodSemantics association.
+                // Keep the explicit MethodImpl entries, but do not register a
+                // getter that already belongs to a property.
+                if (getMethod.IsGetMethod || getMethod.IsSetMethod)
+                    continue;
+
                 var setMethod = setMethodsToCreate?
                     .FirstOrDefault(e => e.InterfaceProperty == interfaceProperty && runtimeContext.SignatureComparer.Equals(e.InterfaceType, interfaceType))
                     .Method;
+                if (setMethod is not null && (setMethod.IsGetMethod || setMethod.IsSetMethod))
+                    setMethod = null;
 
                 var name = $"{interfaceType.FullName}.{interfaceProperty.Name}";
                 var propertySignature = getMethod.IsStatic
@@ -604,6 +614,8 @@ public static class AsmResolverAssemblyPopulator
             foreach (var entry in setMethodsToCreate)
             {
                 var (interfaceProperty, interfaceType, setMethod) = entry;
+                if (setMethod.IsGetMethod || setMethod.IsSetMethod)
+                    continue;
                 if (getMethodsToCreate?.Any(e => e.InterfaceProperty == interfaceProperty && runtimeContext.SignatureComparer.Equals(e.InterfaceType, interfaceType)) == true)
                     continue;
                 var name = $"{interfaceType.FullName}.{interfaceProperty.Name}";
