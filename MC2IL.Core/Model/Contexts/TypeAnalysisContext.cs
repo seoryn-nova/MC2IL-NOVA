@@ -158,16 +158,7 @@ public class TypeAnalysisContext : HasGenericParameters, ITypeInfoProvider, ISIL
 
     public string FullName
     {
-        get
-        {
-            if (DeclaringType != null)
-                return DeclaringType.FullName + "+" + Name;
-
-            if (string.IsNullOrEmpty(Namespace))
-                return Name;
-
-            return $"{Namespace}.{Name}";
-        }
+        get => TypeAnalysisContextNameFormatter.GetFullName(this);
     }
 
     public TypeAttributes Visibility
