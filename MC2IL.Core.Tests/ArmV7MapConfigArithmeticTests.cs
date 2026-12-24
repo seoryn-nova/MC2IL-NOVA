@@ -40,7 +40,12 @@ public class ArmV7MapConfigArithmeticTests
         Assert.That(native.Count, Is.EqualTo(bytes.Length / 4));
         Assert.That(native.All(instruction => instruction.Id != ArmInstructionId.Invalid), Is.True);
 
-        return new ArmV7InstructionSet.Lifter(method, native).Lift().ToArray();
+        TestContext.WriteLine("CAPSTONE: " + string.Join(" | ", native.Select(instruction =>
+            $"0x{instruction.Address:X} {instruction.Mnemonic} {instruction.Operand} [{instruction.Id}]")));
+        var lifted = new ArmV7InstructionSet.Lifter(method, native).Lift().ToArray();
+        TestContext.WriteLine("ISIL: " + string.Join(" | ", lifted.Select(instruction =>
+            $"{instruction.OpCode} {string.Join(", ", instruction.Operands)}")));
+        return lifted;
     }
 
     [Test]
