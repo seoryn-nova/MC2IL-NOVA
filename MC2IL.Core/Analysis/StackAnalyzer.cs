@@ -392,7 +392,7 @@ public class StackAnalyzer
     // the value that actually reached that call rather than inventing a default.
     private void CaptureOutgoingStackArguments(ISILControlFlowGraph graph, MethodAnalysisContext method)
     {
-        if (method.AppContext.InstructionSet is not ArmV7InstructionSet)
+        if (method.AppContext?.InstructionSet is not ArmV7InstructionSet)
             return;
 
         const int maximumCapturedOffset = 0x100;
