@@ -6,6 +6,7 @@ using System.Linq;
 using System.Threading;
 using LibMC2IL.BinaryStructures;
 using LibMC2IL.Metadata;
+using LibMC2IL.Logging;
 
 namespace LibMC2IL.Reflection;
 
@@ -62,36 +63,102 @@ public sealed class LibMC2ILReflectionCache
         Reset();
         _context = context;
 
-        // A game binary is only required to contain primitive IL2CPP type
-        // records that it actually uses. Do not make otherwise valid metadata
-        // initialization fail because an unused primitive (e.g. CHAR) is absent.
+        LibLogger.InfoNewline(
+            $"[FFNOVA_INIT] Begin ReflectionCache.Init: binaryTypes={context.Binary.AllTypes.Length}, typeDefs={context.Metadata.TypeDefinitionCount}, metadataVersion={context.Metadata.MetadataVersion}");
+
+        // Do not use LINQ First/FirstOrDefault in this initialization path. The
+        // FFNOVA ARMv7 run exposed an unexpected Sequence-no-match exception
+        // here; explicit bounded scans also let us report exactly which primitive
+        // records are absent without treating an unused record as fatal.
         for (var e = Il2CppTypeEnum.IL2CPP_TYPE_VOID; e <= Il2CppTypeEnum.IL2CPP_TYPE_STRING; e++)
         {
-            var primitiveType = context.Binary.AllTypes.FirstOrDefault(t => t.Type == e && t.Byref == 0);
+            Il2CppType? primitiveType = null;
+            foreach (var candidate in context.Binary.AllTypes)
+            {
+                if (candidate.Type == e && candidate.Byref == 0)
+                {
+                    primitiveType = candidate;
+                    break;
+                }
+            }
+
             if (primitiveType != null)
                 _primitiveTypeCache[e] = primitiveType;
+            else
+                LibLogger.WarnNewline($"[FFNOVA_INIT] Primitive type record absent: {e}");
         }
 
-        var typedByRefType = context.Binary.AllTypes.FirstOrDefault(t => t.Type == Il2CppTypeEnum.IL2CPP_TYPE_TYPEDBYREF && t.Byref == 0);
+        Il2CppType? typedByRefType = null;
+        foreach (var candidate in context.Binary.AllTypes)
+        {
+            if (candidate.Type == Il2CppTypeEnum.IL2CPP_TYPE_TYPEDBYREF && candidate.Byref == 0)
+            {
+                typedByRefType = candidate;
+                break;
+            }
+        }
+
         if (typedByRefType == null)
         {
-            var typedReferenceDefinition = context.Metadata.typeDefs.FirstOrDefault(t =>
-                t.DeclaringAssembly?.Name is "mscorlib.dll" && t.Namespace is "System" && t.Name is "TypedReference");
-            typedByRefType = typedReferenceDefinition?.RawType;
+            foreach (var typeDefinition in context.Metadata.typeDefs)
+            {
+                if (typeDefinition.DeclaringAssembly?.Name is "mscorlib.dll"
+                    && typeDefinition.Namespace is "System"
+                    && typeDefinition.Name is "TypedReference")
+                {
+                    try
+                    {
+                        typedByRefType = typeDefinition.RawType;
+                    }
+                    catch (Exception ex)
+                    {
+                        LibLogger.WarnNewline($"[FFNOVA_INIT] TypedReference fallback failed: {ex.GetType().Name}: {ex.Message}");
+                    }
+                    break;
+                }
+            }
         }
+
         if (typedByRefType != null)
             _primitiveTypeCache[Il2CppTypeEnum.IL2CPP_TYPE_TYPEDBYREF] = typedByRefType;
+        else
+            LibLogger.WarnNewline("[FFNOVA_INIT] TypedReference primitive record/definition absent.");
 
         for (var e = Il2CppTypeEnum.IL2CPP_TYPE_I; e <= Il2CppTypeEnum.IL2CPP_TYPE_U; e++)
         {
-            var primitiveType = context.Binary.AllTypes.FirstOrDefault(t => t.Type == e && t.Byref == 0);
+            Il2CppType? primitiveType = null;
+            foreach (var candidate in context.Binary.AllTypes)
+            {
+                if (candidate.Type == e && candidate.Byref == 0)
+                {
+                    primitiveType = candidate;
+                    break;
+                }
+            }
+
             if (primitiveType != null)
                 _primitiveTypeCache[e] = primitiveType;
+            else
+                LibLogger.WarnNewline($"[FFNOVA_INIT] Native integer primitive record absent: {e}");
         }
 
-        var objectType = context.Binary.AllTypes.FirstOrDefault(t => t.Type == Il2CppTypeEnum.IL2CPP_TYPE_OBJECT && t.Byref == 0);
+        Il2CppType? objectType = null;
+        foreach (var candidate in context.Binary.AllTypes)
+        {
+            if (candidate.Type == Il2CppTypeEnum.IL2CPP_TYPE_OBJECT && candidate.Byref == 0)
+            {
+                objectType = candidate;
+                break;
+            }
+        }
+
         if (objectType != null)
             _primitiveTypeCache[Il2CppTypeEnum.IL2CPP_TYPE_OBJECT] = objectType;
+        else
+            LibLogger.WarnNewline("[FFNOVA_INIT] System.Object primitive record absent.");
+
+        LibLogger.InfoNewline(
+            $"[FFNOVA_INIT] Primitive scan complete: cached={_primitiveTypeCache.Count}, metadataDefs={context.Metadata.TypeDefinitionCount}");
 
         for (var i = 0; i < context.Metadata.TypeDefinitionCount; i++)
         {
@@ -99,20 +166,42 @@ public sealed class LibMC2ILReflectionCache
 
             _typeIndices[typeDefinition] = Il2CppVariableWidthIndex<Il2CppTypeDefinition>.MakeTemporaryForFixedWidthUsage(i);
 
-            var type = typeDefinition.RawType;
+            Il2CppType type;
+            try
+            {
+                type = typeDefinition.RawType;
+            }
+            catch (Exception ex)
+            {
+                LibLogger.WarnNewline(
+                    $"[FFNOVA_INIT] RawType lookup failed at typeDef[{i}] name='{typeDefinition.Name}' byvalTypeIndex={typeDefinition.ByvalTypeIndex.Value}: {ex.GetType().Name}: {ex.Message}");
+                throw new InvalidOperationException(
+                    $"FFNOVA ReflectionCache.Init failed while reading typeDef[{i}] '{typeDefinition.Name}' RawType (ByvalTypeIndex={typeDefinition.ByvalTypeIndex.Value}).",
+                    ex);
+            }
 
             if (type.Type.IsIl2CppPrimitive())
                 PrimitiveTypeDefinitions[type.Type] = typeDefinition;
         }
 
+        LibLogger.InfoNewline(
+            $"[FFNOVA_INIT] Metadata type-definition scan complete: {_typeIndices.Count} definitions, primitiveDefinitions={PrimitiveTypeDefinitions.Count}.");
+
+        var classTypeCount = 0;
         foreach (var type in context.Binary.AllTypes)
         {
             if (type.Type is not Il2CppTypeEnum.IL2CPP_TYPE_CLASS and not Il2CppTypeEnum.IL2CPP_TYPE_VALUETYPE)
                 continue;
 
             if (type.Byref == 0)
+            {
                 _il2CppTypeCache[type.Data.ClassIndex] = type;
+                classTypeCount++;
+            }
         }
+
+        LibLogger.InfoNewline(
+            $"[FFNOVA_INIT] Binary class-type cache complete: {classTypeCount}; ReflectionCache.Init finished.");
     }
 
     public Il2CppTypeDefinition? GetType(string name, string? @namespace = null)
