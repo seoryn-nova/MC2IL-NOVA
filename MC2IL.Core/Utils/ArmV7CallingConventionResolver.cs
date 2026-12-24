@@ -19,7 +19,23 @@ internal sealed class ArmV7CallingConventionResolver : BaseCallingConventionReso
 
     protected override (string[] Integer, string[] Float) RawRegisters(ApplicationAnalysisContext app) => (CoreRegisters, []);
     public override IOperand[] ResolveForManaged(MethodAnalysisContext ctx) => Resolve(ctx, incoming: true);
-    internal IOperand[] ResolveForCall(MethodAnalysisContext ctx) => Resolve(ctx, incoming: false);
+    internal IOperand[] ResolveForCall(MethodAnalysisContext ctx)
+    {
+        var arguments = Resolve(ctx, incoming: false);
+        var managedTypes = new List<TypeAnalysisContext?>();
+        if (!ctx.IsStatic)
+            managedTypes.Add(ctx.DeclaringType);
+        managedTypes.AddRange(ctx.Parameters.Select(parameter => (TypeAnalysisContext?)parameter.ParameterType));
+
+        for (var i = 0; i < managedTypes.Count && i < arguments.Length; i++)
+        {
+            var isValueTypeReceiver = !ctx.IsStatic && i == 0;
+            if (!isValueTypeReceiver && !IsSingleWordArgument(managedTypes[i]))
+                arguments[i] = new UnrecoveredCallArgument(managedTypes[i]!);
+        }
+
+        return arguments;
+    }
 
     // The caller-aware path is used both before StackAnalyzer (known direct calls)
     // and after SSA (calls resolved through MethodInfo or virtual dispatch).
@@ -75,6 +91,9 @@ internal sealed class ArmV7CallingConventionResolver : BaseCallingConventionReso
                     operands.Add(originalOperands[argBase + registerIndex]);
                     break;
                 }
+                case UnrecoveredCallArgument missingArgument:
+                    operands.Add(missingArgument);
+                    break;
                 case StackOffset stackOffset:
                 {
                     if (!IsSingleWordArgument(expectedType))
