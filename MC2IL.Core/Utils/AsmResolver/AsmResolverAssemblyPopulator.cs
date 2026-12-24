@@ -552,7 +552,8 @@ public static class AsmResolverAssemblyPopulator
         // association in AsmResolver. Some stripped IL2CPP interface maps
         // repeat an explicit implementation across inherited interfaces;
         // keep the first valid property association and skip duplicate methods.
-        var assignedPropertyMethods = new HashSet<MethodDefinition>();
+        var assignedPropertyMethods = new HashSet<MethodDefinition>(
+            type.Methods.Where(method => method.IsGetMethod || method.IsSetMethod));
 
         foreach (var methodContext in typeContext.Methods)
         {
@@ -616,8 +617,13 @@ public static class AsmResolverAssemblyPopulator
                         nameof(AsmResolverAssemblyPopulator));
                     continue;
                 }
-                if (setMethod is not null)
-                    assignedPropertyMethods.Add(setMethod);
+                if (setMethod is not null && !assignedPropertyMethods.Add(setMethod))
+                {
+                    MC2IL.Core.Logging.Logger.WarnNewline(
+                        $"Skipping already-assigned explicit interface property setter {setMethod.FullName} on {type.FullName}.",
+                        nameof(AsmResolverAssemblyPopulator));
+                    setMethod = null;
+                }
 
                 var property = new PropertyDefinition(name, interfaceProperty.Attributes, propertySignature);
                 try
