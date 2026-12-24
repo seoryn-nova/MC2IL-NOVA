@@ -50,6 +50,8 @@ public abstract class Il2CppBinary(Stream input) : ClassReadingBinaryReader(inpu
     private Dictionary<string, Il2CppCodeGenModule> _codeGenModulesByName = new(); //24.2+
     private Dictionary<Il2CppVariableWidthIndex<Il2CppMethodDefinition>, ulong> _genericMethodDictionary = new();
     private readonly Dictionary<ulong, Il2CppType> _typesByAddress = new();
+    private readonly object _syntheticArrayTypeLock = new();
+    private readonly Dictionary<ulong, Il2CppArrayType> _syntheticArrayTypes = new();
 
     public abstract long RawLength { get; }
 
@@ -556,17 +558,29 @@ public abstract class Il2CppBinary(Stream input) : ClassReadingBinaryReader(inpu
             var decodedIndex = value ^ (uint)Il2CppRegistrationIndexObfuscation.XorKey;
             if (decodedIndex < (ulong)_types.Length)
             {
-                LibLogger.WarnNewline(
-                    $"\tArray descriptor 0x{value:X} is not a mapped pointer; using bounded Type[{decodedIndex}] as the element type with assumed rank 1. Original array rank is not verified.");
-                return new Il2CppArrayType
+                // The same obfuscated array descriptor is referenced by many
+                // generic signatures in this build. Cache its bounded fallback
+                // so repeated lookups do not allocate synthetic descriptors or
+                // flood the recovery log for the same raw value.
+                lock (_syntheticArrayTypeLock)
                 {
-                    SyntheticElementType = _types[(int)decodedIndex],
-                    rank = 1,
-                    numsizes = 0,
-                    numlobounds = 0,
-                    sizes = 0,
-                    lobounds = 0
-                };
+                    if (_syntheticArrayTypes.TryGetValue(value, out var cached))
+                        return cached;
+
+                    var synthetic = new Il2CppArrayType
+                    {
+                        SyntheticElementType = _types[(int)decodedIndex],
+                        rank = 1,
+                        numsizes = 0,
+                        numlobounds = 0,
+                        sizes = 0,
+                        lobounds = 0
+                    };
+                    _syntheticArrayTypes.Add(value, synthetic);
+                    LibLogger.WarnNewline(
+                        $"\tArray descriptor 0x{value:X} is not a mapped pointer; using bounded Type[{decodedIndex}] as the element type with assumed rank 1. Original array rank is not verified.");
+                    return synthetic;
+                }
             }
         }
 
