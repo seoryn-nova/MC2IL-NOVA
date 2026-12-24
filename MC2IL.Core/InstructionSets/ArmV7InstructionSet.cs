@@ -1323,7 +1323,7 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
                 OpCode.Convert,
                 destination,
                 source,
-                new NumericConversion(NumericConversionKind.I32WrapI64));
+                new NumericConversion(NumericConversionKind.U32WrapU64));
         }
 
         private uint? Constant(IOperand value) => value switch
