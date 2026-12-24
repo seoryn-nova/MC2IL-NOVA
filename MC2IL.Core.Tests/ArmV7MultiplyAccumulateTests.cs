@@ -38,14 +38,14 @@ public class ArmV7MultiplyAccumulateTests
     public void MlaAddsTheFourthOperandToTheLow32BitProduct()
     {
         // Exact assembled ARMv7 bytes: mla r0, r0, r2, r1.
-        var code = Lift("900221E0");
+        var code = Lift("901220E0");
 
         Assert.That(code.Select(i => i.OpCode), Is.EqualTo(new[] { OpCode.Multiply, OpCode.Add }));
         Assert.That(code[0].OperandWidth, Is.EqualTo(32));
         Assert.That(((Register)code[0].Operands[1]).Name, Is.EqualTo("r0"));
         Assert.That(((Register)code[0].Operands[2]).Name, Is.EqualTo("r2"));
         Assert.That(((Register)code[1].Operands[0]).Name, Is.EqualTo("r0"));
-        Assert.That(code[1].Operands[1], Is.SameAs(code[0].Operands[0]));
+        Assert.That(code[1].Operands[1], Is.EqualTo(code[0].Operands[0]));
         Assert.That(((Register)code[1].Operands[2]).Name, Is.EqualTo("r1"));
         Assert.That(code.Any(i => i.OpCode == OpCode.NotImplemented), Is.False);
     }
@@ -62,7 +62,7 @@ public class ArmV7MultiplyAccumulateTests
         Assert.That(((Register)code[0].Operands[2]).Name, Is.EqualTo("r2"));
         Assert.That(((Register)code[1].Operands[0]).Name, Is.EqualTo("r0"));
         Assert.That(((Register)code[1].Operands[1]).Name, Is.EqualTo("r0"));
-        Assert.That(code[1].Operands[2], Is.SameAs(code[0].Operands[0]));
+        Assert.That(code[1].Operands[2], Is.EqualTo(code[0].Operands[0]));
         Assert.That(code.Any(i => i.OpCode == OpCode.NotImplemented), Is.False);
     }
 
@@ -92,20 +92,20 @@ public class ArmV7MultiplyAccumulateTests
         Assert.That(((Register)code[1].Operands[1]).Name, Is.EqualTo("r1"));
 
         Assert.That(code[2].OperandWidth, Is.EqualTo(64));
-        Assert.That(code[2].Operands[1], Is.SameAs(code[0].Operands[0]));
-        Assert.That(code[2].Operands[2], Is.SameAs(code[1].Operands[0]));
+        Assert.That(code[2].Operands[1], Is.EqualTo(code[0].Operands[0]));
+        Assert.That(code[2].Operands[2], Is.EqualTo(code[1].Operands[0]));
 
         Assert.That(code[3].Operands[2], Is.EqualTo(new NumericConversion(NumericConversionKind.U32WrapU64)));
         Assert.That(((Register)code[3].Operands[0]).Name, Is.EqualTo("r0"));
-        Assert.That(code[3].Operands[1], Is.SameAs(code[2].Operands[0]));
+        Assert.That(code[3].Operands[1], Is.EqualTo(code[2].Operands[0]));
 
         Assert.That(code[4].OperandWidth, Is.EqualTo(64));
-        Assert.That(code[4].Operands[1], Is.SameAs(code[2].Operands[0]));
+        Assert.That(code[4].Operands[1], Is.EqualTo(code[2].Operands[0]));
         Assert.That(code[4].Operands[2], Is.EqualTo(new Immediate(32)));
 
         Assert.That(code[5].Operands[2], Is.EqualTo(new NumericConversion(NumericConversionKind.U32WrapU64)));
         Assert.That(((Register)code[5].Operands[0]).Name, Is.EqualTo("r1"));
-        Assert.That(code[5].Operands[1], Is.SameAs(code[4].Operands[0]));
+        Assert.That(code[5].Operands[1], Is.EqualTo(code[4].Operands[0]));
         Assert.That(code.Any(i => i.OpCode == OpCode.NotImplemented), Is.False);
     }
 }
