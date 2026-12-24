@@ -228,9 +228,6 @@ public sealed class CSharpOutputFormat : MC2ILOutputFormat
         public override bool IsGacAssembly(IAssemblyReference reference)
             => inner.IsGacAssembly(reference);
 
-        public override bool IsSharedAssembly(IAssemblyReference reference, [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out string? runtimePack)
-            => inner.IsSharedAssembly(reference, out runtimePack);
-
         public MetadataFile? Resolve(IAssemblyReference reference)
         {
             var path = inner.FindAssemblyFile(reference);
