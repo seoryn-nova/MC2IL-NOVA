@@ -117,14 +117,12 @@ internal sealed class ArmV7CallingConventionResolver : BaseCallingConventionReso
 
         var definition = caller.ControlFlowGraph?.Instructions
             .FirstOrDefault(instruction => ReferenceEquals(instruction.Destination, local));
-        if (definition == null)
-            return false;
+        var initialized = definition != null && (definition.OpCode != OpCode.Phi
+            || definition.Operands.Skip(1)
+                .All(source => IsDefinitelyInitialized(source, caller, visiting)));
 
-        if (definition.OpCode != OpCode.Phi)
-            return true;
-
-        return definition.Operands.Skip(1)
-            .All(source => IsDefinitelyInitialized(source, caller, visiting));
+        visiting.Remove(local);
+        return initialized;
     }
 
     private IOperand[] Resolve(MethodAnalysisContext ctx, bool incoming)
