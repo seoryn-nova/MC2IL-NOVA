@@ -161,7 +161,8 @@ public class ApplicationAnalysisContext : ContextWithDataStorage
 
         allMethods.ForEach(m =>
         {
-            m.EnsureRawBytes();
+            // Index method addresses from metadata without decoding every native
+            // body up front. Selected methods load their bytes lazily in Analyze().
             var ptr = InstructionSet.GetPointerForMethod(m);
 
             if (!MethodsByAddress.ContainsKey(ptr))
