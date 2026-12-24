@@ -18,7 +18,7 @@ public class SzArrayTypeAnalysisContext(TypeAnalysisContext elementType)
 
     public sealed override string? OverrideName
     {
-        get => $"{ElementType.Name}[]";
+        get => TypeAnalysisContextNameFormatter.GetName(this);
         set => throw new NotSupportedException();
     }
 
