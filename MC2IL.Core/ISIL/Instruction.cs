@@ -90,6 +90,7 @@ public class Instruction : IOperand
     public void SetOperands(params List<IOperand> operands)
     {
         _operands = operands;
+        CapturedStackArgumentOperandIndices.Clear();
         ResetSources();
     }
 
@@ -108,6 +109,14 @@ public class Instruction : IOperand
     public void RemoveOperandAt(int index)
     {
         _operands.RemoveAt(index);
+        foreach (var key in CapturedStackArgumentOperandIndices.Keys.ToArray())
+        {
+            var capturedIndex = CapturedStackArgumentOperandIndices[key];
+            if (capturedIndex == index)
+                CapturedStackArgumentOperandIndices.Remove(key);
+            else if (capturedIndex > index)
+                CapturedStackArgumentOperandIndices[key] = capturedIndex - 1;
+        }
         ResetSources();
     }
 
