@@ -33,6 +33,33 @@ public class GenericInstantiationRecursionTests
         Assert.That(result, Is.SameAs(recursive));
     }
 
+
+    [Test]
+    public void InstantiatePreservesUnboundMethodGenericParameter()
+    {
+        var owner = new TestGenericOwner();
+        var parameter = new GenericParameterTypeAnalysisContext(
+            "T", 3, Il2CppTypeEnum.IL2CPP_TYPE_MVAR,
+            System.Reflection.GenericParameterAttributes.None, owner);
+
+        var result = GenericInstantiation.Instantiate(
+            parameter,
+            Array.Empty<TypeAnalysisContext>(),
+            Array.Empty<TypeAnalysisContext>());
+
+        Assert.That(result, Is.SameAs(parameter));
+    }
+
+    private sealed class TestGenericOwner : HasGenericParameters
+    {
+        public TestGenericOwner() : base(0, null!) { }
+
+        public override List<GenericParameterTypeAnalysisContext> GenericParameters => [];
+        public override string DefaultName => "TestOwner";
+        public override AssemblyAnalysisContext CustomAttributeAssembly => null!;
+        protected override int CustomAttributeIndex => -1;
+    }
+
     [Test]
     public void HasAnyGenericParametersStopsForRecursiveArrayGraph()
     {
