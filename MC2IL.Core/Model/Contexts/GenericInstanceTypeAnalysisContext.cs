@@ -22,7 +22,7 @@ public class GenericInstanceTypeAnalysisContext : ReferencedTypeAnalysisContext
 
     public sealed override string? OverrideName
     {
-        get => $"{GenericType.Name}<{string.Join(", ", GenericArguments.Select(a => a.FullName))}>";
+        get => TypeAnalysisContextNameFormatter.GetName(this);
         set => throw new NotSupportedException();
     }
 
