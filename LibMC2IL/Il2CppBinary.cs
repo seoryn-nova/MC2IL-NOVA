@@ -304,6 +304,13 @@ public abstract class Il2CppBinary(Stream input) : ClassReadingBinaryReader(inpu
             InBinaryMetadataSize += GetNumBytesReadSinceLastCallAndClear();
         }
 
+        // FFNOVA's Unity 2018.4.11f1 ARMv7 metadata 24.1 build stores
+        // registration-table indices with a conditional 0x1F1F1F1F XOR.
+        // Keep this narrowly gated; other architectures and metadata versions
+        // retain their original parsing behavior.
+        if (is32Bit && metadata.MetadataVersion == 24.1f && _genericMethodPointers.Length > 0)
+            NormalizeFfnovaArmV7Metadata241RegistrationIndices(metadata);
+
         if (_genericMethodPointers.Length > 0)
         {
             LibLogger.Verbose("\tReading generic methods...");
@@ -340,6 +347,105 @@ public abstract class Il2CppBinary(Stream input) : ClassReadingBinaryReader(inpu
         }
 
         _hasFinishedInitialRead = true;
+    }
+
+    private void NormalizeFfnovaArmV7Metadata241RegistrationIndices(Il2CppMetadata metadata)
+    {
+        var genericInstCount = _genericInsts.Length;
+        var methodSpecCount = metadata.methodSpecs.Length;
+        var methodDefinitionCount = metadata.MethodDefinitionCount;
+        var genericMethodPointerCount = _genericMethodPointers.Length;
+        var invokerPointerCount = checked((int)_codeRegistration.invokerPointersCount);
+
+        var repairedIndexCount = 0;
+        var unrecognizedIndexCount = 0;
+
+        // Preflight every affected field first. No object is changed unless all
+        // out-of-range values can be decoded into a valid index or null sentinel.
+        foreach (var spec in metadata.methodSpecs)
+        {
+            if (!Il2CppRegistrationIndexObfuscation.TryDecodeIfOutOfRange(
+                    spec.methodDefinitionIndex.Value, methodDefinitionCount, false, out var methodDefinitionIndex))
+                unrecognizedIndexCount++;
+            else if (methodDefinitionIndex != spec.methodDefinitionIndex.Value)
+                repairedIndexCount++;
+
+            if (!Il2CppRegistrationIndexObfuscation.TryDecodeIfOutOfRange(
+                    spec.classIndexIndex.Value, genericInstCount, true, out var classIndex))
+                unrecognizedIndexCount++;
+            else if (classIndex != spec.classIndexIndex.Value)
+                repairedIndexCount++;
+
+            if (!Il2CppRegistrationIndexObfuscation.TryDecodeIfOutOfRange(
+                    spec.methodIndexIndex.Value, genericInstCount, true, out var methodIndex))
+                unrecognizedIndexCount++;
+            else if (methodIndex != spec.methodIndexIndex.Value)
+                repairedIndexCount++;
+        }
+
+        foreach (var table in metadata.genericMethodTables)
+        {
+            if (!Il2CppRegistrationIndexObfuscation.TryDecodeIfOutOfRange(
+                    table.GenericMethodIndex, methodSpecCount, false, out var genericMethodIndex))
+                unrecognizedIndexCount++;
+            else if (genericMethodIndex != table.GenericMethodIndex)
+                repairedIndexCount++;
+
+            if (!Il2CppRegistrationIndexObfuscation.TryDecodeIfOutOfRange(
+                    table.methodIndex, genericMethodPointerCount, true, out var methodPointerIndex))
+                unrecognizedIndexCount++;
+            else if (methodPointerIndex != table.methodIndex)
+                repairedIndexCount++;
+
+            if (!Il2CppRegistrationIndexObfuscation.TryDecodeIfOutOfRange(
+                    table.invokerIndex, invokerPointerCount, true, out var invokerIndex))
+                unrecognizedIndexCount++;
+            else if (invokerIndex != table.invokerIndex)
+                repairedIndexCount++;
+        }
+
+        if (unrecognizedIndexCount > 0)
+        {
+            LibLogger.WarnNewline(
+                $"\tFFNOVA ARMv7 index normalization skipped: {unrecognizedIndexCount} registration indices could not be validated; no indices were modified.");
+            return;
+        }
+
+        if (repairedIndexCount == 0)
+            return;
+
+        // The preflight succeeded for every field, so applying the same
+        // deterministic decoder cannot leave a partially repaired table.
+        foreach (var spec in metadata.methodSpecs)
+        {
+            Il2CppRegistrationIndexObfuscation.TryDecodeIfOutOfRange(
+                spec.methodDefinitionIndex.Value, methodDefinitionCount, false, out var methodDefinitionIndex);
+            Il2CppRegistrationIndexObfuscation.TryDecodeIfOutOfRange(
+                spec.classIndexIndex.Value, genericInstCount, true, out var classIndex);
+            Il2CppRegistrationIndexObfuscation.TryDecodeIfOutOfRange(
+                spec.methodIndexIndex.Value, genericInstCount, true, out var methodIndex);
+
+            spec.methodDefinitionIndex = Il2CppVariableWidthIndex<Il2CppMethodDefinition>.MakeTemporaryForFixedWidthUsage(methodDefinitionIndex);
+            spec.classIndexIndex = Il2CppVariableWidthIndex<Il2CppGenericInst>.MakeTemporaryForFixedWidthUsage(classIndex);
+            spec.methodIndexIndex = Il2CppVariableWidthIndex<Il2CppGenericInst>.MakeTemporaryForFixedWidthUsage(methodIndex);
+        }
+
+        foreach (var table in metadata.genericMethodTables)
+        {
+            Il2CppRegistrationIndexObfuscation.TryDecodeIfOutOfRange(
+                table.GenericMethodIndex, methodSpecCount, false, out var genericMethodIndex);
+            Il2CppRegistrationIndexObfuscation.TryDecodeIfOutOfRange(
+                table.methodIndex, genericMethodPointerCount, true, out var methodPointerIndex);
+            Il2CppRegistrationIndexObfuscation.TryDecodeIfOutOfRange(
+                table.invokerIndex, invokerPointerCount, true, out var invokerIndex);
+
+            table.GenericMethodIndex = genericMethodIndex;
+            table.methodIndex = methodPointerIndex;
+            table.invokerIndex = invokerIndex;
+        }
+
+        LibLogger.WarnNewline(
+            $"\tDecoded {repairedIndexCount} XOR-obfuscated registration indices for FFNOVA ARMv7 metadata 24.1 (key 0x{Il2CppRegistrationIndexObfuscation.XorKey:X8}).");
     }
 
     private Il2CppVariableWidthIndex<Il2CppMethodDefinition> GetGenericMethodFromIndex(Il2CppMetadata metadata, int genericMethodIndex, int genericMethodPointerIndex, ulong adjustorThunkPtr)
