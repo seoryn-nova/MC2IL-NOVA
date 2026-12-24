@@ -41,6 +41,7 @@ public abstract class Il2CppBinary(Stream input) : ClassReadingBinaryReader(inpu
 
     private Il2CppType[] _types = [];
     private Il2CppGenericInst[] _genericInsts = [];
+    private ulong[] _genericClassPointers = [];
     private Il2CppCodeGenModule[] _codeGenModules = []; //24.2+
     private Il2CppTokenRangePair[][] _codegenModuleRgctxRanges = [];
     private Il2CppRGCTXDefinition[][] _codegenModuleRgctxs = [];
@@ -123,6 +124,10 @@ public abstract class Il2CppBinary(Stream input) : ClassReadingBinaryReader(inpu
         LibLogger.Verbose("\tReading generic instances...");
         var start = DateTime.Now;
         _genericInsts = Array.ConvertAll(ReadNUintArrayAtVirtualAddress(_metadataRegistration.genericInsts, _metadataRegistration.genericInstsCount), ReadReadableAtVirtualAddress<Il2CppGenericInst>);
+
+        // GenericClass records are indexed by a pointer table in MetadataRegistration.
+        _genericClassPointers = ReadNUintArrayAtVirtualAddress(
+            _metadataRegistration.genericClasses, _metadataRegistration.genericClassesCount);
         LibLogger.VerboseNewline($"OK ({(DateTime.Now - start).TotalMilliseconds} ms)");
 
         InBinaryMetadataSize += GetNumBytesReadSinceLastCallAndClear();
@@ -519,6 +524,20 @@ public abstract class Il2CppBinary(Stream input) : ClassReadingBinaryReader(inpu
     }
 
     public Il2CppGenericInst GetGenericInst(Il2CppVariableWidthIndex<Il2CppGenericInst> index) => _genericInsts[index.Value];
+
+    public Il2CppGenericClass GetGenericClassFromPointerOrEncodedIndex(ulong value)
+    {
+        if (is32Bit && MetadataVersion == 24.1f)
+        {
+            var decodedIndex = value ^ (uint)Il2CppRegistrationIndexObfuscation.XorKey;
+            if (decodedIndex < (ulong)_genericClassPointers.Length)
+            {
+                return ReadReadableAtVirtualAddress<Il2CppGenericClass>(_genericClassPointers[(int)decodedIndex]);
+            }
+        }
+
+        return ReadReadableAtVirtualAddress<Il2CppGenericClass>(value);
+    }
 
     public Il2CppType GetType(Il2CppVariableWidthIndex<Il2CppType> index) => _types[index.Value];
     public ulong GetRawMetadataUsage(uint index) => _metadataUsages[index];

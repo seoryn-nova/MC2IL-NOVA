@@ -161,7 +161,7 @@ public class Il2CppType : ReadableClass
             if (Type is not Il2CppTypeEnum.IL2CPP_TYPE_GENERICINST)
                 return null;
 
-            return OwningContext.Binary.ReadReadableAtVirtualAddress<Il2CppGenericClass>(Data.GenericClass);
+            return OwningContext.Binary.GetGenericClassFromPointerOrEncodedIndex(Data.GenericClass);
         }
     }
 
