@@ -19,6 +19,35 @@ public static class MetadataResolver
     private static readonly Encoding StrictUtf8 = new UTF8Encoding(false, true);
     private const int MaxNativeStringByteLength = 1024 * 1024;
 
+    // Resolve only uniquely-addressed ARMv7 managed calls before StackAnalyzer
+    // rewrites stack-relative operands into SSA locals. This keeps the caller's real
+    // outgoing stack slots available to the calling-convention resolver.
+    internal static void ResolveDirectCallsBeforeStackAnalysis(MethodAnalysisContext method)
+    {
+        if (method.AppContext.InstructionSet is not ArmV7InstructionSet
+            || method.AppContext.InstructionSet.CallingConventionResolver is not ArmV7CallingConventionResolver resolver)
+            return;
+
+        foreach (var instruction in method.ControlFlowGraph!.Instructions)
+        {
+            if (!instruction.IsCall || instruction.Operands[0] is not Immediate target)
+                continue;
+
+            var address = target.UnsignedValue;
+            if (!method.AppContext.MethodsByAddress.TryGetValue(address, out var candidates)
+                && !method.AppContext.MethodsByAddress.TryGetValue(address & ~1UL, out candidates))
+                continue;
+
+            if (candidates is not [{ } resolved]
+                || (instruction.OpCode == OpCode.CallVoid) != resolved.IsVoid
+                || !resolver.HasRawArgumentLayout(instruction, method.AppContext))
+                continue;
+
+            instruction.SetOperand(0, resolved);
+            resolver.RemapRawArguments(instruction, resolved, method);
+        }
+    }
+
     public static void ResolveAll(MethodAnalysisContext method)
     {
         ResolveStringLiteralAccessors(method);
