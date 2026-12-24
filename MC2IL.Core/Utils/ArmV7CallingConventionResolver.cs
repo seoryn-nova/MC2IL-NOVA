@@ -60,6 +60,15 @@ internal sealed class ArmV7CallingConventionResolver : BaseCallingConventionReso
             {
                 case Register register:
                 {
+                    // A value-type receiver is passed by address; ordinary parameters,
+                    // however, must fit in one word until pair/aggregate reconstruction exists.
+                    var isValueTypeReceiver = !resolved.IsStatic && i == 0;
+                    if (!isValueTypeReceiver && !IsSingleWordArgument(expectedType))
+                    {
+                        operands.Add(new UnrecoveredCallArgument(expectedType!));
+                        break;
+                    }
+
                     var registerIndex = Array.IndexOf(CoreRegisters, register.Name);
                     if (registerIndex < 0)
                         return;
