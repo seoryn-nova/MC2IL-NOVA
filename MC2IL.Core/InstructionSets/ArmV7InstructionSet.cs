@@ -347,6 +347,7 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
             // for a 32-bit numerator. Keep the rewrite fingerprint-specific:
             // other UMULL/LSR combinations remain unsupported until modeled.
             Integer(OpCode.DivideUnsigned, Reg(lowName), Reg(numeratorName), new Immediate(1000));
+            _constants.Remove(highName);
             _fusedUnsignedDivisionInstructionIndices.Add(instructionIndex + 1);
             return true;
         }
