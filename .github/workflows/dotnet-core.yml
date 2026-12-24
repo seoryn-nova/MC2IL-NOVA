@@ -25,7 +25,7 @@ jobs:
         run: dotnet restore MC2IL.slnx
 
       - name: Build solution
-        run: dotnet build MC2IL.slnx --configuration Release --framework net10.0 --no-restore
+        run: dotnet build MC2IL.slnx --configuration Release --no-restore
 
       - name: Run tests
-        run: dotnet test MC2IL.slnx --configuration Release --framework net10.0 --no-build
+        run: dotnet test MC2IL.slnx --configuration Release --no-build
