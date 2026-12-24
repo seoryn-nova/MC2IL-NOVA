@@ -16,8 +16,34 @@ public class Il2CppType : ReadableClass
     public uint Pinned { get; set; }
     public uint ValueType { get; set; }
 
+    private bool IsFfnovaArmV7Metadata241 =>
+        OwningContext.Binary.PointerSizeBytes == 4 && OwningContext.Metadata.MetadataVersion == 24.1f;
+
+    private int NormalizeFixedMetadataIndex(int rawIndex, int count)
+    {
+        if (IsFfnovaArmV7Metadata241
+            && Il2CppRegistrationIndexObfuscation.TryDecodeIfOutOfRange(rawIndex, count, false, out var decoded))
+            return decoded;
+        return rawIndex;
+    }
+
     private void InitUnionAndFlags()
     {
+        // FFNOVA 1.62.2 has a guarded XOR transform on some IL2CPP type
+        // bitfields. Decode only an unknown raw type tag and only when the
+        // transformed tag is a defined IL2CPP type.
+        if (IsFfnovaArmV7Metadata241)
+        {
+            var rawTag = (Il2CppTypeEnum)((Bits >> 16) & 0xFF);
+            if (!Enum.IsDefined(typeof(Il2CppTypeEnum), rawTag))
+            {
+                var candidateBits = Bits ^ (uint)Il2CppRegistrationIndexObfuscation.XorKey;
+                var candidateTag = (Il2CppTypeEnum)((candidateBits >> 16) & 0xFF);
+                if (Enum.IsDefined(typeof(Il2CppTypeEnum), candidateTag))
+                    Bits = candidateBits;
+            }
+        }
+
         Attrs = Bits & 0b1111_1111_1111_1111; //Lowest 16 bits
         Type = (Il2CppTypeEnum)((Bits >> 16) & 0b1111_1111); //Bits 16-23
         Data = new Union { Dummy = Datapoint };
@@ -61,7 +87,9 @@ public class Il2CppType : ReadableClass
             if (Type is not Il2CppTypeEnum.IL2CPP_TYPE_CLASS and not Il2CppTypeEnum.IL2CPP_TYPE_VALUETYPE)
                 return null;
 
-            return OwningContext.Metadata.GetTypeDefinitionFromIndex(Data.ClassIndex);
+            var index = NormalizeFixedMetadataIndex(Data.ClassIndex.Value, OwningContext.Metadata.TypeDefinitionCount);
+            return OwningContext.Metadata.GetTypeDefinitionFromIndex(
+                Il2CppVariableWidthIndex<Il2CppTypeDefinition>.MakeTemporaryForFixedWidthUsage(index));
         }
     }
 
@@ -113,7 +141,9 @@ public class Il2CppType : ReadableClass
             if (Type is not Il2CppTypeEnum.IL2CPP_TYPE_VAR and not Il2CppTypeEnum.IL2CPP_TYPE_MVAR)
                 return null;
 
-            return OwningContext.Metadata.GetGenericParameterFromIndex(Data.GenericParameterIndex);
+            var index = NormalizeFixedMetadataIndex(Data.GenericParameterIndex.Value, OwningContext.Metadata.GenericParameterCount);
+            return OwningContext.Metadata.GetGenericParameterFromIndex(
+                Il2CppVariableWidthIndex<Il2CppGenericParameter>.MakeTemporaryForFixedWidthUsage(index));
         }
     }
 

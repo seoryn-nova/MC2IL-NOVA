@@ -17,7 +17,15 @@ public class Il2CppGenericClass : ReadableClass
         {
             if (MetadataVersion < 27f)
             {
-                return OwningContext.Metadata.GetTypeDefinitionFromIndex(Il2CppVariableWidthIndex<Il2CppTypeDefinition>.MakeTemporaryForFixedWidthUsage((int)TypeDefinitionIndex));
+                var rawIndex = unchecked((int)TypeDefinitionIndex);
+                var index = rawIndex;
+                if (OwningContext.Binary.PointerSizeBytes == 4
+                    && MetadataVersion == 24.1f
+                    && Il2CppRegistrationIndexObfuscation.TryDecodeIfOutOfRange(
+                        rawIndex, OwningContext.Metadata.TypeDefinitionCount, false, out var decoded))
+                    index = decoded;
+                return OwningContext.Metadata.GetTypeDefinitionFromIndex(
+                    Il2CppVariableWidthIndex<Il2CppTypeDefinition>.MakeTemporaryForFixedWidthUsage(index));
             }
 
             return V27BaseType!.AsClass();

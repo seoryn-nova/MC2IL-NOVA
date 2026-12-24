@@ -79,6 +79,7 @@ public class Il2CppMetadata : ClassReadingBinaryReader
     
     public int TypeDefinitionCount => typeDefs.Length;
     public int MethodDefinitionCount => methodDefs.Length;
+    public int GenericParameterCount => genericParameters.Length;
 
     public static bool HasMetadataHeader(byte[] bytes) => bytes.Length >= 4 && BitConverter.ToUInt32(bytes, 0) == MetadataMagic;
     
