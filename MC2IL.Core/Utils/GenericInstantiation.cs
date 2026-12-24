@@ -156,8 +156,8 @@ internal static class GenericInstantiation
         {
             activePath.Remove(type);
         }
+    }
 
-    
     private sealed class TypeAnalysisContextReferenceComparer : IEqualityComparer<TypeAnalysisContext>
     {
         internal static readonly TypeAnalysisContextReferenceComparer Instance = new();
@@ -165,6 +165,5 @@ internal static class GenericInstantiation
         public bool Equals(TypeAnalysisContext? x, TypeAnalysisContext? y) => ReferenceEquals(x, y);
 
         public int GetHashCode(TypeAnalysisContext obj) => RuntimeHelpers.GetHashCode(obj);
-    }
     }
 }
