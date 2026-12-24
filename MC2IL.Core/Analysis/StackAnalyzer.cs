@@ -435,10 +435,16 @@ public class StackAnalyzer
                 || callState.IsUnknown)
                 continue;
 
-            if (call.Operands[0] is Immediate target
-                && (keyFunctionAddresses.IsKeyFunctionAddress(target.UnsignedValue)
-                    || method.AppContext.Binary.IsExportedFunction(target.UnsignedValue)))
-                continue;
+            if (call.Operands[0] is Immediate target)
+            {
+                var targetAddress = target.UnsignedValue;
+                var normalizedTargetAddress = targetAddress & ~1UL;
+                if (keyFunctionAddresses.IsKeyFunctionAddress(targetAddress)
+                    || keyFunctionAddresses.IsKeyFunctionAddress(normalizedTargetAddress)
+                    || method.AppContext.Binary.IsExportedFunction(targetAddress)
+                    || method.AppContext.Binary.IsExportedFunction(normalizedTargetAddress))
+                    continue;
+            }
 
             var argBase = call.OpCode == OpCode.CallVoid ? 1 : 2;
             // The raw ARMv7 call shape is target, [return], r0-r3. Do not append
