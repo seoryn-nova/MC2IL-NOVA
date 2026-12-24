@@ -188,7 +188,9 @@ public class ArmV7StackArgumentRecoveryTests
 
         Assert.That(call.Operands.Count, Is.EqualTo(4));
         Assert.That(call.Operands[1], Is.EqualTo(R("r0")));
-        Assert.That(call.Operands[2], Is.EqualTo(R("r2")));
+        Assert.That(call.Operands[2], Is.TypeOf<UnrecoveredCallArgument>());
+        Assert.That(((UnrecoveredCallArgument)call.Operands[2]).ExpectedType.FullName,
+            Is.EqualTo("System.Int64"));
         Assert.That(call.Operands[3], Is.TypeOf<StackOffset>());
         Assert.That(((StackOffset)call.Operands[3]).Offset, Is.Zero);
     }
