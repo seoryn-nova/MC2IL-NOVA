@@ -8,6 +8,7 @@ public class Il2CppType : ReadableClass
 {
     public ulong Datapoint;
     public uint Bits;
+    public uint RawBits { get; private set; }
     public Union Data { get; set; } = null!; //Late-bound
     public uint Attrs { get; set; }
     public Il2CppTypeEnum Type { get; set; }
@@ -174,6 +175,7 @@ public class Il2CppType : ReadableClass
     {
         Datapoint = reader.ReadNUint();
         Bits = reader.ReadUInt32();
+        RawBits = Bits;
 
         InitUnionAndFlags();
     }
