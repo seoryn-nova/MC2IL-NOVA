@@ -1,8 +1,10 @@
 using System;
+using System.Collections.Generic;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using MC2IL.Core.Model.Contexts;
 using MC2IL.Core.Utils;
+using LibMC2IL.BinaryStructures;
 
 namespace MC2IL.Core.Tests;
 
