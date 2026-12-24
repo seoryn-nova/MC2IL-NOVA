@@ -62,6 +62,42 @@ public class RegistrationIndexObfuscationTests
     }
 
     [Fact]
+    public void DecodesObservedFfnovaArmV7FieldOffset()
+    {
+        Assert.Equal(68, Il2CppRegistrationIndexObfuscation.DecodeFieldOffsetIfObfuscated(
+            522133339, isFfnovaArmV7Metadata241: true));
+    }
+
+    [Fact]
+    public void LeavesAlreadyValidFieldOffsetUnchanged()
+    {
+        Assert.Equal(68, Il2CppRegistrationIndexObfuscation.DecodeFieldOffsetIfObfuscated(
+            68, isFfnovaArmV7Metadata241: true));
+    }
+
+    [Fact]
+    public void PreservesMissingFieldOffsetSentinel()
+    {
+        Assert.Equal(-1, Il2CppRegistrationIndexObfuscation.DecodeFieldOffsetIfObfuscated(
+            -1, isFfnovaArmV7Metadata241: true));
+    }
+
+    [Fact]
+    public void DoesNotDecodeFieldOffsetsForOtherTargets()
+    {
+        Assert.Equal(522133339, Il2CppRegistrationIndexObfuscation.DecodeFieldOffsetIfObfuscated(
+            522133339, isFfnovaArmV7Metadata241: false));
+    }
+
+    [Fact]
+    public void PreservesUnrecognizedLargeFieldOffset()
+    {
+        const int rawOffset = int.MaxValue;
+        Assert.Equal(rawOffset, Il2CppRegistrationIndexObfuscation.DecodeFieldOffsetIfObfuscated(
+            rawOffset, isFfnovaArmV7Metadata241: true));
+    }
+
+    [Fact]
     public void DecodesObservedArmV7MethodSpecIndex()
     {
         Assert.True(Il2CppRegistrationIndexObfuscation.TryDecodeIfOutOfRange(
