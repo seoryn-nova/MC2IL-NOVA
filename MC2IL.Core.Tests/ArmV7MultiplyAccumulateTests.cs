@@ -29,7 +29,7 @@ public class ArmV7MultiplyAccumulateTests
         disassembler.EnableInstructionDetails = true;
         var native = disassembler.Iterate(bytes, 0x1000).ToList();
 
-        Assert.That(native, Has.Length.EqualTo(1));
+        Assert.That(native, Has.Count.EqualTo(1));
         Assert.That(native[0].Id, Is.Not.EqualTo(ArmInstructionId.Invalid));
         return new ArmV7InstructionSet.Lifter(method, native).Lift().ToArray();
     }
