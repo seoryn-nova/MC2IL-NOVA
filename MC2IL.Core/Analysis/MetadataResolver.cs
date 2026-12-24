@@ -480,6 +480,12 @@ public static class MetadataResolver
     {
         var changed = ResolvePhiIndexedFieldLoads(method, instructions);
         Dictionary<LocalVariable, (LocalVariable Base, long Offset)>? fieldAddresses = null;
+        var traceFieldOffsets = string.Equals(
+            Environment.GetEnvironmentVariable("MC2IL_TRACE_FIELD_OFFSETS"),
+            "1",
+            StringComparison.Ordinal)
+            && method.DeclaringType?.FullName == "COW.RoomCreateRuleDataManager"
+            && method.Name is "GetFirstMapConfig" or "GetMapConfigIDListByRoomType";
 
         foreach (var instruction in instructions)
         {
@@ -508,6 +514,24 @@ public static class MetadataResolver
                         local = fieldAddress.Base;
                         memory.Addend = unchecked(memory.Addend + fieldAddress.Offset);
                     }
+                }
+
+                if (traceFieldOffsets)
+                {
+                    var ownerFields = local.Type?.Fields
+                        .Where(field => !field.IsStatic
+                            && (field.Attributes & FieldAttributes.Literal) == 0)
+                        .Select(field => $"{field.Name}@{field.BackingData?.FieldOffset}:{field.FieldType.FullName}")
+                        .ToArray() ?? [];
+                    Console.WriteLine(
+                        $"[FIELD_OFFSET_TRACE] method={method.FullNameWithSignature} " +
+                        $"operand={i} destination={instruction.Destination} " +
+                        $"base={local.Name} baseType={local.Type?.FullName ?? "<unknown>"} " +
+                        $"baseIsThis={local.IsThis} addend={memory.Addend} " +
+                        $"accessSize={instruction.MemoryAccessSize?.ToString() ?? "<none>"} " +
+                        $"operandWidth={instruction.OperandWidth?.ToString() ?? "<none>"} " +
+                        $"fieldAddressesResolved={fieldAddresses?.TryGetValue(local, out _) == true} " +
+                        $"ownerFields=[{string.Join(";", ownerFields)}]");
                 }
 
                 if (local.Type == null)
