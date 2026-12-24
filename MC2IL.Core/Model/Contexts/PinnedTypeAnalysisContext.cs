@@ -17,7 +17,7 @@ public class PinnedTypeAnalysisContext(TypeAnalysisContext elementType)
 
     public sealed override string? OverrideName
     {
-        get => ElementType.OverrideName;
+        get => TypeAnalysisContextNameFormatter.GetName(this);
         set => ElementType.OverrideName = value;
     }
 
