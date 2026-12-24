@@ -66,6 +66,57 @@ public sealed class LibMC2ILReflectionCache
         LibLogger.InfoNewline(
             $"[FFNOVA_INIT] Begin ReflectionCache.Init: binaryTypes={context.Binary.AllTypes.Length}, typeDefs={context.Metadata.TypeDefinitionCount}, metadataVersion={context.Metadata.MetadataVersion}");
 
+        if (context.Binary.PointerSizeBytes == 4 && context.Metadata.MetadataVersion == 24.1f)
+        {
+            var rawTagCounts = new Dictionary<byte, int>();
+            var attributeCounts = new Dictionary<(ushort Attrs, byte HighByte), int>();
+            var suspiciousSamples = new List<string>();
+            var exactXorFingerprintCount = 0;
+            var validTagChanges = 0;
+            var typedByRefCount = 0;
+
+            for (var i = 0; i < context.Binary.AllTypes.Length; i++)
+            {
+                var type = context.Binary.AllTypes[i];
+                var rawBits = type.RawBits;
+                var rawTag = (byte)((rawBits >> 16) & 0xFF);
+                var highByte = (byte)(rawBits >> 24);
+                var attrs = (ushort)(rawBits & 0xFFFF);
+                var candidateBits = rawBits ^ (uint)Il2CppRegistrationIndexObfuscation.XorKey;
+                var candidateTag = (byte)((candidateBits >> 16) & 0xFF);
+
+                rawTagCounts[rawTag] = rawTagCounts.TryGetValue(rawTag, out var rawCount) ? rawCount + 1 : 1;
+                var attributeKey = (attrs, highByte);
+                attributeCounts[attributeKey] = attributeCounts.TryGetValue(attributeKey, out var attrCount) ? attrCount + 1 : 1;
+
+                if (rawTag == (byte)Il2CppTypeEnum.IL2CPP_TYPE_TYPEDBYREF)
+                    typedByRefCount++;
+
+                if (attrs == 0x1F1F && highByte == 0x1F)
+                {
+                    exactXorFingerprintCount++;
+                    if (suspiciousSamples.Count < 16)
+                        suspiciousSamples.Add($"index={i} rawBits=0x{rawBits:X8} rawTag={(Il2CppTypeEnum)rawTag} decodedBits=0x{candidateBits:X8} decodedTag={(Il2CppTypeEnum)candidateTag} datapoint=0x{type.Datapoint:X}");
+                }
+
+                if (rawTag != candidateTag && Enum.IsDefined(typeof(Il2CppTypeEnum), (Il2CppTypeEnum)candidateTag))
+                    validTagChanges++;
+            }
+
+            LibLogger.InfoNewline(
+                $"[FFNOVA_TYPEBIT_AUDIT] count={context.Binary.AllTypes.Length} typedByRefRaw={typedByRefCount} exactXorFingerprint={exactXorFingerprintCount} validXorTagChanges={validTagChanges}");
+
+            foreach (var entry in rawTagCounts.OrderByDescending(p => p.Value).Take(24))
+                LibLogger.InfoNewline($"[FFNOVA_TYPEBIT_AUDIT] rawTag={(Il2CppTypeEnum)entry.Key} (0x{entry.Key:X2}) count={entry.Value}");
+
+            foreach (var entry in attributeCounts.OrderByDescending(p => p.Value).Take(12))
+                LibLogger.InfoNewline($"[FFNOVA_TYPEBIT_AUDIT] attrs=0x{entry.Key.Attrs:X4} highByte=0x{entry.Key.HighByte:X2} count={entry.Value}");
+
+            foreach (var sample in suspiciousSamples)
+                LibLogger.WarnNewline("[FFNOVA_TYPEBIT_AUDIT] " + sample);
+        }
+
+
         // Do not use LINQ First/FirstOrDefault in this initialization path. The
         // FFNOVA ARMv7 run exposed an unexpected Sequence-no-match exception
         // here; explicit bounded scans also let us report exactly which primitive
