@@ -76,6 +76,9 @@ public sealed class LibMC2ILReflectionCache
             var exactXorFingerprintCount = 0;
             var byrefXorFingerprintCount = 0;
             var encodedDatapointCount = 0;
+            var candidateClassTypeDefinitionIndexCount = 0;
+            var candidateClassTypeDefinitionSamples = new List<string>();
+            var rawClassTypeDefinitionIndexCount = 0;
             var validTagChanges = 0;
             var typedByRefCount = 0;
 
@@ -113,12 +116,31 @@ public sealed class LibMC2ILReflectionCache
                 if ((type.Datapoint & 0xFFFFFF00UL) == 0x1F1F1F00UL)
                     encodedDatapointCount++;
 
+                if (rawTag is (byte)Il2CppTypeEnum.IL2CPP_TYPE_CLASS or (byte)Il2CppTypeEnum.IL2CPP_TYPE_VALUETYPE
+                    && type.Datapoint < (ulong)context.Metadata.TypeDefinitionCount)
+                    rawClassTypeDefinitionIndexCount++;
+
+                if (candidateTag is (byte)Il2CppTypeEnum.IL2CPP_TYPE_CLASS or (byte)Il2CppTypeEnum.IL2CPP_TYPE_VALUETYPE)
+                {
+                    var decodedDataIndex = type.Datapoint ^ (uint)Il2CppRegistrationIndexObfuscation.XorKey;
+                    if (decodedDataIndex < (ulong)context.Metadata.TypeDefinitionCount)
+                    {
+                        candidateClassTypeDefinitionIndexCount++;
+                        if (candidateClassTypeDefinitionSamples.Count < 20)
+                        {
+                            var typeDefinition = context.Metadata.typeDefs[(int)decodedDataIndex];
+                            candidateClassTypeDefinitionSamples.Add(
+                                $"index={i} rawTag={(Il2CppTypeEnum)rawTag} candidateTag={(Il2CppTypeEnum)candidateTag} decodedTypeDefIndex={decodedDataIndex} typeDef='{typeDefinition.FullName}' datapoint=0x{type.Datapoint:X}");
+                        }
+                    }
+                }
+
                 if (rawTag != candidateTag && Enum.IsDefined(typeof(Il2CppTypeEnum), (Il2CppTypeEnum)candidateTag))
                     validTagChanges++;
             }
 
             LibLogger.InfoNewline(
-                $"[FFNOVA_TYPEBIT_AUDIT] count={context.Binary.AllTypes.Length} typedByRefRaw={typedByRefCount} exactXorFingerprint={exactXorFingerprintCount} byrefXorFingerprint={byrefXorFingerprintCount} encodedDatapoints={encodedDatapointCount} validXorTagChanges={validTagChanges}");
+                $"[FFNOVA_TYPEBIT_AUDIT] count={context.Binary.AllTypes.Length} typedByRefRaw={typedByRefCount} exactXorFingerprint={exactXorFingerprintCount} byrefXorFingerprint={byrefXorFingerprintCount} encodedDatapoints={encodedDatapointCount} candidateClassTypeDefIndexHits={candidateClassTypeDefinitionIndexCount} rawClassTypeDefIndexHits={rawClassTypeDefinitionIndexCount} validXorTagChanges={validTagChanges}");
 
             foreach (var entry in exactXorFingerprintTagCounts.OrderByDescending(p => p.Value))
                 LibLogger.InfoNewline($"[FFNOVA_TYPEBIT_AUDIT] exactFingerprint rawTag={(Il2CppTypeEnum)entry.Key} (0x{entry.Key:X2}) count={entry.Value}");
@@ -126,10 +148,13 @@ public sealed class LibMC2ILReflectionCache
             foreach (var entry in byrefXorFingerprintTagCounts.OrderByDescending(p => p.Value))
                 LibLogger.InfoNewline($"[FFNOVA_TYPEBIT_AUDIT] byrefFingerprint rawTag={(Il2CppTypeEnum)entry.Key} (0x{entry.Key:X2}) count={entry.Value}");
 
+            foreach (var sample in candidateClassTypeDefinitionSamples)
+                LibLogger.WarnNewline("[FFNOVA_TYPEBIT_AUDIT] candidateTypeDef " + sample);
+
             foreach (var entry in rawTagCounts.OrderByDescending(p => p.Value).Take(24))
                 LibLogger.InfoNewline($"[FFNOVA_TYPEBIT_AUDIT] rawTag={(Il2CppTypeEnum)entry.Key} (0x{entry.Key:X2}) count={entry.Value}");
 
-            foreach (var entry in attributeCounts.OrderByDescending(p => p.Value).Take(12))
+            foreach (var entry in attributeCounts.OrderByDescending(p => p.Value).Take(40))
                 LibLogger.InfoNewline($"[FFNOVA_TYPEBIT_AUDIT] attrs=0x{entry.Key.Attrs:X4} highByte=0x{entry.Key.HighByte:X2} count={entry.Value}");
 
             foreach (var sample in suspiciousSamples)
