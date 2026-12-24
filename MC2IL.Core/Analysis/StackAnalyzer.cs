@@ -417,9 +417,11 @@ public class StackAnalyzer
 
         // Incoming stack parameters and the trailing MethodInfo* can also be forwarded
         // without a new store in this method.
-        foreach (var parameter in method.ParameterOperands)
+        var managedParameterOperandCount = (method.IsStatic ? 0 : 1) + method.Parameters.Count;
+        for (var i = 0; i < Math.Min(managedParameterOperandCount, method.ParameterOperands.Count); i++)
         {
-            if (parameter is Register { Name: { } name } && TryParseStackSlotName(name, out var frameOffset))
+            if (method.ParameterOperands[i] is Register { Name: { } name }
+                && TryParseStackSlotName(name, out var frameOffset))
                 initializedFrameSlots.Add(frameOffset);
         }
 
