@@ -530,7 +530,23 @@ public abstract class Il2CppBinary(Stream input) : ClassReadingBinaryReader(inpu
     public Il2CppRGCTXDefinition[] GetRgctxDataForPair(Il2CppCodeGenModule module, Il2CppTokenRangePair rangePair) => _codegenModuleRgctxs[GetCodegenModuleIndex(module)].Skip(rangePair.start).Take(rangePair.length).ToArray();
 
     public Il2CppType GetIl2CppTypeFromPointer(ulong pointer)
-        => _typesByAddress[pointer];
+    {
+        if (_typesByAddress.TryGetValue(pointer, out var directType))
+            return directType;
+
+        // FFNOVA 1.62.2 also stores selected type references as XOR-obfuscated
+        // indices into the Type array rather than direct pointers. Only use
+        // this fallback on the confirmed ARMv7 / metadata 24.1 target, and
+        // only when the decoded index is inside the actual loaded type array.
+        if (is32Bit && MetadataVersion == 24.1f)
+        {
+            var decodedIndex = pointer ^ (uint)Il2CppRegistrationIndexObfuscation.XorKey;
+            if (decodedIndex < (ulong)_types.Length)
+                return _types[(int)decodedIndex];
+        }
+
+        throw new KeyNotFoundException($"Il2CppType pointer/index 0x{pointer:X} was not found in the loaded type table.");
+    }
 
     public int GetFieldOffsetFromIndex(Il2CppVariableWidthIndex<Il2CppTypeDefinition> typeIndex, int fieldIndexInType, Il2CppVariableWidthIndex<Il2CppFieldDefinition> fieldIndex, bool isValueType, bool isStatic)
     {
