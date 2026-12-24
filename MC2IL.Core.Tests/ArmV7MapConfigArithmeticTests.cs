@@ -1,9 +1,11 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
 using Gee.External.Capstone;
 using Gee.External.Capstone.Arm;
 using MC2IL.Core;
+using MC2IL.Core.Analysis;
 using MC2IL.Core.InstructionSets;
 using MC2IL.Core.ISIL;
 using MC2IL.Core.Model.Contexts;
@@ -80,6 +82,64 @@ public class ArmV7MapConfigArithmeticTests
         Assert.That(code.Any(i => i.OpCode == OpCode.Multiply && i.OperandWidth == 64), Is.True);
         Assert.That(code.Any(i => i.OpCode == OpCode.ShiftRightUnsigned && i.OperandWidth == 64), Is.True);
         Assert.That(code.Last().OpCode, Is.EqualTo(OpCode.Return));
+    }
+
+    [Test]
+    public void UInt32SubtractTypesItsSingleUnknownArithmeticInput()
+    {
+        var types = _appContext.SystemTypes;
+        var configuration = new LocalVariable("configuration", new Register(null, "configuration"), types.SystemUInt32Type);
+        var quotient = new LocalVariable("quotient", new Register(null, "quotient"), types.SystemUInt32Type);
+        var immediateRegister = new LocalVariable("immediateRegister", new Register(null, "immediateRegister"), types.SystemInt32Type);
+        var product = new LocalVariable("product", new Register(null, "product"));
+        var remainder = new LocalVariable("remainder", new Register(null, "remainder"), types.SystemUInt32Type);
+
+        var instructions = new List<Instruction>
+        {
+            new(0, OpCode.Multiply, [product, quotient, immediateRegister]) { OperandWidth = 32 },
+            new(1, OpCode.Subtract, [remainder, configuration, product]) { OperandWidth = 32 },
+        };
+        var method = new InjectedMethodAnalysisContext(
+            types.SystemObjectType,
+            "UInt32Remainder",
+            types.SystemUInt32Type,
+            MethodAttributes.Public | MethodAttributes.Static);
+        var propagation = typeof(LocalVariables).GetMethod(
+            "PropagateTypesOnce",
+            BindingFlags.NonPublic | BindingFlags.Static)!;
+
+        var changed = (bool)propagation.Invoke(null, [method, instructions])!;
+
+        Assert.That(changed, Is.True);
+        Assert.That(product.Type, Is.SameAs(types.SystemUInt32Type));
+    }
+
+    [Test]
+    public void ArithmeticInputTypeIsNotGuessedFromMismatchedPeer()
+    {
+        var types = _appContext.SystemTypes;
+        var signedConfiguration = new LocalVariable("signedConfiguration", new Register(null, "signedConfiguration"), types.SystemInt32Type);
+        var quotient = new LocalVariable("quotient", new Register(null, "quotient"), types.SystemUInt32Type);
+        var product = new LocalVariable("product", new Register(null, "product"));
+        var remainder = new LocalVariable("remainder", new Register(null, "remainder"), types.SystemUInt32Type);
+
+        var instructions = new List<Instruction>
+        {
+            new(0, OpCode.Subtract, [remainder, signedConfiguration, product]) { OperandWidth = 32 },
+        };
+        var method = new InjectedMethodAnalysisContext(
+            types.SystemObjectType,
+            "AmbiguousRemainder",
+            types.SystemUInt32Type,
+            MethodAttributes.Public | MethodAttributes.Static);
+        var propagation = typeof(LocalVariables).GetMethod(
+            "PropagateTypesOnce",
+            BindingFlags.NonPublic | BindingFlags.Static)!;
+
+        var changed = (bool)propagation.Invoke(null, [method, instructions])!;
+
+        Assert.That(changed, Is.False);
+        Assert.That(product.Type, Is.Null);
     }
 
     [Test]
