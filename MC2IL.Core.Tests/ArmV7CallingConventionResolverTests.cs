@@ -1,5 +1,6 @@
 using System;
 using System.Linq;
+using System.Reflection;
 using AsmResolver.DotNet;
 using MC2IL.Core;
 using MC2IL.Core.ISIL;
@@ -81,9 +82,12 @@ public class ArmV7CallingConventionResolverTests
         var call = new Instruction(
             0,
             OpCode.CallVoid,
-            target,
-            Reg("r0"), Reg("r1"), Reg("r2"), Reg("r3"),
-            stackArgument, stackMethodInfo);
+            new System.Collections.Generic.List<IOperand>
+            {
+                target,
+                Reg("r0"), Reg("r1"), Reg("r2"), Reg("r3"),
+                stackArgument, stackMethodInfo
+            });
 
         _resolver.RemapRawArguments(call, target, caller);
 
@@ -110,12 +114,13 @@ public class ArmV7CallingConventionResolverTests
         var words = Enumerable.Range(0, 6)
             .Select(index => StackValue($"stack{index}", index * 4))
             .ToArray();
-        var call = new Instruction(
-            0,
-            OpCode.CallVoid,
+        var wideCallOperands = new System.Collections.Generic.List<IOperand>
+        {
             target,
-            Reg("r0"), Reg("r1"), Reg("r2"), Reg("r3"),
-            words);
+            Reg("r0"), Reg("r1"), Reg("r2"), Reg("r3")
+        };
+        wideCallOperands.AddRange(words);
+        var call = new Instruction(0, OpCode.CallVoid, wideCallOperands);
 
         _resolver.RemapRawArguments(call, target, caller);
 
@@ -150,12 +155,13 @@ public class ArmV7CallingConventionResolverTests
             StackValue("arg16", 16),
             StackValue("methodInfo", 20)
         };
-        var call = new Instruction(
-            0,
-            OpCode.CallVoid,
+        var directCallOperands = new System.Collections.Generic.List<IOperand>
+        {
             target,
-            Reg("r0"), Reg("r1"), Reg("r2"), Reg("r3"),
-            actualStackArguments);
+            Reg("r0"), Reg("r1"), Reg("r2"), Reg("r3")
+        };
+        directCallOperands.AddRange(actualStackArguments);
+        var call = new Instruction(0, OpCode.CallVoid, directCallOperands);
         var originalOperands = call.Operands.ToArray();
 
         _resolver.RemapRawArguments(call, target, caller);
