@@ -42,6 +42,20 @@ public static class Il2CppTypeToContext
             ret = GenericInstanceTypeAnalysisContext.GetOrCreate(type, context);
         else if (type.Type is Il2CppTypeEnum.IL2CPP_TYPE_PTR or Il2CppTypeEnum.IL2CPP_TYPE_SZARRAY or Il2CppTypeEnum.IL2CPP_TYPE_ARRAY)
             ret = WrappedTypeAnalysisContext.Create(type, context);
+        else if (type.Type is Il2CppTypeEnum.IL2CPP_TYPE_FNPTR)
+        {
+            // A CLI function pointer is a native pointer value, not an object
+            // reference. Unity 2018/C# 7.3 cannot express the original
+            // function-pointer signature, but using IntPtr preserves the
+            // evaluation-stack category and avoids introducing an invalid
+            // object-reference type into method signatures and CIL analysis.
+            // This deliberately does NOT claim the pointed-to signature has
+            // been reconstructed.
+            MC2IL.Core.Logging.Logger.WarnNewline(
+                $"Function-pointer signature for datapoint 0x{type.Datapoint:X} is not reconstructed; preserving native-pointer storage as System.IntPtr.",
+                nameof(Il2CppTypeToContext));
+            ret = context.SystemTypes.SystemIntPtrType;
+        }
         else if (type.Type is Il2CppTypeEnum.IL2CPP_TYPE_VAR or Il2CppTypeEnum.IL2CPP_TYPE_MVAR)
         {
             var genericParameter = type.GetGenericParameterDef();
