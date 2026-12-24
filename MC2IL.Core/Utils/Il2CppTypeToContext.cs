@@ -55,7 +55,7 @@ public static class Il2CppTypeToContext
             // before considering any future signature decoding. Never dereference
             // the raw value as a native pointer here.
             var rawDatapoint = type.Datapoint;
-            var decodedIndex = rawDatapoint ^ (uint)Il2CppRegistrationIndexObfuscation.XorKey;
+            var decodedIndex = rawDatapoint ^ (uint)0x1F1F1F1Fu;
             if (context.Binary.PointerSizeBytes == 4
                 && context.MetadataVersion == 24.1f
                 && decodedIndex < (ulong)context.Binary.NumTypes)
