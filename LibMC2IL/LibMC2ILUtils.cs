@@ -289,6 +289,11 @@ public static class LibMC2ILUtils
                 return WrapType(reflectionCache.GetType("String", "System")!);
             case Il2CppTypeEnum.IL2CPP_TYPE_TYPEDBYREF:
                 return WrapType(reflectionCache.GetType("TypedReference", "System")!);
+            case Il2CppTypeEnum.IL2CPP_TYPE_FNPTR:
+                // Function pointer metadata is not represented as a normal
+                // TypeDefinition. Preserve its pointer-sized nature in the
+                // recovered managed signature rather than aborting assembly emit.
+                return WrapType(reflectionCache.GetType("IntPtr", "System")!);
             case Il2CppTypeEnum.IL2CPP_TYPE_CLASS:
             case Il2CppTypeEnum.IL2CPP_TYPE_VALUETYPE:
                 //"normal" type
@@ -358,7 +363,7 @@ public static class LibMC2ILUtils
                 return new(context)
                 {
                     baseType = null,
-                    arrayType = GetTypeReflectionData(oriType),
+                    arrayType = GetTypeReflectionData(oriType, activePath),
                     isArray = true,
                     isType = false,
                     arrayRank = arrayType.rank,
