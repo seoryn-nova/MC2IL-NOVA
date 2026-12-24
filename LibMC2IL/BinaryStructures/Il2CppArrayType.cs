@@ -9,7 +9,11 @@ public class Il2CppArrayType : ReadableClass
     public ulong sizes;
     public ulong lobounds;
 
-    public Il2CppType ElementType => OwningContext.Binary.GetIl2CppTypeFromPointer(etype);
+    // Used only for the bounded FFNOVA 1.62.2 ARMv7 recovery placeholder
+    // when its original Il2CppArrayType descriptor pointer is obfuscated.
+    public Il2CppType? SyntheticElementType { get; set; }
+
+    public Il2CppType ElementType => SyntheticElementType ?? OwningContext.Binary.GetIl2CppTypeFromPointer(etype);
 
     public override void Read(ClassReadingBinaryReader reader)
     {

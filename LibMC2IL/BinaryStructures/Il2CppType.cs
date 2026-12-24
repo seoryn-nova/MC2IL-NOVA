@@ -121,7 +121,7 @@ public class Il2CppType : ReadableClass
             if (Type is not Il2CppTypeEnum.IL2CPP_TYPE_ARRAY)
                 return null;
 
-            return OwningContext.Binary.ReadReadableAtVirtualAddress<Il2CppArrayType>(Data.Array);
+            return OwningContext.Binary.GetArrayTypeFromPointerOrEncodedIndex(Data.Array);
         }
     }
 

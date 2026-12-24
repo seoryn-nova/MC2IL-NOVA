@@ -39,6 +39,7 @@ public abstract class Il2CppBinary(Stream input) : ClassReadingBinaryReader(inpu
     private ulong[] _metadataUsages = []; //Pre-27 only
     private ulong[][] _codeGenModuleMethodPointers = []; //24.2+
 
+    private ulong[] _typePointers = [];
     private Il2CppType[] _types = [];
     private Il2CppGenericInst[] _genericInsts = [];
     private ulong[] _genericClassPointers = [];
@@ -175,6 +176,7 @@ public abstract class Il2CppBinary(Stream input) : ClassReadingBinaryReader(inpu
         LibLogger.Verbose("\tReading types...");
         start = DateTime.Now;
         var typePtrs = ReadNUintArrayAtVirtualAddress(_metadataRegistration.typeAddressListAddress, _metadataRegistration.numTypes);
+        _typePointers = typePtrs;
         _types = new Il2CppType[_metadataRegistration.numTypes];
         for (var i = 0; i < _metadataRegistration.numTypes; ++i)
         {
@@ -537,6 +539,33 @@ public abstract class Il2CppBinary(Stream input) : ClassReadingBinaryReader(inpu
         }
 
         return ReadReadableAtVirtualAddress<Il2CppGenericClass>(value);
+    }
+
+    public Il2CppArrayType GetArrayTypeFromPointerOrEncodedIndex(ulong value)
+    {
+        if (TryMapVirtualAddressToRaw(value, out _))
+            return ReadReadableAtVirtualAddress<Il2CppArrayType>(value);
+
+        if (is32Bit && MetadataVersion == 24.1f)
+        {
+            var decodedIndex = value ^ (uint)Il2CppRegistrationIndexObfuscation.XorKey;
+            if (decodedIndex < (ulong)_types.Length)
+            {
+                LibLogger.WarnNewline(
+                    $"\tArray descriptor 0x{value:X} is not a mapped pointer; using bounded Type[{decodedIndex}] as the element type with assumed rank 1. Original array rank is not verified.");
+                return new Il2CppArrayType
+                {
+                    SyntheticElementType = _types[(int)decodedIndex],
+                    rank = 1,
+                    numsizes = 0,
+                    numlobounds = 0,
+                    sizes = 0,
+                    lobounds = 0
+                };
+            }
+        }
+
+        return ReadReadableAtVirtualAddress<Il2CppArrayType>(value);
     }
 
     public Il2CppType GetType(Il2CppVariableWidthIndex<Il2CppType> index) => _types[index.Value];
