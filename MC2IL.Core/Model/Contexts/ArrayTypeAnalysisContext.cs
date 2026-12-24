@@ -18,7 +18,7 @@ public class ArrayTypeAnalysisContext(TypeAnalysisContext elementType, int rank)
 
     public sealed override string? OverrideName
     {
-        get => $"{ElementType.Name}[{Rank}]";
+        get => TypeAnalysisContextNameFormatter.GetName(this);
         set => throw new NotSupportedException();
     }
 
