@@ -198,7 +198,7 @@ public sealed class CSharpOutputFormat : MC2ILOutputFormat
     /// specific oversized-image case and report the exact reference/path.
     /// </summary>
     private sealed class SafeAssemblyResolver(UniversalAssemblyResolver inner)
-        : AssemblyReferenceClassifier, IAssemblyResolver
+        : AssemblyReferenceClassifier, ICSharpCode.Decompiler.Metadata.IAssemblyResolver
     {
         private static bool IsOversizedImage(string? path, string referenceName)
         {
@@ -228,7 +228,7 @@ public sealed class CSharpOutputFormat : MC2ILOutputFormat
         public override bool IsGacAssembly(IAssemblyReference reference)
             => inner.IsGacAssembly(reference);
 
-        public override bool IsSharedAssembly(IAssemblyReference reference, out string? runtimePack)
+        public override bool IsSharedAssembly(IAssemblyReference reference, [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out string? runtimePack)
             => inner.IsSharedAssembly(reference, out runtimePack);
 
         public MetadataFile? Resolve(IAssemblyReference reference)
