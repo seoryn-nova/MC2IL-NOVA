@@ -124,17 +124,36 @@ internal static class GenericInstantiation
         }
     }
 
-    public static bool HasAnyGenericParameters(this TypeAnalysisContext type) => type switch
+    public static bool HasAnyGenericParameters(this TypeAnalysisContext type)
+        => HasAnyGenericParameters(type, new HashSet<TypeAnalysisContext>(ReferenceEqualityComparer.Instance));
+
+    private static bool HasAnyGenericParameters(TypeAnalysisContext type, HashSet<TypeAnalysisContext> activePath)
     {
-        GenericParameterTypeAnalysisContext => true,
-        SzArrayTypeAnalysisContext szArrayTypeAnalysisContext => HasAnyGenericParameters(szArrayTypeAnalysisContext.ElementType),
-        ArrayTypeAnalysisContext arrayTypeAnalysisContext => HasAnyGenericParameters(arrayTypeAnalysisContext.ElementType),
-        ByRefTypeAnalysisContext byReferenceTypeAnalysisContext => HasAnyGenericParameters(byReferenceTypeAnalysisContext.ElementType),
-        PointerTypeAnalysisContext pointerTypeAnalysisContext => HasAnyGenericParameters(pointerTypeAnalysisContext.ElementType),
-        PinnedTypeAnalysisContext pinnedTypeAnalysisContext => HasAnyGenericParameters(pinnedTypeAnalysisContext.ElementType),
-        BoxedTypeAnalysisContext boxedTypeAnalysisContext => HasAnyGenericParameters(boxedTypeAnalysisContext.ElementType),
-        CustomModifierTypeAnalysisContext customModifierTypeAnalysisContext => HasAnyGenericParameters(customModifierTypeAnalysisContext.ElementType) || HasAnyGenericParameters(customModifierTypeAnalysisContext.ModifierType),
-        GenericInstanceTypeAnalysisContext genericInstanceTypeAnalysisContext => genericInstanceTypeAnalysisContext.GenericArguments.Any(HasAnyGenericParameters),
-        _ => false,
-    };
+        if (!activePath.Add(type))
+            return false;
+
+        try
+        {
+            return type switch
+            {
+                GenericParameterTypeAnalysisContext => true,
+                SzArrayTypeAnalysisContext szArrayTypeAnalysisContext => HasAnyGenericParameters(szArrayTypeAnalysisContext.ElementType, activePath),
+                ArrayTypeAnalysisContext arrayTypeAnalysisContext => HasAnyGenericParameters(arrayTypeAnalysisContext.ElementType, activePath),
+                ByRefTypeAnalysisContext byReferenceTypeAnalysisContext => HasAnyGenericParameters(byReferenceTypeAnalysisContext.ElementType, activePath),
+                PointerTypeAnalysisContext pointerTypeAnalysisContext => HasAnyGenericParameters(pointerTypeAnalysisContext.ElementType, activePath),
+                PinnedTypeAnalysisContext pinnedTypeAnalysisContext => HasAnyGenericParameters(pinnedTypeAnalysisContext.ElementType, activePath),
+                BoxedTypeAnalysisContext boxedTypeAnalysisContext => HasAnyGenericParameters(boxedTypeAnalysisContext.ElementType, activePath),
+                CustomModifierTypeAnalysisContext customModifierTypeAnalysisContext =>
+                    HasAnyGenericParameters(customModifierTypeAnalysisContext.ElementType, activePath)
+                    || HasAnyGenericParameters(customModifierTypeAnalysisContext.ModifierType, activePath),
+                GenericInstanceTypeAnalysisContext genericInstanceTypeAnalysisContext =>
+                    genericInstanceTypeAnalysisContext.GenericArguments.Any(argument => HasAnyGenericParameters(argument, activePath)),
+                _ => false,
+            };
+        }
+        finally
+        {
+            activePath.Remove(type);
+        }
+    }
 }
