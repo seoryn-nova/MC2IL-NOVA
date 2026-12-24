@@ -39,10 +39,15 @@ public class GenericInstantiationRecursionTests
     [Test]
     public void InstantiatePreservesUnboundMethodGenericParameter()
     {
-        var owner = new TestGenericOwner();
-        var parameter = new GenericParameterTypeAnalysisContext(
-            "T", 3, Il2CppTypeEnum.IL2CPP_TYPE_MVAR,
-            System.Reflection.GenericParameterAttributes.None, owner);
+        var parameter = (GenericParameterTypeAnalysisContext)RuntimeHelpers.GetUninitializedObject(
+            typeof(GenericParameterTypeAnalysisContext));
+        var parameterType = typeof(GenericParameterTypeAnalysisContext);
+        parameterType.GetField("<DefaultName>k__BackingField", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .SetValue(parameter, "T");
+        parameterType.GetField("<Index>k__BackingField", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .SetValue(parameter, 3);
+        parameterType.GetField("<Type>k__BackingField", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .SetValue(parameter, Il2CppTypeEnum.IL2CPP_TYPE_MVAR);
 
         var result = GenericInstantiation.Instantiate(
             parameter,
@@ -50,16 +55,6 @@ public class GenericInstantiationRecursionTests
             Array.Empty<TypeAnalysisContext>());
 
         Assert.That(result, Is.SameAs(parameter));
-    }
-
-    private sealed class TestGenericOwner : HasGenericParameters
-    {
-        public TestGenericOwner() : base(0, null!) { }
-
-        public override List<GenericParameterTypeAnalysisContext> GenericParameters => [];
-        public override string DefaultName => "TestOwner";
-        public override AssemblyAnalysisContext CustomAttributeAssembly => null!;
-        protected override int CustomAttributeIndex => -1;
     }
 
     [Test]
