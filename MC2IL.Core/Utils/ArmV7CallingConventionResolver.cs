@@ -110,7 +110,7 @@ internal sealed class ArmV7CallingConventionResolver : BaseCallingConventionReso
                     && registerIndex >= 0 => call.Operands[argumentBase + registerIndex],
                 StackOffset stack when stack.Offset >= 0 && stack.Offset % 4 == 0
                     && stack.Offset / 4 < rawStackWords.Length => rawStackWords[stack.Offset / 4],
-                _ => new UnrecoveredCallArgument(expectedType)
+                _ => new UnrecoveredCallArgument(expectedType ?? resolved.AppContext.SystemTypes.SystemObjectType)
             };
 
             remapped.Add(argument);
