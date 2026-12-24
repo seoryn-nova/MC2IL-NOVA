@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
 using MC2IL.Core.Graphs;
+using MC2IL.Core.InstructionSets;
 using MC2IL.Core.ISIL;
 using MC2IL.Core.Model.Contexts;
 
@@ -74,6 +75,7 @@ public class StackAnalyzer
         analyzer.ResolveFrameAliases(graph,
             normalizeStackPointerAssignments: false,
             rewriteMemoryOperands: true);
+        analyzer.CaptureOutgoingStackArguments(graph, method);
         analyzer.CorrectOffsets(graph, method);
         ReplaceStackWithRegisters(method);
 
@@ -381,6 +383,94 @@ public class StackAnalyzer
 
         registerName = destination.Name;
         frameOffset = (int)offset;
+        return true;
+    }
+
+    // Preserve possible outgoing ARMv7 stack arguments at unresolved call sites.
+    // The additional StackOffset operands are normalized and renamed by the same stack/SSA
+    // pipeline as ordinary stack loads, so a later virtual/MethodInfo resolution can select
+    // the value that actually reached that call rather than inventing a default.
+    private void CaptureOutgoingStackArguments(ISILControlFlowGraph graph, MethodAnalysisContext method)
+    {
+        if (method.AppContext.InstructionSet is not ArmV7InstructionSet)
+            return;
+
+        const int maximumCapturedOffset = 0x100;
+        var initializedFrameSlots = new HashSet<int>();
+
+        foreach (var instruction in graph.Instructions)
+        {
+            if (instruction is not { OpCode: OpCode.Move, Operands: [StackOffset destination, ..] }
+                || !_instructionState.TryGetValue(instruction, out var state)
+                || state.IsUnknown)
+                continue;
+
+            var byteCount = instruction.MemoryAccessSize ?? 4;
+            var wordCount = Math.Max(1, (byteCount + 3) / 4);
+            for (var word = 0; word < wordCount; word++)
+            {
+                var frameOffset = (long)state.Size + destination.Offset + word * 4L;
+                if (frameOffset is >= int.MinValue and <= int.MaxValue)
+                    initializedFrameSlots.Add((int)frameOffset);
+            }
+        }
+
+        // Incoming stack parameters and the trailing MethodInfo* can also be forwarded
+        // without a new store in this method.
+        foreach (var parameter in method.ParameterOperands)
+        {
+            if (parameter is Register { Name: { } name } && TryParseStackSlotName(name, out var frameOffset))
+                initializedFrameSlots.Add(frameOffset);
+        }
+
+        foreach (var call in graph.Instructions)
+        {
+            if (call.OpCode is not (OpCode.Call or OpCode.CallVoid or OpCode.IndirectCall)
+                || call.Operands.Count == 0
+                || call.Operands[0] is MethodAnalysisContext
+                || !_instructionState.TryGetValue(call, out var callState)
+                || callState.IsUnknown)
+                continue;
+
+            var argBase = call.OpCode == OpCode.CallVoid ? 1 : 2;
+            // The raw ARMv7 call shape is target, [return], r0-r3. Do not append
+            // snapshots to a call that already has a signature-specific argument list.
+            if (call.Operands.Count != argBase + 4)
+                continue;
+
+            foreach (var frameOffset in initializedFrameSlots
+                .Select(offset => (long)offset - callState.Size)
+                .Where(offset => offset is >= 0 and <= maximumCapturedOffset && offset % 4 == 0)
+                .Select(offset => (int)offset)
+                .Distinct()
+                .OrderBy(offset => offset))
+            {
+                if (call.CapturedStackArgumentOperandIndices.ContainsKey(frameOffset))
+                    continue;
+
+                call.CapturedStackArgumentOperandIndices.Add(frameOffset, call.Operands.Count);
+                call.AddOperands([new StackOffset(frameOffset)]);
+            }
+        }
+    }
+
+    private static bool TryParseStackSlotName(string name, out int offset)
+    {
+        offset = 0;
+        const string prefix = "stack_";
+        if (!name.StartsWith(prefix, StringComparison.Ordinal))
+            return false;
+
+        var suffix = name.Substring(prefix.Length);
+        var negative = suffix.StartsWith("-", StringComparison.Ordinal);
+        if (negative)
+            suffix = suffix.Substring(1);
+
+        if (!int.TryParse(suffix, System.Globalization.NumberStyles.HexNumber,
+                System.Globalization.CultureInfo.InvariantCulture, out var magnitude))
+            return false;
+
+        offset = negative ? -magnitude : magnitude;
         return true;
     }
 
