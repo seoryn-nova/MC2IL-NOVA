@@ -3060,7 +3060,10 @@ public static class IlGenerator
                 instructions.Add(CilOpCodes.Ldc_R8, d.Value);
                 break;
             case UnrecoveredCallArgument missingArgument:
-                PushDefaultOf(missingArgument.ExpectedType, method);
+                // The call target may have been resolved or specialized after this placeholder
+                // was created. Prefer the final signature at the use site; the placeholder's
+                // original type is only a fallback when no parameter type is available.
+                PushDefaultOf(expectedType ?? missingArgument.ExpectedType, method);
                 break;
             case StringLiteral s:
                 instructions.Add(CilOpCodes.Ldstr, s.Value);
