@@ -58,6 +58,32 @@ public class GenericInstantiationRecursionTests
     }
 
     [Test]
+    public void FullNameFormattingStopsForRecursiveArrayGraph()
+    {
+        var recursive = CreateSelfReferencingArrayType();
+
+        var name = recursive.FullName;
+
+        Assert.That(name, Does.Contain("<recursive>"));
+    }
+
+    [Test]
+    public void FullNameFormattingStopsForRecursiveGenericInstanceGraph()
+    {
+        var genericType = (GenericInstanceTypeAnalysisContext)RuntimeHelpers.GetUninitializedObject(
+            typeof(GenericInstanceTypeAnalysisContext));
+        var genericTypeContext = typeof(GenericInstanceTypeAnalysisContext);
+        genericTypeContext.GetField("<GenericType>k__BackingField", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .SetValue(genericType, genericType);
+        genericTypeContext.GetField("<GenericArguments>k__BackingField", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .SetValue(genericType, new List<TypeAnalysisContext> { genericType });
+
+        var name = genericType.FullName;
+
+        Assert.That(name, Does.Contain("<recursive>"));
+    }
+
+    [Test]
     public void HasAnyGenericParametersStopsForRecursiveArrayGraph()
     {
         var recursive = CreateSelfReferencingArrayType();
