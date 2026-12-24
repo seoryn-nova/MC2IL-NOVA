@@ -45,11 +45,22 @@ internal static class GenericInstantiation
             case GenericParameterTypeAnalysisContext genericParameterTypeAnalysisContext:
             {
                 var index = genericParameterTypeAnalysisContext.Index;
-                return genericParameterTypeAnalysisContext.Type switch
+                var arguments = genericParameterTypeAnalysisContext.Type switch
                 {
-                    Il2CppTypeEnum.IL2CPP_TYPE_VAR => genericTypeParameters[index],
-                    _ => genericMethodParameters[index],
+                    Il2CppTypeEnum.IL2CPP_TYPE_VAR => genericTypeParameters,
+                    Il2CppTypeEnum.IL2CPP_TYPE_MVAR => genericMethodParameters,
+                    _ => null
                 };
+
+                if (arguments == null || index < 0 || index >= arguments.Count)
+                {
+                    MC2IL.Core.Logging.Logger.WarnNewline(
+                        $"Generic parameter {genericParameterTypeAnalysisContext.Name} (kind {genericParameterTypeAnalysisContext.Type}, index {index}) has no matching instantiation argument (type args: {genericTypeParameters.Count}, method args: {genericMethodParameters.Count}); preserving the open generic parameter.",
+                        nameof(GenericInstantiation));
+                    return genericParameterTypeAnalysisContext;
+                }
+
+                return arguments[index];
             }
             case SzArrayTypeAnalysisContext szArrayTypeAnalysisContext:
             {
