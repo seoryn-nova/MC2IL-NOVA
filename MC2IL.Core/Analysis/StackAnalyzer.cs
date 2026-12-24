@@ -397,6 +397,7 @@ public class StackAnalyzer
 
         const int maximumCapturedOffset = 0x100;
         var initializedFrameSlots = new HashSet<int>();
+        var keyFunctionAddresses = method.AppContext.GetOrCreateKeyFunctionAddresses();
 
         foreach (var instruction in graph.Instructions)
         {
@@ -432,6 +433,11 @@ public class StackAnalyzer
                 || call.Operands[0] is MethodAnalysisContext
                 || !_instructionState.TryGetValue(call, out var callState)
                 || callState.IsUnknown)
+                continue;
+
+            if (call.Operands[0] is Immediate target
+                && (keyFunctionAddresses.IsKeyFunctionAddress(target.UnsignedValue)
+                    || method.AppContext.Binary.IsExportedFunction(target.UnsignedValue)))
                 continue;
 
             var argBase = call.OpCode == OpCode.CallVoid ? 1 : 2;
