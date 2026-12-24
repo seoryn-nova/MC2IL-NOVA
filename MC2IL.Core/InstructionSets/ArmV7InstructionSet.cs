@@ -282,7 +282,7 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
                 // A fused UMULL + LSR sequence is one semantic unsigned division.
                 // Alias the skipped LSR address to the same ISIL instruction and mark it
                 // visited so branch resolution cannot emit an unrelated fallthrough body.
-                if (!predicated && instruction.Id == ArmInstructionId.ARM_INS_UMULL
+                if (instruction.Id == ArmInstructionId.ARM_INS_UMULL
                     && _fusedUnsignedDivisionInstructionIndices.Remove(instructionIndex + 1))
                 {
                     var skipped = native[instructionIndex + 1];
