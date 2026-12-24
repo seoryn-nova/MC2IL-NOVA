@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Runtime.CompilerServices;
@@ -11,6 +12,8 @@ namespace MC2IL.Core.Utils.AsmResolver;
 
 public static class ContextToTypeSignature
 {
+    private static readonly ConcurrentDictionary<string, byte> ReportedRecursiveGenericTypes = new(StringComparer.Ordinal);
+    private static readonly ConcurrentDictionary<string, byte> ReportedRecursiveTypeFallbacks = new(StringComparer.Ordinal);
     private sealed class TypeContextReferenceComparer : IEqualityComparer<TypeAnalysisContext>
     {
         internal static readonly TypeContextReferenceComparer Instance = new();
@@ -57,15 +60,19 @@ public static class ContextToTypeSignature
         if (context is GenericInstanceTypeAnalysisContext genericInstance
             && !activePath.Contains(genericInstance.GenericType))
         {
-            MC2IL.Core.Logging.Logger.WarnNewline(
-                $"Recursive generic type signature detected for {genericInstance.GenericType.DefaultFullName}; emitting the generic type definition without recursive arguments.",
-                nameof(ContextToTypeSignature));
+            var genericTypeName = genericInstance.GenericType.DefaultFullName;
+            if (ReportedRecursiveGenericTypes.TryAdd(genericTypeName, 0))
+                MC2IL.Core.Logging.Logger.WarnNewline(
+                    $"Recursive generic type signature detected for {genericTypeName}; emitting the generic type definition without recursive arguments. Further identical warnings are suppressed.",
+                    nameof(ContextToTypeSignature));
             return ToTypeSignature(genericInstance.GenericType, activePath);
         }
 
-        MC2IL.Core.Logging.Logger.WarnNewline(
-            $"Recursive type signature detected for {context.GetType().Name}; using System.Object at the recursive edge.",
-            nameof(ContextToTypeSignature));
+        var recursiveTypeName = context.GetType().FullName ?? context.GetType().Name;
+        if (ReportedRecursiveTypeFallbacks.TryAdd(recursiveTypeName, 0))
+            MC2IL.Core.Logging.Logger.WarnNewline(
+                $"Recursive type signature detected for {recursiveTypeName}; using System.Object at the recursive edge. Further identical warnings are suppressed.",
+                nameof(ContextToTypeSignature));
         return ToTypeSignature(context.AppContext.SystemTypes.SystemObjectType, activePath);
     }
 
