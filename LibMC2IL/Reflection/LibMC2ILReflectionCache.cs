@@ -107,7 +107,7 @@ public sealed class LibMC2ILReflectionCache
                 if (attrs == 0x1F1F && highByte == 0x5F)
                 {
                     byrefXorFingerprintCount++;
-                    byrefXorFingerprintTagCounts[rawTag] = byrefXorFingerprintTagCounts.TryGetValue(rawTag, out var count) ? count + 1 : 1;
+                    byrefXorFingerprintTagCounts[rawTag] = byrefXorFingerprintTagCounts.TryGetValue(rawTag, out var byrefCount) ? byrefCount + 1 : 1;
                 }
 
                 if ((type.Datapoint & 0xFFFFFF00UL) == 0x1F1F1F00UL)
