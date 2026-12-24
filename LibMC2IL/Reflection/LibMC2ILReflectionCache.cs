@@ -62,16 +62,36 @@ public sealed class LibMC2ILReflectionCache
         Reset();
         _context = context;
 
+        // A game binary is only required to contain primitive IL2CPP type
+        // records that it actually uses. Do not make otherwise valid metadata
+        // initialization fail because an unused primitive (e.g. CHAR) is absent.
         for (var e = Il2CppTypeEnum.IL2CPP_TYPE_VOID; e <= Il2CppTypeEnum.IL2CPP_TYPE_STRING; e++)
-            _primitiveTypeCache[e] = context.Binary.AllTypes.First(t => t.Type == e && t.Byref == 0);
+        {
+            var primitiveType = context.Binary.AllTypes.FirstOrDefault(t => t.Type == e && t.Byref == 0);
+            if (primitiveType != null)
+                _primitiveTypeCache[e] = primitiveType;
+        }
 
-        _primitiveTypeCache[Il2CppTypeEnum.IL2CPP_TYPE_TYPEDBYREF] = context.Binary.AllTypes.FirstOrDefault(t => t.Type == Il2CppTypeEnum.IL2CPP_TYPE_TYPEDBYREF && t.Byref == 0)
-            ?? context.Metadata.typeDefs.First(t => t.DeclaringAssembly?.Name is "mscorlib.dll" && t.Namespace is "System" && t.Name is "TypedReference").RawType;
+        var typedByRefType = context.Binary.AllTypes.FirstOrDefault(t => t.Type == Il2CppTypeEnum.IL2CPP_TYPE_TYPEDBYREF && t.Byref == 0);
+        if (typedByRefType == null)
+        {
+            var typedReferenceDefinition = context.Metadata.typeDefs.FirstOrDefault(t =>
+                t.DeclaringAssembly?.Name is "mscorlib.dll" && t.Namespace is "System" && t.Name is "TypedReference");
+            typedByRefType = typedReferenceDefinition?.RawType;
+        }
+        if (typedByRefType != null)
+            _primitiveTypeCache[Il2CppTypeEnum.IL2CPP_TYPE_TYPEDBYREF] = typedByRefType;
 
         for (var e = Il2CppTypeEnum.IL2CPP_TYPE_I; e <= Il2CppTypeEnum.IL2CPP_TYPE_U; e++)
-            _primitiveTypeCache[e] = context.Binary.AllTypes.First(t => t.Type == e && t.Byref == 0);
+        {
+            var primitiveType = context.Binary.AllTypes.FirstOrDefault(t => t.Type == e && t.Byref == 0);
+            if (primitiveType != null)
+                _primitiveTypeCache[e] = primitiveType;
+        }
 
-        _primitiveTypeCache[Il2CppTypeEnum.IL2CPP_TYPE_OBJECT] = context.Binary.AllTypes.First(t => t.Type == Il2CppTypeEnum.IL2CPP_TYPE_OBJECT && t.Byref == 0);
+        var objectType = context.Binary.AllTypes.FirstOrDefault(t => t.Type == Il2CppTypeEnum.IL2CPP_TYPE_OBJECT && t.Byref == 0);
+        if (objectType != null)
+            _primitiveTypeCache[Il2CppTypeEnum.IL2CPP_TYPE_OBJECT] = objectType;
 
         for (var i = 0; i < context.Metadata.TypeDefinitionCount; i++)
         {
