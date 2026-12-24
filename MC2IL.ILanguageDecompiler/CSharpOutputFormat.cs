@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Reflection.PortableExecutable;
+using System.Threading.Tasks;
 using AsmResolver.DotNet;
 using AssetRipper.CIL;
 using ICSharpCode.Decompiler;
@@ -130,8 +131,8 @@ public sealed class CSharpOutputFormat : MC2ILOutputFormat
     private static void WriteAssembly(string path, string outputDirectory, string[]? selectedTypes)
     {
         using var module = new PEFile(path, PEStreamOptions.PrefetchEntireImage);
-        var resolver = new UniversalAssemblyResolver(path, throwOnError: false,
-            module.DetectTargetFrameworkId(), module.DetectRuntimePack(), PEStreamOptions.PrefetchMetadata);
+        var resolver = new SafeAssemblyResolver(new UniversalAssemblyResolver(path, throwOnError: false,
+            module.DetectTargetFrameworkId(), module.DetectRuntimePack(), PEStreamOptions.PrefetchMetadata));
         var settings = new DecompilerSettings
         {
             ThrowOnAssemblyResolveErrors = false,
@@ -189,8 +190,97 @@ public sealed class CSharpOutputFormat : MC2ILOutputFormat
         }
     }
 
+    /// <summary>
+    /// ILSpy's UniversalAssemblyResolver can throw ArgumentException when it tries to
+    /// open a referenced image larger than PEReader's supported image size. A single
+    /// oversized or misidentified reference must not discard successfully generated CIL.
+    /// Keep the normal resolver behavior for all supported images; only skip the
+    /// specific oversized-image case and report the exact reference/path.
+    /// </summary>
+    private sealed class SafeAssemblyResolver(UniversalAssemblyResolver inner)
+        : AssemblyReferenceClassifier, IAssemblyResolver
+    {
+        private static bool IsOversizedImage(string? path, string referenceName)
+        {
+            if (string.IsNullOrEmpty(path) || !File.Exists(path))
+                return false;
+
+            try
+            {
+                var length = new FileInfo(path).Length;
+                if (length <= int.MaxValue)
+                    return false;
+
+                Logger.WarnNewline(
+                    $"Skipping referenced PE image '{referenceName}' at '{path}' because its size ({length} bytes) exceeds PEReader's supported image size.",
+                    "CSharpOutput");
+                return true;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                return false;
+            }
+        }
+
+        private static bool IsPeStreamSizeException(ArgumentException exception)
+            => string.Equals(exception.ParamName, "peStream", StringComparison.Ordinal);
+
+        public override bool IsGacAssembly(IAssemblyReference reference)
+            => inner.IsGacAssembly(reference);
+
+        public override bool IsSharedAssembly(IAssemblyReference reference, out string? runtimePack)
+            => inner.IsSharedAssembly(reference, out runtimePack);
+
+        public MetadataFile? Resolve(IAssemblyReference reference)
+        {
+            var path = inner.FindAssemblyFile(reference);
+            if (IsOversizedImage(path, reference.FullName))
+                return null;
+
+            try
+            {
+                return inner.Resolve(reference);
+            }
+            catch (ArgumentException ex) when (IsPeStreamSizeException(ex))
+            {
+                Logger.WarnNewline(
+                    $"Skipping unsupported PE image while resolving '{reference.FullName}' from '{path ?? "<not found>"}': {ex.Message}",
+                    "CSharpOutput");
+                return null;
+            }
+        }
+
+        public MetadataFile? ResolveModule(MetadataFile mainModule, string moduleName)
+        {
+            var baseDirectory = Path.GetDirectoryName(mainModule.FileName);
+            var path = baseDirectory == null ? null : Path.Combine(baseDirectory, moduleName);
+            if (IsOversizedImage(path, moduleName))
+                return null;
+
+            try
+            {
+                return inner.ResolveModule(mainModule, moduleName);
+            }
+            catch (ArgumentException ex) when (IsPeStreamSizeException(ex))
+            {
+                Logger.WarnNewline(
+                    $"Skipping unsupported netmodule '{moduleName}' at '{path ?? "<unknown>"}': {ex.Message}",
+                    "CSharpOutput");
+                return null;
+            }
+        }
+
+        public Task<MetadataFile?> ResolveAsync(IAssemblyReference reference)
+            => Task.FromResult(Resolve(reference));
+
+        public Task<MetadataFile?> ResolveModuleAsync(MetadataFile mainModule, string moduleName)
+            => Task.FromResult(ResolveModule(mainModule, moduleName));
+
+        public IDisposable? BeginSnapshot() => inner.BeginSnapshot();
+    }
+
     // Reuse ILSpy's type grouping and file naming while exporting only C#.
-    private sealed class SourceProjectDecompiler(DecompilerSettings settings, UniversalAssemblyResolver resolver)
+    private sealed class SourceProjectDecompiler(DecompilerSettings settings, SafeAssemblyResolver resolver)
         : WholeProjectDecompiler(settings, resolver, projectWriter: null, assemblyReferenceClassifier: resolver, debugInfoProvider: null)
     {
         protected override IEnumerable<ProjectItemInfo> WriteResourceFilesInProject(MetadataFile module) => Enumerable.Empty<ProjectItemInfo>();
