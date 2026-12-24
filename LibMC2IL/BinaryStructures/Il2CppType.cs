@@ -20,6 +20,31 @@ public class Il2CppType : ReadableClass
     private bool IsFfnovaArmV7Metadata241 =>
         OwningContext.Binary.PointerSizeBytes == 4 && OwningContext.Metadata.MetadataVersion == 24.1f;
 
+    /// <summary>
+    /// Decodes the FFNOVA 1.62.2 ARMv7 XOR-encoded IL2CPP type bitfield.
+    /// The real APK audit found encoded records whose raw type tag is already
+    /// a defined enum value, so checking only for an unknown type tag is not enough.
+    /// The encoded high byte is 0x1F for ordinary types and 0x5F for byref types;
+    /// after XOR with the build key these become the expected 0x00 and 0x40 flags.
+    /// This helper is deliberately independent of architecture/version detection;
+    /// callers must apply it only to the confirmed ARMv7 metadata 24.1 target.
+    /// </summary>
+    internal static bool TryDecodeFfnovaArmV7TypeBits(uint rawBits, out uint decodedBits)
+    {
+        decodedBits = rawBits;
+        var rawHighByte = (byte)(rawBits >> 24);
+        if (rawHighByte is not 0x1F and not 0x5F)
+            return false;
+
+        var candidateBits = rawBits ^ (uint)Il2CppRegistrationIndexObfuscation.XorKey;
+        var candidateTag = (Il2CppTypeEnum)((candidateBits >> 16) & 0xFF);
+        if (!Enum.IsDefined(typeof(Il2CppTypeEnum), candidateTag))
+            return false;
+
+        decodedBits = candidateBits;
+        return true;
+    }
+
     private int NormalizeFixedMetadataIndex(int rawIndex, int count)
     {
         if (IsFfnovaArmV7Metadata241
@@ -30,11 +55,18 @@ public class Il2CppType : ReadableClass
 
     private void InitUnionAndFlags()
     {
-        // FFNOVA 1.62.2 has a guarded XOR transform on some IL2CPP type
-        // bitfields. Decode only an unknown raw type tag and only when the
-        // transformed tag is a defined IL2CPP type.
-        if (IsFfnovaArmV7Metadata241)
+        // FFNOVA 1.62.2 contains guarded XOR-encoded type bitfields. First
+        // recognize the audited high-byte fingerprints (0x1F / 0x5F), which
+        // identify ordinary / byref records respectively. This also catches
+        // encoded records whose raw type tag happens to be a valid enum.
+        if (IsFfnovaArmV7Metadata241 && TryDecodeFfnovaArmV7TypeBits(Bits, out var decodedBits))
         {
+            Bits = decodedBits;
+        }
+        else if (IsFfnovaArmV7Metadata241)
+        {
+            // Retain the earlier conservative fallback for unsupported raw
+            // type tags outside the two observed fingerprint classes.
             var rawTag = (Il2CppTypeEnum)((Bits >> 16) & 0xFF);
             if (!Enum.IsDefined(typeof(Il2CppTypeEnum), rawTag))
             {
