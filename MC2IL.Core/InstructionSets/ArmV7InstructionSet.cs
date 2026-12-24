@@ -325,19 +325,35 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
                 || operands[1] is not { Type: ArmOperandType.Register, Register.Name: { } highName }
                 || operands[2] is not { Type: ArmOperandType.Register, Register.Name: { } numeratorName }
                 || operands[3] is not { Type: ArmOperandType.Register, Register.Name: { } multiplierName }
-                || next.Id != ArmInstructionId.ARM_INS_LSR
                 || next.Details.ConditionCode is not (ArmConditionCode.ARM_CC_AL or ArmConditionCode.Invalid)
                 || branchTargets.Contains(next.Address)
                 || next.Address != instruction.Address + instruction.Bytes.Length)
                 return false;
 
             var nextOperands = next.Details.Operands;
-            if (nextOperands.Length != 3
+            if (nextOperands.Length < 2
                 || nextOperands[0] is not { Type: ArmOperandType.Register } lowDestination
                 || nextOperands[1] is not { Type: ArmOperandType.Register } highSource
-                || nextOperands[2] is not { Type: ArmOperandType.Immediate, Immediate: 6 }
                 || lowDestination.Register.Name != lowName
-                || highSource.Register.Name != highName
+                || highSource.Register.Name != highName)
+                return false;
+
+            // Capstone can expose this instruction either as LSR rd, rm, #6
+            // or as the MOV alias with an LSR shift attached to operand 2.
+            var isShiftBySix = next.Id == ArmInstructionId.ARM_INS_LSR
+                && nextOperands.Length == 3
+                && nextOperands[2] is { Type: ArmOperandType.Immediate, Immediate: 6 };
+
+            isShiftBySix |= next.Id == ArmInstructionId.ARM_INS_MOV
+                && nextOperands.Length == 2
+                && nextOperands[1] is
+                {
+                    Type: ArmOperandType.Register,
+                    ShiftOperation: ArmShiftOperation.ARM_SFT_LSR,
+                    ShiftValue: 6
+                };
+
+            if (!isShiftBySix
                 || !_constants.TryGetValue(multiplierName, out var multiplier)
                 || multiplier != 0x10624DD3U)
                 return false;
