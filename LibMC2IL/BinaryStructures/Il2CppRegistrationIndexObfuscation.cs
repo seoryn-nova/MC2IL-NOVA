@@ -53,4 +53,24 @@ internal static class Il2CppRegistrationIndexObfuscation
             ? candidate
             : rawOffset;
     }
+
+    /// <summary>
+    /// Decodes the FFNOVA-specific raw field offset first, then applies IL2CPP's
+    /// value-type instance header adjustment. Keeps the legacy 32/64-bit
+    /// adjustment behavior for non-target binaries.
+    /// </summary>
+    internal static int NormalizeFieldOffset(
+        int rawOffset,
+        bool isFfnovaArmV7Metadata241,
+        bool is32Bit,
+        bool isValueType,
+        bool isStatic)
+    {
+        var offset = DecodeFieldOffsetIfObfuscated(rawOffset, isFfnovaArmV7Metadata241);
+
+        if (offset > 0 && isValueType && !isStatic)
+            offset -= is32Bit ? 8 : 16;
+
+        return offset;
+    }
 }
