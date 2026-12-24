@@ -43,6 +43,7 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
     /// The raw method body as machine code in the active instruction set.
     /// </summary>
     public BinarySlice RawBytes = BinarySlice.Empty;
+    private bool _rawBytesLoaded;
 
     /// <summary>
     /// The first-stage-analyzed Instruction-Set-Independent Language Instructions.
@@ -353,16 +354,24 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
 
     public void EnsureRawBytes()
     {
-        //Some abstract methods (on interfaces, no less) apparently have a body? Unity doesn't support default interface methods so idk what's going on here.
-        //E.g. UnityEngine.Purchasing.AppleCore.dll: UnityEngine.Purchasing.INativeAppleStore::SetUnityPurchasingCallback on among us (itch.io build)
+        if (_rawBytesLoaded)
+            return;
+
+        // Mark only after the read succeeds, allowing a controlled retry if decoding throws.
         if (UnderlyingPointer != 0 && !DefaultAttributes.HasFlag(MethodAttributes.Abstract))
         {
-            RawBytes = AppContext.InstructionSet.GetRawBytesForMethod(this, this is AttributeGeneratorMethodAnalysisContext);
+            var rawBytes = AppContext.InstructionSet.GetRawBytesForMethod(this, this is AttributeGeneratorMethodAnalysisContext);
+            RawBytes = rawBytes;
+            _rawBytesLoaded = true;
 
             if (RawBytes.Length == 0)
             {
-                Logger.VerboseNewline("\t\t\tUnexpectedly got 0-byte method body for " + this + $". Pointer was 0x{UnderlyingPointer:X}", "MAC");
+                Logger.VerboseNewline("\t\t\tUnexpectedly got 0-byte method body for " + this + $" . Pointer was 0x{UnderlyingPointer:X}", "MAC");
             }
+        }
+        else
+        {
+            _rawBytesLoaded = true;
         }
     }
 
@@ -372,18 +381,21 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
     [MemberNotNull(nameof(ConvertedIsil))]
     public void Analyze()
     {
-        if (MaxMethodSizeBytes > 0 && RawBytes.Length > MaxMethodSizeBytes)
-        {
-            Logger.WarnNewline($"Method {FullName} is too big ({RawBytes.Length} bytes), skipping analysis.");
-            ConvertedIsil = [];
-            return;
-        }
-
         if (ConvertedIsil != null)
             return;
 
         if (UnderlyingPointer == 0)
         {
+            ConvertedIsil = [];
+            return;
+        }
+
+        // Decode native instructions only when this method is actually analyzed.
+        EnsureRawBytes();
+
+        if (MaxMethodSizeBytes > 0 && RawBytes.Length > MaxMethodSizeBytes)
+        {
+            Logger.WarnNewline($"Method {FullName} is too big ({RawBytes.Length} bytes), skipping analysis.");
             ConvertedIsil = [];
             return;
         }
