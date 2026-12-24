@@ -61,8 +61,22 @@ public static class Il2CppTypeToContext
                 && decodedIndex < (ulong)context.Binary.NumTypes)
             {
                 var indexedType = context.Binary.AllTypes[(int)decodedIndex];
+                var detail = "not-generic-inst";
+                if (indexedType.Type == Il2CppTypeEnum.IL2CPP_TYPE_GENERICINST)
+                {
+                    try
+                    {
+                        var genericClass = indexedType.GetGenericClass();
+                        var definition = genericClass.TypeDefinition;
+                        detail = $"generic-class-va=0x{indexedType.Datapoint:X}, type-def-index={genericClass.TypeDefinitionIndex}, namespace={definition.Namespace}, name={definition.Name}, class-inst=0x{genericClass.Context.class_inst:X}, method-inst=0x{genericClass.Context.method_inst:X}";
+                    }
+                    catch (Exception ex)
+                    {
+                        detail = $"generic-class-read-failed={ex.GetType().Name}";
+                    }
+                }
                 MC2IL.Core.Logging.Logger.WarnNewline(
-                    $"FNPTR bounded-index probe: raw=0x{rawDatapoint:X}, xor-index={decodedIndex}, table-type={(int)indexedType.Type}/{indexedType.Type}, table-data=0x{indexedType.Datapoint:X}",
+                    $"FNPTR bounded-index probe: raw=0x{rawDatapoint:X}, xor-index={decodedIndex}, table-type={(int)indexedType.Type}/{indexedType.Type}, table-data=0x{indexedType.Datapoint:X}, detail={detail}",
                     nameof(Il2CppTypeToContext));
             }
             else
