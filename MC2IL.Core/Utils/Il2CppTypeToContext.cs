@@ -18,7 +18,24 @@ public static class Il2CppTypeToContext
         Debug.Assert(type.Type is not Il2CppTypeEnum.IL2CPP_TYPE_BYREF, $"ByRef types should be indicated separately with the {nameof(type.Byref)} flag");
 
         if (type.Type.IsIl2CppPrimitive())
-            ret = context.ResolveContextForType(context.LibMC2ILContext.ReflectionCache.PrimitiveTypeDefinitions[type.Type]) ?? throw new($"Could not resolve type context for type {type.Type}");
+        {
+            if (context.LibMC2ILContext.ReflectionCache.PrimitiveTypeDefinitions.TryGetValue(type.Type, out var primitiveDefinition))
+            {
+                ret = context.ResolveContextForType(primitiveDefinition)
+                      ?? context.SystemTypes.GetPrimitive(type.Type);
+            }
+            else
+            {
+                // Some stripped Unity titles omit unused primitive TypeDefinitions
+                // from metadata even though methods still reference their IL2CPP
+                // primitive tags. Resolve these through mscorlib's canonical
+                // System type rather than aborting all generic-method analysis.
+                MC2IL.Core.Logging.Logger.WarnNewline(
+                    $"Primitive type definition {type.Type} is absent from metadata; using the canonical System type.",
+                    nameof(Il2CppTypeToContext));
+                ret = context.SystemTypes.GetPrimitive(type.Type);
+            }
+        }
         else if (type.Type is Il2CppTypeEnum.IL2CPP_TYPE_CLASS or Il2CppTypeEnum.IL2CPP_TYPE_VALUETYPE)
             ret = context.ResolveContextForType(type.AsClass()) ?? throw new($"Could not resolve type context for type {type.AsClass().FullName}");
         else if (type.Type is Il2CppTypeEnum.IL2CPP_TYPE_GENERICINST)
