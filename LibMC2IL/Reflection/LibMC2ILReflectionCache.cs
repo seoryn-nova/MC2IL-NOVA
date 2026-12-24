@@ -58,6 +58,9 @@ public sealed class LibMC2ILReflectionCache
         _il2CppTypeCache.Clear();
     }
 
+    private static bool IsDefinedTypeTag(byte tag) =>
+        Enum.IsDefined(typeof(Il2CppTypeEnum), (Il2CppTypeEnum)tag);
+
     internal void Init(LibMC2ILContext context)
     {
         Reset();
@@ -99,8 +102,8 @@ public sealed class LibMC2ILReflectionCache
                     }
                 }
 
-                if (!Enum.IsDefined(typeof(Il2CppTypeEnum), (Il2CppTypeEnum)rawTag)
-                    || !Enum.IsDefined(typeof(Il2CppTypeEnum), (Il2CppTypeEnum)decodedTag)
+                if (!IsDefinedTypeTag(rawTag)
+                    || !IsDefinedTypeTag(decodedTag)
                     || rawTag == decodedTag)
                     continue;
 
