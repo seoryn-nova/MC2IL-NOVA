@@ -62,7 +62,7 @@ public class ArmV7MultiplyAccumulateTests
         Assert.That(((Register)code[0].Operands[2]).Name, Is.EqualTo("r2"));
         Assert.That(((Register)code[1].Operands[0]).Name, Is.EqualTo("r0"));
         Assert.That(((Register)code[1].Operands[1]).Name, Is.EqualTo("r0"));
-        Assert.That(code[1].Operands[2], Is.EqualTo(code[0].Operands[0]));
+        Assert.That(((Register)code[1].Operands[2]).Name, Is.EqualTo("armMultiplyAccumulateProduct0"));
         Assert.That(code.Any(i => i.OpCode == OpCode.NotImplemented), Is.False);
     }
 
@@ -92,20 +92,20 @@ public class ArmV7MultiplyAccumulateTests
         Assert.That(((Register)code[1].Operands[1]).Name, Is.EqualTo("r1"));
 
         Assert.That(code[2].OperandWidth, Is.EqualTo(64));
-        Assert.That(code[2].Operands[1], Is.EqualTo(code[0].Operands[0]));
-        Assert.That(code[2].Operands[2], Is.EqualTo(code[1].Operands[0]));
+        Assert.That(((Register)code[2].Operands[1]).Name, Is.EqualTo("armUnsignedExtend64_0"));
+        Assert.That(((Register)code[2].Operands[2]).Name, Is.EqualTo("armUnsignedExtend64_1"));
 
         Assert.That(code[3].Operands[2], Is.EqualTo(new NumericConversion(NumericConversionKind.U32WrapU64)));
         Assert.That(((Register)code[3].Operands[0]).Name, Is.EqualTo("r0"));
-        Assert.That(code[3].Operands[1], Is.EqualTo(code[2].Operands[0]));
+        Assert.That(((Register)code[3].Operands[1]).Name, Is.EqualTo("armUnsignedMultiplyLongProduct2"));
 
         Assert.That(code[4].OperandWidth, Is.EqualTo(64));
-        Assert.That(code[4].Operands[1], Is.EqualTo(code[2].Operands[0]));
+        Assert.That(((Register)code[4].Operands[1]).Name, Is.EqualTo("armUnsignedMultiplyLongProduct2"));
         Assert.That(code[4].Operands[2], Is.EqualTo(new Immediate(32)));
 
         Assert.That(code[5].Operands[2], Is.EqualTo(new NumericConversion(NumericConversionKind.U32WrapU64)));
         Assert.That(((Register)code[5].Operands[0]).Name, Is.EqualTo("r1"));
-        Assert.That(code[5].Operands[1], Is.EqualTo(code[4].Operands[0]));
+        Assert.That(((Register)code[5].Operands[1]).Name, Is.EqualTo("armUnsignedMultiplyLongHigh4"));
         Assert.That(code.Any(i => i.OpCode == OpCode.NotImplemented), Is.False);
     }
 }
