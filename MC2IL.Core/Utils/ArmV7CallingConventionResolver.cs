@@ -130,7 +130,10 @@ internal sealed class ArmV7CallingConventionResolver : BaseCallingConventionReso
     }
 
     private static bool IsSingleWordArgument(TypeAnalysisContext? type)
-        => type != null && ArgumentSizeBytes(type) <= 4;
+    {
+        var size = ArgumentSizeBytes(type);
+        return size is > 0 and <= 4;
+    }
 
     // IL2CPP boxed instance sizes include alignment/padding. Do not use them directly
     // for primitive AAPCS slots: System.Int32 and System.Single are always one 32-bit word.
@@ -163,7 +166,7 @@ internal sealed class ArmV7CallingConventionResolver : BaseCallingConventionReso
             return 4;
 
         var size = TypeSizes.UnboxedSize(type, 4);
-        return size is > 0 and <= int.MaxValue ? (int)size : 4;
+        return size is > 0 and <= int.MaxValue ? (int)size : 0;
     }
 
     private static bool IsDefinitelyInitialized(IOperand operand, MethodAnalysisContext caller, HashSet<LocalVariable> visiting)
