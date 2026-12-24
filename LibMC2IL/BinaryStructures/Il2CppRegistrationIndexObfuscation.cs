@@ -8,6 +8,11 @@ internal static class Il2CppRegistrationIndexObfuscation
 {
     internal const int XorKey = 0x1F1F1F1F;
 
+    // A managed field offset above 1 MiB is not plausible for the Unity game
+    // object layouts targeted here. Keeping this bound lets us distinguish the
+    // encoded 0x1F1F1Fxx values from offsets that are already valid.
+    internal const int MaximumPlausibleFieldOffset = 1 << 20;
+
     internal static bool IsValid(int value, int limit, bool allowNull)
         => (allowNull && value == -1) || (value >= 0 && value < limit);
 
@@ -29,5 +34,23 @@ internal static class Il2CppRegistrationIndexObfuscation
 
         decoded = candidate;
         return true;
+    }
+
+    /// <summary>
+    /// Decodes the field-offset transform confirmed in FFNOVA ARMv7 metadata
+    /// 24.1. Offsets already in the plausible range and negative sentinels are
+    /// preserved. The caller must supply the exact target-version guard.
+    /// </summary>
+    internal static int DecodeFieldOffsetIfObfuscated(int rawOffset, bool isFfnovaArmV7Metadata241)
+    {
+        if (!isFfnovaArmV7Metadata241
+            || rawOffset < 0
+            || rawOffset <= MaximumPlausibleFieldOffset)
+            return rawOffset;
+
+        var candidate = unchecked(rawOffset ^ XorKey);
+        return candidate is >= 0 and <= MaximumPlausibleFieldOffset
+            ? candidate
+            : rawOffset;
     }
 }
