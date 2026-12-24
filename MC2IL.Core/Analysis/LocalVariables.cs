@@ -358,7 +358,7 @@ public static class LocalVariables
 
                     var specializedConstructor = new ConcreteGenericMethodAnalysisContext(constructor, expectedType.GenericArguments, []);
                     constructorCall.SetOperand(0, specializedConstructor);
-                    specializedConstructor.AppContext.InstructionSet.CallingConventionResolver?.RemapRawArguments(constructorCall, specializedConstructor);
+                    specializedConstructor.AppContext.InstructionSet.CallingConventionResolver?.RemapRawArguments(constructorCall, specializedConstructor, method);
                 }
             }
         }
