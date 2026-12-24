@@ -95,7 +95,7 @@ public class ArmV7MultiplyAccumulateTests
         Assert.That(code[2].Operands[1], Is.SameAs(code[0].Operands[0]));
         Assert.That(code[2].Operands[2], Is.SameAs(code[1].Operands[0]));
 
-        Assert.That(code[3].Operands[2], Is.EqualTo(new NumericConversion(NumericConversionKind.I32WrapI64)));
+        Assert.That(code[3].Operands[2], Is.EqualTo(new NumericConversion(NumericConversionKind.U32WrapU64)));
         Assert.That(((Register)code[3].Operands[0]).Name, Is.EqualTo("r0"));
         Assert.That(code[3].Operands[1], Is.SameAs(code[2].Operands[0]));
 
@@ -103,7 +103,7 @@ public class ArmV7MultiplyAccumulateTests
         Assert.That(code[4].Operands[1], Is.SameAs(code[2].Operands[0]));
         Assert.That(code[4].Operands[2], Is.EqualTo(new Immediate(32)));
 
-        Assert.That(code[5].Operands[2], Is.EqualTo(new NumericConversion(NumericConversionKind.I32WrapI64)));
+        Assert.That(code[5].Operands[2], Is.EqualTo(new NumericConversion(NumericConversionKind.U32WrapU64)));
         Assert.That(((Register)code[5].Operands[0]).Name, Is.EqualTo("r1"));
         Assert.That(code[5].Operands[1], Is.SameAs(code[4].Operands[0]));
         Assert.That(code.Any(i => i.OpCode == OpCode.NotImplemented), Is.False);
