@@ -59,7 +59,7 @@ public class FfnovaTypeBitfieldObfuscationTests
     [Fact]
     public void RejectsFingerprintWhenDecodedTypeTagIsUndefined()
     {
-        const uint rawBits = 0x1FE01F1F;
+        const uint rawBits = 0x1F3C1F1F;
 
         Assert.False(Il2CppType.TryDecodeFfnovaArmV7TypeBits(rawBits, out var decoded));
         Assert.Equal(rawBits, decoded);
