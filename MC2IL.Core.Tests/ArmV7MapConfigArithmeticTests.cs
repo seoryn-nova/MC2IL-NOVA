@@ -103,7 +103,8 @@ public class ArmV7MapConfigArithmeticTests
             types.SystemObjectType,
             "UInt32Remainder",
             types.SystemUInt32Type,
-            MethodAttributes.Public | MethodAttributes.Static);
+            MethodAttributes.Public | MethodAttributes.Static,
+            []);
         var propagation = typeof(LocalVariables).GetMethod(
             "PropagateTypesOnce",
             BindingFlags.NonPublic | BindingFlags.Static)!;
@@ -131,7 +132,8 @@ public class ArmV7MapConfigArithmeticTests
             types.SystemObjectType,
             "AmbiguousRemainder",
             types.SystemUInt32Type,
-            MethodAttributes.Public | MethodAttributes.Static);
+            MethodAttributes.Public | MethodAttributes.Static,
+            []);
         var propagation = typeof(LocalVariables).GetMethod(
             "PropagateTypesOnce",
             BindingFlags.NonPublic | BindingFlags.Static)!;
