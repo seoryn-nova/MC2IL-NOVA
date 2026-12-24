@@ -66,6 +66,62 @@ public sealed class LibMC2ILReflectionCache
         LibLogger.InfoNewline(
             $"[FFNOVA_INIT] Begin ReflectionCache.Init: binaryTypes={context.Binary.AllTypes.Length}, typeDefs={context.Metadata.TypeDefinitionCount}, metadataVersion={context.Metadata.MetadataVersion}");
 
+        // Audit valid-to-valid XOR aliases before any further bitfield decoding.
+        // The current conservative decoder only transforms unknown raw type tags.
+        // FFNOVA's XOR byte (0x1F) can also map one defined tag to another (e.g.
+        // U4 0x09 -> TypedByRef 0x16), so collect the actual data distribution
+        // before changing the decoding rule.
+        if (context.Binary.PointerSizeBytes == 4 && context.Metadata.MetadataVersion == 24.1f)
+        {
+            var aliasCounts = new Dictionary<(byte Raw, byte Decoded, uint RawNumMods, uint DecodedNumMods), int>();
+            var typedReferenceToU4 = 0;
+            var samples = new List<string>();
+
+            foreach (var candidate in context.Binary.AllTypes)
+            {
+                var rawBits = candidate.OriginalBits;
+                var decodedBits = rawBits ^ (uint)Il2CppRegistrationIndexObfuscation.XorKey;
+                var rawTag = (byte)((rawBits >> 16) & 0xFF);
+                var decodedTag = (byte)((decodedBits >> 16) & 0xFF);
+
+                if (rawTag == (byte)Il2CppTypeEnum.IL2CPP_TYPE_TYPEDBYREF
+                    && decodedTag == (byte)Il2CppTypeEnum.IL2CPP_TYPE_U4)
+                {
+                    typedReferenceToU4++;
+                    if (samples.Count < 16)
+                    {
+                        var rawNumMods = (rawBits >> 24) & 0x3F;
+                        var decodedNumMods = (decodedBits >> 24) & 0x3F;
+                        samples.Add(
+                            $"datapoint=0x{candidate.Datapoint:X} rawBits=0x{rawBits:X8} decodedBits=0x{decodedBits:X8} " +
+                            $"rawAttrs=0x{rawBits & 0xFFFF:X4} decodedAttrs=0x{decodedBits & 0xFFFF:X4} " +
+                            $"rawNumMods={rawNumMods} decodedNumMods={decodedNumMods} byref={(rawBits >> 30) & 1}");
+                    }
+                }
+
+                if (!Enum.IsDefined(typeof(Il2CppTypeEnum), rawTag)
+                    || !Enum.IsDefined(typeof(Il2CppTypeEnum), decodedTag)
+                    || rawTag == decodedTag)
+                    continue;
+
+                var rawMods = (rawBits >> 24) & 0x3F;
+                var decodedMods = (decodedBits >> 24) & 0x3F;
+                var key = (rawTag, decodedTag, rawMods, decodedMods);
+                aliasCounts[key] = aliasCounts.TryGetValue(key, out var count) ? count + 1 : 1;
+            }
+
+            LibLogger.InfoNewline(
+                $"[FFNOVA_TYPEBITS] Valid-to-valid aliases={aliasCounts.Values.Sum()}; raw TypedByRef -> decoded U4 candidates={typedReferenceToU4}.");
+
+            foreach (var entry in aliasCounts.OrderByDescending(pair => pair.Value).Take(20))
+                LibLogger.InfoNewline(
+                    $"[FFNOVA_TYPEBITS] raw=0x{entry.Key.Raw:X2} decoded=0x{entry.Key.Decoded:X2} " +
+                    $"rawNumMods={entry.Key.RawNumMods} decodedNumMods={entry.Key.DecodedNumMods} count={entry.Value}.");
+
+            foreach (var sample in samples)
+                LibLogger.InfoNewline($"[FFNOVA_TYPEBITS_SAMPLE] {sample}");
+        }
+
         // Do not use LINQ First/FirstOrDefault in this initialization path. The
         // FFNOVA ARMv7 run exposed an unexpected Sequence-no-match exception
         // here; explicit bounded scans also let us report exactly which primitive
