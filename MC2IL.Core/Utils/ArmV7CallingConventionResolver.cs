@@ -31,6 +31,7 @@ internal sealed class ArmV7CallingConventionResolver : BaseCallingConventionReso
             && caller.Name is "GetFirstMapConfig" or "GetMapConfigIDListByRoomType"
             && (resolved.Name is "ContainsKey" or "get_Item");
 
+        var hasRawLayout = HasRawArgumentLayout(call, caller.AppContext);
         if (trace)
         {
             var before = string.Join(" | ", call.Operands.Select((operand, index) =>
@@ -38,19 +39,84 @@ internal sealed class ArmV7CallingConventionResolver : BaseCallingConventionReso
             Console.WriteLine(
                 $"[ARMV7_CALL_ARGUMENT_TRACE] phase=before caller={caller.FullNameWithSignature} " +
                 $"callee={resolved.FullNameWithSignature} opcode={call.OpCode} " +
-                $"argBase={ArgBase(call)} " +
-                $"expectedRawLayout={HasRawArgumentLayout(call, caller.AppContext)} " +
+                $"argBase={ArgBase(call)} expectedRawLayout={hasRawLayout} " +
                 $"operandCount={call.Operands.Count} operands=[{before}]");
         }
 
-        base.RemapRawArguments(call, resolved, caller);
+        if (!hasRawLayout)
+        {
+            if (trace)
+                Console.WriteLine("[ARMV7_CALL_ARGUMENT_TRACE] result=SKIPPED_RAW_LAYOUT_MISMATCH");
+            return;
+        }
+
+        // ARMv7 Android uses base AAPCS: floating-point parameters also occupy
+        // core argument registers (r0-r3). The generic resolver separates float
+        // parameters into a VFP register bank, which is empty for this ABI and
+        // incorrectly marks even a first float argument as an unrecovered stack
+        // argument. Resolve the signature with the ARMv7 slot allocator instead.
+        var expectedTypes = new List<TypeAnalysisContext?>();
+        if (!resolved.IsStatic)
+            expectedTypes.Add(resolved.DeclaringType);
+        foreach (var parameter in resolved.Parameters)
+            expectedTypes.Add(parameter.ParameterType);
+        expectedTypes.Add(null); // Hidden MethodInfo* argument.
+
+        var resolvedArguments = ResolveForCall(resolved);
+        if (resolvedArguments.Length != expectedTypes.Count)
+        {
+            if (trace)
+                Console.WriteLine(
+                    $"[ARMV7_CALL_ARGUMENT_TRACE] result=SKIPPED_SIGNATURE_LAYOUT_MISMATCH " +
+                    $"resolvedArguments={resolvedArguments.Length} expectedTypes={expectedTypes.Count}");
+            return;
+        }
+
+        var argBase = ArgBase(call);
+        var remapped = new List<IOperand>(argBase + resolvedArguments.Length);
+        for (var i = 0; i < argBase; i++)
+            remapped.Add(call.Operands[i]);
+
+        for (var i = 0; i < resolvedArguments.Length; i++)
+        {
+            switch (resolvedArguments[i])
+            {
+                case Register register:
+                {
+                    var registerIndex = Array.IndexOf(CoreRegisters, register.Name);
+                    if (registerIndex < 0)
+                    {
+                        if (trace)
+                            Console.WriteLine(
+                                $"[ARMV7_CALL_ARGUMENT_TRACE] result=SKIPPED_UNKNOWN_REGISTER " +
+                                $"register={register.Name} argumentIndex={i}");
+                        return;
+                    }
+
+                    remapped.Add(call.Operands[argBase + registerIndex]);
+                    break;
+                }
+                case StackOffset:
+                    if (expectedTypes[i] is { } expectedType)
+                        remapped.Add(new UnrecoveredCallArgument(expectedType));
+                    break;
+                default:
+                    if (trace)
+                        Console.WriteLine(
+                            $"[ARMV7_CALL_ARGUMENT_TRACE] result=SKIPPED_UNSUPPORTED_OPERAND " +
+                            $"argumentIndex={i} operand={resolvedArguments[i]}");
+                    return;
+            }
+        }
+
+        call.SetOperands(remapped);
 
         if (trace)
         {
             var after = string.Join(" | ", call.Operands.Select((operand, index) =>
                 $"{index}:{operand.GetType().Name}:{operand}"));
             Console.WriteLine(
-                $"[ARMV7_CALL_ARGUMENT_TRACE] phase=after caller={caller.FullName} " +
+                $"[ARMV7_CALL_ARGUMENT_TRACE] result=REMAPPED caller={caller.FullName} " +
                 $"callee={resolved.FullName} opcode={call.OpCode} " +
                 $"operandCount={call.Operands.Count} operands=[{after}]");
         }
