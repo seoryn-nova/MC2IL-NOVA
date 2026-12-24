@@ -37,7 +37,7 @@ internal sealed class ArmV7CallingConventionResolver : BaseCallingConventionReso
             Console.WriteLine(
                 $"[ARMV7_CALL_ARGUMENT_TRACE] phase=before caller={caller.FullNameWithSignature} " +
                 $"callee={resolved.FullNameWithSignature} opcode={call.OpCode} " +
-                $"argBase={BaseCallingConventionResolver.ArgBase(call)} " +
+                $"argBase={ArgBase(call)} " +
                 $"expectedRawLayout={HasRawArgumentLayout(call, caller.AppContext)} " +
                 $"operandCount={call.Operands.Count} operands=[{before}]");
         }
