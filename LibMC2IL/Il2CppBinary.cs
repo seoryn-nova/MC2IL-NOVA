@@ -643,29 +643,14 @@ public abstract class Il2CppBinary(Stream input) : ClassReadingBinaryReader(inpu
                 offset = (int)_fieldOffsets[fieldIndex.Value];
             }
 
-            // FFNOVA 1.62.2 (Unity 2018.4.11f1, ARMv7, metadata 24.1)
-            // stores field offsets with the same 0x1F1F1F1F XOR transform
-            // observed in its registration indices. Decode the raw offset before
-            // applying the value-type header adjustment below.
-            if (is32Bit && MetadataVersion == 24.1f)
-                offset = Il2CppRegistrationIndexObfuscation.DecodeFieldOffsetIfObfuscated(offset, true);
-
-            if (offset > 0)
-            {
-                if (isValueType && !isStatic)
-                {
-                    if (is32Bit)
-                    {
-                        offset -= 8;
-                    }
-                    else
-                    {
-                        offset -= 16;
-                    }
-                }
-            }
-
-            return offset;
+            // Decode FFNOVA's ARMv7/metadata 24.1 field-offset encoding before
+            // applying the standard IL2CPP value-type header adjustment.
+            return Il2CppRegistrationIndexObfuscation.NormalizeFieldOffset(
+                offset,
+                is32Bit && MetadataVersion == 24.1f,
+                is32Bit,
+                isValueType,
+                isStatic);
         }
         catch
         {
