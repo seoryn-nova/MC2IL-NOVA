@@ -15,7 +15,7 @@ internal sealed class ArmV7CallingConventionResolver : BaseCallingConventionReso
     public override bool ReturnsViaHiddenBuffer(MethodAnalysisContext ctx) =>
         !ctx.IsVoid && ctx.ReturnType is { IsValueType: true, IsEnumType: false } type
         && !IsFloatingPoint(type) && type.FullName is not ("System.Int64" or "System.UInt64")
-        && TypeSizes.UnboxedSize(type, 4) > 4;
+        && ArgumentSizeBytes(type) > 4;
 
     protected override (string[] Integer, string[] Float) RawRegisters(ApplicationAnalysisContext app) => (CoreRegisters, []);
     public override IOperand[] ResolveForManaged(MethodAnalysisContext ctx) => Resolve(ctx, incoming: true);
@@ -111,11 +111,39 @@ internal sealed class ArmV7CallingConventionResolver : BaseCallingConventionReso
     }
 
     private static bool IsSingleWordArgument(TypeAnalysisContext? type)
-    {
-        if (type == null || type.FullName is "System.Double" or "System.Int64" or "System.UInt64")
-            return false;
+        => type != null && ArgumentSizeBytes(type) <= 4;
 
-        return !type.IsValueType || type.IsEnumType || TypeSizes.UnboxedSize(type, 4) <= 4;
+    // IL2CPP boxed instance sizes include alignment/padding. Do not use them directly
+    // for primitive AAPCS slots: System.Int32 and System.Single are always one 32-bit word.
+    private static int ArgumentSizeBytes(TypeAnalysisContext? type)
+    {
+        if (type == null)
+            return 4;
+
+        var primitiveSize = type.FullName switch
+        {
+            "System.Boolean" or "System.Byte" or "System.SByte" => 1,
+            "System.Char" or "System.Int16" or "System.UInt16" => 2,
+            "System.Int32" or "System.UInt32" or "System.Single" => 4,
+            "System.Int64" or "System.UInt64" or "System.Double" => 8,
+            _ => 0
+        };
+        if (primitiveSize != 0)
+            return primitiveSize;
+
+        if (type.IsEnumType)
+        {
+            var underlying = type.Fields.FirstOrDefault(field => !field.IsStatic)?.FieldType;
+            return underlying == null || ReferenceEquals(underlying, type)
+                ? 4
+                : ArgumentSizeBytes(underlying);
+        }
+
+        if (!type.IsValueType)
+            return 4;
+
+        var size = TypeSizes.UnboxedSize(type, 4);
+        return size is > 0 and <= int.MaxValue ? (int)size : 4;
     }
 
     private static bool IsDefinitelyInitialized(IOperand operand, MethodAnalysisContext caller, HashSet<LocalVariable> visiting)
@@ -156,7 +184,7 @@ internal sealed class ArmV7CallingConventionResolver : BaseCallingConventionReso
         void Append(TypeAnalysisContext? type)
         {
             var paired = type?.FullName is "System.Double" or "System.Int64" or "System.UInt64";
-            var bytes = paired ? 8 : type is { IsValueType: true, IsEnumType: false } ? TypeSizes.UnboxedSize(type, 4) : 4;
+            var bytes = paired ? 8 : ArgumentSizeBytes(type);
             if (paired)
                 next = (next + 1) & ~1;
             var slot = next;
