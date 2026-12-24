@@ -55,7 +55,7 @@ public static class ContextToTypeSignature
     private static TypeSignature ResolveCycleFallback(TypeAnalysisContext context, HashSet<TypeAnalysisContext> activePath)
     {
         if (context is GenericInstanceTypeAnalysisContext genericInstance
-            && !ReferenceEquals(genericInstance.GenericType, context))
+            && !activePath.Contains(genericInstance.GenericType))
         {
             MC2IL.Core.Logging.Logger.WarnNewline(
                 $"Recursive generic type signature detected for {genericInstance.GenericType.DefaultFullName}; emitting the generic type definition without recursive arguments.",
