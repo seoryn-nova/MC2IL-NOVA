@@ -476,4 +476,64 @@ public class IlGeneratorTests
         Assert.That(generated.Any(instruction => instruction.OpCode == CilOpCodes.Stloc), Is.True);
         Assert.That(body.ComputeMaxStack(), Is.EqualTo(2));
     }
+    [Test]
+    public void UnrecoveredCallArgumentUsesTheResolvedParameterType()
+    {
+        var appContext = MC2ILApi.CurrentAppContext!;
+        var systemObject = appContext.SystemTypes.SystemObjectType;
+        var systemVoid = appContext.SystemTypes.SystemVoidType;
+        var systemUInt32 = appContext.SystemTypes.SystemUInt32Type;
+        var systemSingle = appContext.SystemTypes.SystemSingleType;
+
+        var callerContext = new InjectedMethodAnalysisContext(
+            systemObject,
+            "CallerWithMissingArgument",
+            systemVoid,
+            ReflectionMethodAttributes.Public | ReflectionMethodAttributes.Static,
+            []);
+
+        var targetContext = new InjectedMethodAnalysisContext(
+            systemObject,
+            "TargetWithUInt32Argument",
+            systemVoid,
+            ReflectionMethodAttributes.Public | ReflectionMethodAttributes.Static,
+            [systemUInt32]);
+
+        callerContext.ControlFlowGraph = new ISILControlFlowGraph(
+        [
+            new Instruction(0, OpCode.CallVoid, targetContext,
+                new UnrecoveredCallArgument(systemSingle)),
+            new Instruction(1, OpCode.Return),
+        ]);
+        callerContext.Locals = [];
+        callerContext.ParameterLocals = [];
+        callerContext.AnalysisWarnings = [];
+
+        var module = new ModuleDefinition("MissingCallArgument.dll",
+            new AssemblyReference("mscorlib", new Version(4, 0, 0, 0)));
+        var typeDef = new TypeDefinition("Tests", "MissingCallArgument",
+            TypeAttributes.Class | TypeAttributes.Public);
+        module.TopLevelTypes.Add(typeDef);
+
+        var callerMethodDef = new MethodDefinition("CallerWithMissingArgument",
+            MethodAttributes.Public | MethodAttributes.Static,
+            MethodSignature.CreateStatic(module.CorLibTypeFactory.Void));
+        typeDef.Methods.Add(callerMethodDef);
+
+        var targetMethodDef = new MethodDefinition("TargetWithUInt32Argument",
+            MethodAttributes.Public | MethodAttributes.Static,
+            MethodSignature.CreateStatic(module.CorLibTypeFactory.Void, [module.CorLibTypeFactory.UInt32]));
+        typeDef.Methods.Add(targetMethodDef);
+        targetContext.PutExtraData("AsmResolverMethod", targetMethodDef);
+
+        IlGenerator.GenerateIl(callerContext, callerMethodDef);
+
+        var il = callerMethodDef.CilMethodBody!.Instructions;
+        Assert.That(il.Any(instruction => instruction.OpCode == CilOpCodes.Ldc_I4_0
+                || instruction.OpCode == CilOpCodes.Ldc_I4),
+            Is.True, "an unresolved UInt32 argument must use an Int32 evaluation-stack value");
+        Assert.That(il.Any(instruction => instruction.OpCode == CilOpCodes.Ldc_R4),
+            Is.False, "the stale Single placeholder type must not override the resolved UInt32 call signature");
+    }
+
 }
