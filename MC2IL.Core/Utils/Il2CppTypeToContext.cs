@@ -48,10 +48,36 @@ public static class Il2CppTypeToContext
             ret = context.ResolveContextForGenericParameter(genericParameter)
                   ?? throw new($"Could not resolve generic parameter {genericParameter.Name} (type tag 0x{(uint)type.Type:X2})");
         }
+        else if (type.Type == Il2CppTypeEnum.IL2CPP_TYPE_FNPTR)
+        {
+            // Diagnostic only: FFNOVA 1.62.2 repeatedly reports the same FNPTR
+            // datapoint. Validate it as a bounded XOR-encoded type-table index
+            // before considering any future signature decoding. Never dereference
+            // the raw value as a native pointer here.
+            var rawDatapoint = type.Datapoint;
+            var decodedIndex = rawDatapoint ^ (uint)Il2CppRegistrationIndexObfuscation.XorKey;
+            if (context.Binary.PointerSizeBytes == 4
+                && context.MetadataVersion == 24.1f
+                && decodedIndex < (ulong)context.Binary.NumTypes)
+            {
+                var indexedType = context.Binary.AllTypes[(int)decodedIndex];
+                MC2IL.Core.Logging.Logger.WarnNewline(
+                    $"FNPTR bounded-index probe: raw=0x{rawDatapoint:X}, xor-index={decodedIndex}, table-type={indexedType.Type}, table-name={indexedType}",
+                    nameof(Il2CppTypeToContext));
+            }
+            else
+            {
+                MC2IL.Core.Logging.Logger.WarnNewline(
+                    $"FNPTR bounded-index probe: raw=0x{rawDatapoint:X}, xor-index=0x{decodedIndex:X} is outside the loaded type table (count={context.Binary.NumTypes}).",
+                    nameof(Il2CppTypeToContext));
+            }
+
+            // Preserve the current fallback until the function-pointer signature layout is proven.
+            ret = context.SystemTypes.SystemObjectType;
+        }
         else
         {
-            // Preserve analysis progress when a title emits a type tag that this
-            // MC2IL version does not model (observed in FFNOVA 1.62.2 as 0x17).
+            // Preserve analysis progress when a title emits a type tag that this MC2IL version does not model (observed in FFNOVA 1.62.2 as 0x17)..62.2 as 0x17).
             // System.Object is the least-specific valid managed fallback; keep a
             // warning with the raw tag and datapoint so the original can be
             // reverse-engineered without aborting the complete assembly scan.
