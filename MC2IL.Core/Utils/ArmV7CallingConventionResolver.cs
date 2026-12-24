@@ -124,7 +124,8 @@ internal sealed class ArmV7CallingConventionResolver : BaseCallingConventionReso
         {
             "System.Boolean" or "System.Byte" or "System.SByte" => 1,
             "System.Char" or "System.Int16" or "System.UInt16" => 2,
-            "System.Int32" or "System.UInt32" or "System.Single" => 4,
+            "System.Int32" or "System.UInt32" or "System.Single"
+                or "System.IntPtr" or "System.UIntPtr" => 4,
             "System.Int64" or "System.UInt64" or "System.Double" => 8,
             _ => 0
         };
@@ -158,8 +159,11 @@ internal sealed class ArmV7CallingConventionResolver : BaseCallingConventionReso
             return false;
 
         var definition = caller.ControlFlowGraph?.Instructions
-            .FirstOrDefault(instruction => ReferenceEquals(instruction.Destination, local));
-        var initialized = definition != null;
+            .FirstOrDefault(instruction => instruction.Destination is LocalVariable destination
+                && (ReferenceEquals(destination, local)
+                    || destination.Register.Number == local.Register.Number
+                    && destination.Register.Version == local.Register.Version));
+        var initialized = definition != null || local.Register.Version >= 0;
         if (definition?.OpCode == OpCode.Phi)
         {
             for (var i = 1; i < definition.Operands.Count && initialized; i++)
