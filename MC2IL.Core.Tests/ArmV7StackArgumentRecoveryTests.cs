@@ -33,7 +33,7 @@ public class ArmV7StackArgumentRecoveryTests
             types.SystemVoidType,
             MethodAttributes.Public | MethodAttributes.Static,
             [types.SystemInt32Type, types.SystemInt32Type, types.SystemInt32Type,
-             types.SystemInt32Type, types.SystemInt32Type, types.SystemInt32Type]);
+             types.SystemInt32Type, types.SystemSingleType, types.SystemInt32Type]);
         app.MethodsByAddress[0x2000] = [target];
 
         var caller = new InjectedMethodAnalysisContext(
