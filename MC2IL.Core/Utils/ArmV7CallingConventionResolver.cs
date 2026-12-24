@@ -20,9 +20,8 @@ internal sealed class ArmV7CallingConventionResolver : BaseCallingConventionReso
     public override IOperand[] ResolveForManaged(MethodAnalysisContext ctx) => Resolve(ctx, incoming: true);
     internal IOperand[] ResolveForCall(MethodAnalysisContext ctx) => Resolve(ctx, incoming: false);
 
-    // The caller-aware path is used before StackAnalyzer for unique direct calls.
-    // At that point outgoing stack arguments are still StackOffset operands, so
-    // keep those real locations instead of replacing them with typed defaults.
+    // The caller-aware path is used both before StackAnalyzer (known direct calls)
+    // and after SSA (calls resolved through MethodInfo or virtual dispatch).
     public override void RemapRawArguments(Instruction call, MethodAnalysisContext resolved, MethodAnalysisContext caller)
     {
         if (!HasRawArgumentLayout(call, resolved.AppContext))
@@ -32,29 +31,27 @@ internal sealed class ArmV7CallingConventionResolver : BaseCallingConventionReso
         }
 
         var argBase = call.OpCode == OpCode.CallVoid ? 1 : 2;
-        // Late virtual/ambiguous calls have already passed SSA and LocalVariables.
-        // A new StackOffset would no longer be tied to the value stored at this call
-        // site, so preserve the existing diagnostic fallback for those calls.
-        if (call.Operands.Skip(argBase).Take(CoreRegisters.Length).Any(operand => operand is not Register))
-        {
-            base.RemapRawArguments(call, resolved, caller);
-            return;
-        }
-
+        var beforeStackAnalysis = call.Operands.Skip(argBase).Take(CoreRegisters.Length)
+            .All(operand => operand is Register);
         var managedArgumentCount = (resolved.IsStatic ? 0 : 1) + resolved.Parameters.Count;
         var nativeArguments = ResolveForCall(resolved);
-        // ResolveForCall appends the hidden MethodInfo* after all managed arguments.
         if (nativeArguments.Length != managedArgumentCount + 1)
-            return;
+            return; // ResolveForCall's final entry is the hidden MethodInfo*.
+
+        var managedTypes = new List<TypeAnalysisContext?>(managedArgumentCount);
+        if (!resolved.IsStatic)
+            managedTypes.Add(resolved.DeclaringType);
+        managedTypes.AddRange(resolved.Parameters.Select(parameter => (TypeAnalysisContext?)parameter.ParameterType));
 
         var originalOperands = call.Operands.ToArray();
         var operands = new List<IOperand>(argBase + managedArgumentCount);
         for (var i = 0; i < argBase; i++)
             operands.Add(originalOperands[i]);
 
-        foreach (var nativeArgument in nativeArguments.Take(managedArgumentCount))
+        for (var i = 0; i < managedArgumentCount; i++)
         {
-            switch (nativeArgument)
+            var expectedType = managedTypes[i];
+            switch (nativeArguments[i])
             {
                 case Register register:
                 {
@@ -65,14 +62,69 @@ internal sealed class ArmV7CallingConventionResolver : BaseCallingConventionReso
                     break;
                 }
                 case StackOffset stackOffset:
-                    operands.Add(stackOffset);
+                {
+                    if (!IsSingleWordArgument(expectedType))
+                    {
+                        operands.Add(new UnrecoveredCallArgument(expectedType!));
+                        break;
+                    }
+
+                    if (beforeStackAnalysis)
+                    {
+                        operands.Add(stackOffset);
+                        break;
+                    }
+
+                    if (call.CapturedStackArgumentOperandIndices.TryGetValue(stackOffset.Offset, out var operandIndex)
+                        && operandIndex >= 0 && operandIndex < originalOperands.Length
+                        && IsDefinitelyInitialized(originalOperands[operandIndex], caller, []))
+                    {
+                        operands.Add(originalOperands[operandIndex]);
+                    }
+                    else
+                    {
+                        operands.Add(new UnrecoveredCallArgument(expectedType!));
+                    }
                     break;
+                }
                 default:
                     return;
             }
         }
 
         call.SetOperands(operands);
+        call.CapturedStackArgumentOperandIndices.Clear();
+    }
+
+    private static bool IsSingleWordArgument(TypeAnalysisContext? type)
+    {
+        if (type == null || type.FullName is "System.Double" or "System.Int64" or "System.UInt64")
+            return false;
+
+        return !type.IsValueType || type.IsEnumType || TypeSizes.UnboxedSize(type, 4) <= 4;
+    }
+
+    private static bool IsDefinitelyInitialized(IOperand operand, MethodAnalysisContext caller, HashSet<LocalVariable> visiting)
+    {
+        if (operand is not LocalVariable local)
+            return operand is Immediate or FloatLiteral or DoubleLiteral or StringLiteral or TypeAnalysisContext;
+
+        if (caller.ParameterLocals.Contains(local))
+            return true;
+
+        if (!visiting.Add(local))
+            return false;
+
+        var definition = caller.ControlFlowGraph?.Instructions
+            .FirstOrDefault(instruction => ReferenceEquals(instruction.Destination, local));
+        if (definition == null)
+            return false;
+
+        if (definition.OpCode != OpCode.Phi)
+            return true;
+
+        return definition.Operands.Skip(1)
+            .All(source => IsDefinitelyInitialized(source, caller, visiting));
     }
 
     private IOperand[] Resolve(MethodAnalysisContext ctx, bool incoming)
