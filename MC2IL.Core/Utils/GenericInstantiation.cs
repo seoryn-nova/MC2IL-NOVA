@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 using System.Linq;
 using MC2IL.Core.Model.Contexts;
 using LibMC2IL.BinaryStructures;
@@ -8,7 +9,7 @@ namespace MC2IL.Core.Utils;
 internal static class GenericInstantiation
 {
     public static TypeAnalysisContext Instantiate(TypeAnalysisContext type, IReadOnlyList<TypeAnalysisContext> genericTypeParameters, IReadOnlyList<TypeAnalysisContext> genericMethodParameters)
-        => Instantiate(type, genericTypeParameters, genericMethodParameters, new HashSet<TypeAnalysisContext>(ReferenceEqualityComparer.Instance));
+        => Instantiate(type, genericTypeParameters, genericMethodParameters, new HashSet<TypeAnalysisContext>(TypeAnalysisContextReferenceComparer.Instance));
 
     private static TypeAnalysisContext Instantiate(
         TypeAnalysisContext type,
@@ -125,7 +126,7 @@ internal static class GenericInstantiation
     }
 
     public static bool HasAnyGenericParameters(this TypeAnalysisContext type)
-        => HasAnyGenericParameters(type, new HashSet<TypeAnalysisContext>(ReferenceEqualityComparer.Instance));
+        => HasAnyGenericParameters(type, new HashSet<TypeAnalysisContext>(TypeAnalysisContextReferenceComparer.Instance));
 
     private static bool HasAnyGenericParameters(TypeAnalysisContext type, HashSet<TypeAnalysisContext> activePath)
     {
@@ -155,5 +156,15 @@ internal static class GenericInstantiation
         {
             activePath.Remove(type);
         }
+
+    
+    private sealed class TypeAnalysisContextReferenceComparer : IEqualityComparer<TypeAnalysisContext>
+    {
+        internal static readonly TypeAnalysisContextReferenceComparer Instance = new();
+
+        public bool Equals(TypeAnalysisContext? x, TypeAnalysisContext? y) => ReferenceEquals(x, y);
+
+        public int GetHashCode(TypeAnalysisContext obj) => RuntimeHelpers.GetHashCode(obj);
+    }
     }
 }
