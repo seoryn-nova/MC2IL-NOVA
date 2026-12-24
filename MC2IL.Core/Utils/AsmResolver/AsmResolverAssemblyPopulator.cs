@@ -548,6 +548,11 @@ public static class AsmResolverAssemblyPopulator
     {
         List<(PropertyDefinition InterfaceProperty, TypeSignature InterfaceType, MethodDefinition Method)>? getMethodsToCreate = null;
         List<(PropertyDefinition InterfaceProperty, TypeSignature InterfaceType, MethodDefinition Method)>? setMethodsToCreate = null;
+        // A single MethodDefinition can only carry one property semantic
+        // association in AsmResolver. Some stripped IL2CPP interface maps
+        // repeat an explicit implementation across inherited interfaces;
+        // keep the first valid property association and skip duplicate methods.
+        var assignedPropertyMethods = new HashSet<MethodDefinition>();
 
         foreach (var methodContext in typeContext.Methods)
         {
@@ -604,9 +609,28 @@ public static class AsmResolverAssemblyPopulator
                 var propertySignature = getMethod.IsStatic
                     ? PropertySignature.CreateStatic(getMethod.Signature!.ReturnType, getMethod.Signature.ParameterTypes)
                     : PropertySignature.CreateInstance(getMethod.Signature!.ReturnType, getMethod.Signature.ParameterTypes);
+                if (!assignedPropertyMethods.Add(getMethod))
+                {
+                    MC2IL.Core.Logging.Logger.WarnNewline(
+                        $"Skipping duplicate explicit interface property getter {getMethod.FullName} on {type.FullName}.",
+                        nameof(AsmResolverAssemblyPopulator));
+                    continue;
+                }
+                if (setMethod is not null)
+                    assignedPropertyMethods.Add(setMethod);
+
                 var property = new PropertyDefinition(name, interfaceProperty.Attributes, propertySignature);
-                type.Properties.Add(property);
-                property.SetSemanticMethods(getMethod, setMethod);
+                try
+                {
+                    property.SetSemanticMethods(getMethod, setMethod);
+                    type.Properties.Add(property);
+                }
+                catch (ArgumentException e)
+                {
+                    MC2IL.Core.Logging.Logger.WarnNewline(
+                        $"Skipping conflicting explicit interface property {name} on {type.FullName}: {e.Message}",
+                        nameof(AsmResolverAssemblyPopulator));
+                }
             }
         }
         if (setMethodsToCreate is not null)
@@ -622,9 +646,26 @@ public static class AsmResolverAssemblyPopulator
                 var propertySignature = setMethod.IsStatic
                     ? PropertySignature.CreateStatic(setMethod.Signature!.ParameterTypes[^1], setMethod.Signature.ParameterTypes.Take(setMethod.Signature.ParameterTypes.Count - 1))
                     : PropertySignature.CreateInstance(setMethod.Signature!.ParameterTypes[^1], setMethod.Signature.ParameterTypes.Take(setMethod.Signature.ParameterTypes.Count - 1));
+                if (!assignedPropertyMethods.Add(setMethod))
+                {
+                    MC2IL.Core.Logging.Logger.WarnNewline(
+                        $"Skipping duplicate explicit interface property setter {setMethod.FullName} on {type.FullName}.",
+                        nameof(AsmResolverAssemblyPopulator));
+                    continue;
+                }
+
                 var property = new PropertyDefinition(name, interfaceProperty.Attributes, propertySignature);
-                type.Properties.Add(property);
-                property.SetSemanticMethods(null, setMethod);
+                try
+                {
+                    property.SetSemanticMethods(null, setMethod);
+                    type.Properties.Add(property);
+                }
+                catch (ArgumentException e)
+                {
+                    MC2IL.Core.Logging.Logger.WarnNewline(
+                        $"Skipping conflicting explicit interface property {name} on {type.FullName}: {e.Message}",
+                        nameof(AsmResolverAssemblyPopulator));
+                }
             }
         }
     }
