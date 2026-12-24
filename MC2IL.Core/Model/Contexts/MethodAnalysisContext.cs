@@ -396,7 +396,10 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
 
         ControlFlowGraph = new ISILControlFlowGraph(ConvertedIsil);
 
-        // Indirect jumps/calls should probably be resolved here before stack analysis
+        // Resolve uniquely addressed ARMv7 managed calls while outgoing stack arguments
+        // are still StackOffset operands. StackAnalyzer will normalize them into the
+        // corresponding SSA locals at each call site.
+        MetadataResolver.ResolveDirectCallsBeforeStackAnalysis(this);
 
         StackAnalyzer.Analyze(this);
         Arm64StackValueRecovery.Run(this);
