@@ -71,7 +71,11 @@ public sealed class LibMC2ILReflectionCache
             var rawTagCounts = new Dictionary<byte, int>();
             var attributeCounts = new Dictionary<(ushort Attrs, byte HighByte), int>();
             var suspiciousSamples = new List<string>();
+            var exactXorFingerprintTagCounts = new Dictionary<byte, int>();
+            var byrefXorFingerprintTagCounts = new Dictionary<byte, int>();
             var exactXorFingerprintCount = 0;
+            var byrefXorFingerprintCount = 0;
+            var encodedDatapointCount = 0;
             var validTagChanges = 0;
             var typedByRefCount = 0;
 
@@ -95,16 +99,32 @@ public sealed class LibMC2ILReflectionCache
                 if (attrs == 0x1F1F && highByte == 0x1F)
                 {
                     exactXorFingerprintCount++;
-                    if (suspiciousSamples.Count < 16)
-                        suspiciousSamples.Add($"index={i} rawBits=0x{rawBits:X8} rawTag={(Il2CppTypeEnum)rawTag} decodedBits=0x{candidateBits:X8} decodedTag={(Il2CppTypeEnum)candidateTag} datapoint=0x{type.Datapoint:X}");
+                    exactXorFingerprintTagCounts[rawTag] = exactXorFingerprintTagCounts.TryGetValue(rawTag, out var count) ? count + 1 : 1;
+                    if (suspiciousSamples.Count < 32)
+                        suspiciousSamples.Add($"index={i} rawBits=0x{rawBits:X8} rawTag={(Il2CppTypeEnum)rawTag} decodedTag={(Il2CppTypeEnum)candidateTag} datapoint=0x{type.Datapoint:X}");
                 }
+
+                if (attrs == 0x1F1F && highByte == 0x5F)
+                {
+                    byrefXorFingerprintCount++;
+                    byrefXorFingerprintTagCounts[rawTag] = byrefXorFingerprintTagCounts.TryGetValue(rawTag, out var count) ? count + 1 : 1;
+                }
+
+                if ((type.Datapoint & 0xFFFFFF00UL) == 0x1F1F1F00UL)
+                    encodedDatapointCount++;
 
                 if (rawTag != candidateTag && Enum.IsDefined(typeof(Il2CppTypeEnum), (Il2CppTypeEnum)candidateTag))
                     validTagChanges++;
             }
 
             LibLogger.InfoNewline(
-                $"[FFNOVA_TYPEBIT_AUDIT] count={context.Binary.AllTypes.Length} typedByRefRaw={typedByRefCount} exactXorFingerprint={exactXorFingerprintCount} validXorTagChanges={validTagChanges}");
+                $"[FFNOVA_TYPEBIT_AUDIT] count={context.Binary.AllTypes.Length} typedByRefRaw={typedByRefCount} exactXorFingerprint={exactXorFingerprintCount} byrefXorFingerprint={byrefXorFingerprintCount} encodedDatapoints={encodedDatapointCount} validXorTagChanges={validTagChanges}");
+
+            foreach (var entry in exactXorFingerprintTagCounts.OrderByDescending(p => p.Value))
+                LibLogger.InfoNewline($"[FFNOVA_TYPEBIT_AUDIT] exactFingerprint rawTag={(Il2CppTypeEnum)entry.Key} (0x{entry.Key:X2}) count={entry.Value}");
+
+            foreach (var entry in byrefXorFingerprintTagCounts.OrderByDescending(p => p.Value))
+                LibLogger.InfoNewline($"[FFNOVA_TYPEBIT_AUDIT] byrefFingerprint rawTag={(Il2CppTypeEnum)entry.Key} (0x{entry.Key:X2}) count={entry.Value}");
 
             foreach (var entry in rawTagCounts.OrderByDescending(p => p.Value).Take(24))
                 LibLogger.InfoNewline($"[FFNOVA_TYPEBIT_AUDIT] rawTag={(Il2CppTypeEnum)entry.Key} (0x{entry.Key:X2}) count={entry.Value}");
