@@ -135,6 +135,35 @@ public class ArmV7StackArgumentRecoveryTests
     }
 
     [Test]
+    public void Int64PassedInRegisterPairIsNotMisreadAsOneRegister()
+    {
+        var app = CreateAppContext();
+        var types = app.SystemTypes;
+        var target = new InjectedMethodAnalysisContext(
+            types.SystemObjectType,
+            "IntThenLong",
+            types.SystemVoidType,
+            MethodAttributes.Public | MethodAttributes.Static,
+            [types.SystemInt32Type, types.SystemInt64Type]);
+
+        var caller = new InjectedMethodAnalysisContext(
+            types.SystemObjectType, "Caller", types.SystemVoidType,
+            MethodAttributes.Public | MethodAttributes.Static, []);
+        var call = new Instruction(0, OpCode.CallVoid, new Immediate(0x2000),
+            R("r0"), R("r1"), R("r2"), R("r3"));
+        app.MethodsByAddress[0x2000] = [target];
+        caller.ControlFlowGraph = new ISILControlFlowGraph([call, new Instruction(1, OpCode.Return)]);
+
+        MetadataResolver.ResolveDirectCallsBeforeStackAnalysis(caller);
+
+        Assert.That(call.Operands.Count, Is.EqualTo(3));
+        Assert.That(call.Operands[1], Is.EqualTo(R("r0")));
+        Assert.That(call.Operands[2], Is.TypeOf<UnrecoveredCallArgument>());
+        Assert.That(((UnrecoveredCallArgument)call.Operands[2]).ExpectedType.FullName,
+            Is.EqualTo("System.Int64"));
+    }
+
+    [Test]
     public void StackArgumentPlacementRespectsAapcsEvenSlotAlignmentAfterInt64()
     {
         var app = CreateAppContext();
