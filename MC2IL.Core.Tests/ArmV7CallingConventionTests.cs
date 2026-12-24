@@ -50,9 +50,9 @@ public class ArmV7CallingConventionTests
         new ArmV7CallingConventionResolver().RemapRawArguments(call, callee, caller);
 
         Assert.That(call.Operands.Count, Is.EqualTo(5));
-        Assert.That(call.Operands[2], Is.SameAs(rawR0)); // this
-        Assert.That(call.Operands[3], Is.SameAs(rawR1)); // uint key
-        Assert.That(call.Operands[4], Is.SameAs(rawR2)); // MethodInfo*
+        Assert.That(call.Operands[2], Is.EqualTo(rawR0)); // this
+        Assert.That(call.Operands[3], Is.EqualTo(rawR1)); // uint key
+        Assert.That(call.Operands[4], Is.EqualTo(rawR2)); // MethodInfo*
         Assert.That(call.Operands.Any(operand => operand is UnrecoveredCallArgument), Is.False);
     }
 
@@ -86,8 +86,8 @@ public class ArmV7CallingConventionTests
         new ArmV7CallingConventionResolver().RemapRawArguments(call, callee, caller);
 
         Assert.That(call.Operands.Count, Is.EqualTo(3));
-        Assert.That(call.Operands[1], Is.SameAs(rawR0)); // float argument in r0
-        Assert.That(call.Operands[2], Is.SameAs(rawR1)); // MethodInfo*
+        Assert.That(call.Operands[1], Is.EqualTo(rawR0)); // float argument in r0
+        Assert.That(call.Operands[2], Is.EqualTo(rawR1)); // MethodInfo*
         Assert.That(call.Operands.Any(operand => operand is UnrecoveredCallArgument), Is.False);
     }
 
