@@ -114,7 +114,7 @@ public static class LibMC2ILUtils
             }
             case Il2CppTypeEnum.IL2CPP_TYPE_GENERICINST:
             {
-                var genericClass = binary.ReadReadableAtVirtualAddress<Il2CppGenericClass>(type.Data.GenericClass);
+                var genericClass = binary.GetGenericClassFromPointerOrEncodedIndex(type.Data.GenericClass);
                 var typeDef = genericClass.TypeDefinition;
                 ret = typeDef.Name!;
                 var genericInst = genericClass.Context.ClassInst!;
@@ -125,13 +125,13 @@ public static class LibMC2ILUtils
             case Il2CppTypeEnum.IL2CPP_TYPE_VAR:
             case Il2CppTypeEnum.IL2CPP_TYPE_MVAR:
             {
-                var param = metadata.GetGenericParameterFromIndex(type.Data.GenericParameterIndex);
+                var param = type.GetGenericParameterDef();
                 ret = metadata.GetStringFromIndex(param.nameIndex);
                 break;
             }
             case Il2CppTypeEnum.IL2CPP_TYPE_ARRAY:
             {
-                var arrayType = binary.ReadReadableAtVirtualAddress<Il2CppArrayType>(type.Data.Array);
+                var arrayType = binary.GetArrayTypeFromPointerOrEncodedIndex(type.Data.Array);
                 var oriType = arrayType.ElementType;
                 ret = $"{GetTypeName(context, oriType)}[{new string(',', arrayType.rank - 1)}]";
                 break;
@@ -287,7 +287,7 @@ public static class LibMC2ILUtils
             case Il2CppTypeEnum.IL2CPP_TYPE_GENERICINST:
             {
                 //Generic type
-                var genericClass = binary.ReadReadableAtVirtualAddress<Il2CppGenericClass>(forWhat.Data.GenericClass);
+                var genericClass = binary.GetGenericClassFromPointerOrEncodedIndex(forWhat.Data.GenericClass);
 
                 //CHANGED IN v27: typeDefinitionIndex is a ptr to the type in the file.
                 var typeDefinition = genericClass.TypeDefinition;
@@ -309,7 +309,7 @@ public static class LibMC2ILUtils
             case Il2CppTypeEnum.IL2CPP_TYPE_VAR:
             case Il2CppTypeEnum.IL2CPP_TYPE_MVAR:
             {
-                var param = metadata.GetGenericParameterFromIndex(forWhat.Data.GenericParameterIndex);
+                var param = forWhat.GetGenericParameterDef();
                 var genericName = metadata.GetStringFromIndex(param.nameIndex);
 
                 return new(context)
@@ -338,7 +338,7 @@ public static class LibMC2ILUtils
             }
             case Il2CppTypeEnum.IL2CPP_TYPE_ARRAY:
             {
-                var arrayType = binary.ReadReadableAtVirtualAddress<Il2CppArrayType>(forWhat.Data.Array);
+                var arrayType = binary.GetArrayTypeFromPointerOrEncodedIndex(forWhat.Data.Array);
                 var oriType = arrayType.ElementType;
                 return new(context)
                 {
