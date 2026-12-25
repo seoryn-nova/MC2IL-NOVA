@@ -57,26 +57,50 @@ public static class MetadataInitGuardRemover
         // has_cctor lives in bit 1 of byte 0xBF and cctor_finished is at 0x70.
         // Metadata 24.5 uses the later offsets 0xBB / 0x74. Keep these layouts separate.
         if (armV7Unity2018Layout)
-            RemoveArmV7CctorGuards(cfg, hasCctorFlagOffset: 0xBF, cctorFinishedOffset: 0x70);
+            RemoveArmV7CctorGuards(method, hasCctorFlagOffset: 0xBF, cctorFinishedOffset: 0x70);
         if (armV7ClassLayout245)
-            RemoveArmV7CctorGuards(cfg, hasCctorFlagOffset: 0xBB, cctorFinishedOffset: 0x74);
+            RemoveArmV7CctorGuards(method, hasCctorFlagOffset: 0xBB, cctorFinishedOffset: 0x74);
         Run(cfg, flagOffsets, keepBareCalls: supportsClassReloads || armV7Unity2018Layout || armV7ClassLayout245, dominance: method.DominatorInfo,
             allowStaticFieldReloads: supportsClassReloads && !method.AppContext.Binary.is32Bit);
     }
 
     internal static void RemoveArmV7CctorGuards(
-        ISILControlFlowGraph cfg, long hasCctorFlagOffset, long cctorFinishedOffset)
+        MethodAnalysisContext method, long hasCctorFlagOffset, long cctorFinishedOffset)
     {
+        var cfg = method.ControlFlowGraph!;
         const int hasCctorMask = 2;
         var definitions = new Dictionary<LocalVariable, Instruction>();
         foreach (var instruction in cfg.Instructions)
             if (instruction.Destination is LocalVariable local)
                 definitions[local] = instruction;
 
+        var traceTarget = method.Name == "InitDefaultCSSettingFromConfig"
+            && method.DeclaringType?.FullName == "COW.UIModelCustomRoom";
+        if (traceTarget)
+        {
+            Console.WriteLine($"[ARMV7_CCTOR_TRACE] begin method={method.FullName}; metadata={method.AppContext.MetadataVersion}; hasCctorOffset=0x{hasCctorFlagOffset:X}; finishedOffset=0x{cctorFinishedOffset:X}; blocks={cfg.Blocks.Count}; instructions={cfg.Instructions.Count}");
+            foreach (var block in cfg.Blocks)
+            {
+                var relevant = block.Instructions.Any(instruction =>
+                    instruction.OpCode == OpCode.ConditionalJump
+                    || instruction.Operands.OfType<MemoryOperand>().Any(memory =>
+                        memory.Addend == hasCctorFlagOffset || memory.Addend == cctorFinishedOffset)
+                    || instruction.Operands.OfType<StringLiteral>().Any(literal =>
+                        literal.Value.Contains("class_init", StringComparison.OrdinalIgnoreCase))
+                    || instruction.Operands.OfType<MethodAnalysisContext>().Any(target =>
+                        target.Name.Contains("class_init", StringComparison.OrdinalIgnoreCase)));
+                if (!relevant)
+                    continue;
+                Console.WriteLine($"[ARMV7_CCTOR_TRACE] block={block.ID}; predecessors={string.Join(",", block.Predecessors.Select(x => x.ID))}; successors={string.Join(",", block.Successors.Select(x => x.ID))}");
+                foreach (var instruction in block.Instructions)
+                    Console.WriteLine($"[ARMV7_CCTOR_TRACE]   {instruction}");
+            }
+        }
+
         var discardedLoads = new HashSet<Instruction>();
         foreach (var guard in cfg.Blocks.ToArray())
         {
-            // ARMv7 24.5 calls ClassInit only when has_cctor is set and cctor_finished is zero.
+            // ARMv7 24.1/24.5 calls ClassInit only when has_cctor is set and cctor_finished is zero.
             if (guard.Successors.Count != 2 || guard.Instructions.LastOrDefault() is not
                     { OpCode: OpCode.ConditionalJump, Operands: [Block merge, LocalVariable condition] }
                 || !guard.Successors.Contains(merge)
