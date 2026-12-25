@@ -615,6 +615,9 @@ public abstract class Il2CppBinary(Stream input) : ClassReadingBinaryReader(inpu
         throw new KeyNotFoundException($"Il2CppType pointer/index 0x{pointer:X} was not found in the loaded type table.");
     }
 
+    internal static int DecodeFfnovaArmV7FieldOffset24_1(int encodedOffset)
+        => encodedOffset < 0 ? encodedOffset : unchecked(encodedOffset ^ Il2CppRegistrationIndexObfuscation.XorKey);
+
     public int GetFieldOffsetFromIndex(Il2CppVariableWidthIndex<Il2CppTypeDefinition> typeIndex, int fieldIndexInType, Il2CppVariableWidthIndex<Il2CppFieldDefinition> fieldIndex, bool isValueType, bool isStatic)
     {
         try
@@ -642,6 +645,12 @@ public abstract class Il2CppBinary(Stream input) : ClassReadingBinaryReader(inpu
             {
                 offset = (int)_fieldOffsets[fieldIndex.Value];
             }
+
+            // FFNOVA's Unity 2018.4.11f1 ARMv7 / metadata 24.1 image stores
+            // every field offset XOR-encoded with the same key used by its
+            // registration indices. Preserve the -1 unavailable sentinel.
+            if (is32Bit && MetadataVersion == 24.1f && offset >= 0)
+                offset = DecodeFfnovaArmV7FieldOffset24_1(offset);
 
             if (offset > 0)
             {
