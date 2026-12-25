@@ -66,16 +66,19 @@ public static class MetadataInitGuardRemover
 
     internal static void RemoveArmV7CctorGuards(
         ISILControlFlowGraph cfg, long hasCctorFlagOffset, long cctorFinishedOffset)
-        => RemoveArmV7CctorGuardsCore(cfg, hasCctorFlagOffset, cctorFinishedOffset, traceTarget: false);
+        => RemoveArmV7CctorGuardsCore(cfg, hasCctorFlagOffset, cctorFinishedOffset, traceTarget: false,
+            metadataVersion: float.NaN);
 
     private static void RemoveArmV7CctorGuards(
         MethodAnalysisContext method, long hasCctorFlagOffset, long cctorFinishedOffset)
         => RemoveArmV7CctorGuardsCore(method.ControlFlowGraph!, hasCctorFlagOffset, cctorFinishedOffset,
             traceTarget: method.Name == "InitDefaultCSSettingFromConfig"
-                && method.DeclaringType?.FullName == "COW.UIModelCustomRoom");
+                && method.DeclaringType?.FullName == "COW.UIModelCustomRoom",
+            metadataVersion: method.AppContext.MetadataVersion);
 
     private static void RemoveArmV7CctorGuardsCore(
-        ISILControlFlowGraph cfg, long hasCctorFlagOffset, long cctorFinishedOffset, bool traceTarget)
+        ISILControlFlowGraph cfg, long hasCctorFlagOffset, long cctorFinishedOffset,
+        bool traceTarget, float metadataVersion)
     {
         const int hasCctorMask = 2;
         var definitions = new Dictionary<LocalVariable, Instruction>();
@@ -85,7 +88,7 @@ public static class MetadataInitGuardRemover
 
         if (traceTarget)
         {
-            Console.WriteLine($"[ARMV7_CCTOR_TRACE] begin method={method.FullName}; metadata={method.AppContext.MetadataVersion}; hasCctorOffset=0x{hasCctorFlagOffset:X}; finishedOffset=0x{cctorFinishedOffset:X}; blocks={cfg.Blocks.Count}; instructions={cfg.Instructions.Count}");
+            Console.WriteLine($"[ARMV7_CCTOR_TRACE] begin method=InitDefaultCSSettingFromConfig; metadata={metadataVersion}; hasCctorOffset=0x{hasCctorFlagOffset:X}; finishedOffset=0x{cctorFinishedOffset:X}; blocks={cfg.Blocks.Count}; instructions={cfg.Instructions.Count}");
             foreach (var block in cfg.Blocks)
             {
                 var relevant = block.Instructions.Any(instruction =>
