@@ -95,6 +95,26 @@ public class RegistrationIndexObfuscationTests
     }
 
     [Fact]
+    public void DecodesFfnovaArmV7Metadata241FieldOffsets()
+    {
+        Assert.Equal(0x44, LibMC2IL.Il2CppBinary.DecodeFfnovaArmV7FieldOffset24_1(0x1F1F1F5B));
+        Assert.Equal(0x20, LibMC2IL.Il2CppBinary.DecodeFfnovaArmV7FieldOffset24_1(0x1F1F1F3F));
+        Assert.Equal(0x0C, LibMC2IL.Il2CppBinary.DecodeFfnovaArmV7FieldOffset24_1(0x1F1F1F13));
+    }
+
+    [Fact]
+    public void DecodesFfnovaArmV7StaticFieldOffsetToZero()
+    {
+        Assert.Equal(0, LibMC2IL.Il2CppBinary.DecodeFfnovaArmV7FieldOffset24_1(0x1F1F1F1F));
+    }
+
+    [Fact]
+    public void PreservesUnavailableFieldOffsetSentinel()
+    {
+        Assert.Equal(-1, LibMC2IL.Il2CppBinary.DecodeFfnovaArmV7FieldOffset24_1(-1));
+    }
+
+    [Fact]
     public void DoesNotInventRepairForUnrecognizedValue()
     {
         const int raw = int.MinValue;
