@@ -194,6 +194,11 @@ public static class MetadataResolver
         var instructions = method.ControlFlowGraph!.Instructions;
         var delegateMethodPointerLocals = new HashSet<LocalVariable>();
         var stringArgumentLocals = FindStringArgumentLocals(instructions);
+        // Unity 2018.4 / metadata 24.1 ARMv7 may load a pointer to a read-only
+        // table of XOR-encoded Type indices, then dereference that table in a
+        // second Move. Track only tables whose first four entries independently
+        // resolve to real class/value types in the loaded Il2CppType registry.
+        var ffnovaTypeTableBases = FindFfnovaEncodedTypeTableBases(method, instructions);
 
         foreach (var instruction in instructions)
         {
@@ -222,6 +227,18 @@ public static class MetadataResolver
                     continue;
 
                 var operand = instruction.Operands[i];
+
+                // Resolve the second dereference of a validated FFNOVA Type-index
+                // table. The table pointer itself is not an Il2CppClass/Il2CppType
+                // record; each 32-bit element is an XOR-encoded Type registry index.
+                if (isLocalMoveSource
+                    && TryResolveFfnovaEncodedTypeTableElement(method, operand, ffnovaTypeTableBases,
+                        out var tableElementType))
+                {
+                    instruction.SetOperand(i, tableElementType);
+                    continue;
+                }
+
                 var address = operand switch
                 {
                     MemoryOperand { Base: null, Index: null, Scale: 0 } memory => (ulong)memory.Addend,
@@ -600,6 +617,160 @@ public static class MetadataResolver
         bool IsReadablePointer(ulong address) => address % (ulong)binary.PointerSizeBytes == 0
             && binary.TryMapVirtualAddressToRaw(address, out var raw)
             && raw >= 0 && raw <= binary.RawLength - binary.PointerSizeBytes;
+    }
+
+    private static Dictionary<LocalVariable, ulong> FindFfnovaEncodedTypeTableBases(
+        MethodAnalysisContext method, List<Instruction> instructions)
+    {
+        var bases = new Dictionary<LocalVariable, ulong>();
+        var app = method.AppContext;
+        var binary = app.Binary;
+        if (!binary.is32Bit || app.MetadataVersion != 24.1f)
+            return bases;
+
+        foreach (var instruction in instructions)
+        {
+            if (instruction is not
+                {
+                    OpCode: OpCode.Move,
+                    Operands: [LocalVariable destination,
+                        MemoryOperand { Base: null, Index: null, Scale: 0, Addend: > 0 } slot]
+                })
+                continue;
+
+            var slotAddress = unchecked((ulong)slot.Addend);
+            if (!binary.TryMapVirtualAddressToRaw(slotAddress, out var slotRaw)
+                || slotRaw < 0
+                || slotRaw > binary.RawLength - binary.PointerSizeBytes)
+                continue;
+
+            var tableBase = binary.ReadPointerAtVirtualAddress(slotAddress);
+            if (!IsValidatedFfnovaEncodedTypeTable(method, tableBase))
+                continue;
+
+            bases[destination] = tableBase;
+            TraceFfnovaFieldResolution(method,
+                $"TYPE_TABLE local={destination.Name}; slot=0x{slotAddress:X}; base=0x{tableBase:X}; entries=4 validated");
+        }
+
+        // Preserve table provenance through straightforward SSA copies.
+        var changed = true;
+        while (changed)
+        {
+            changed = false;
+            foreach (var instruction in instructions)
+            {
+                if (instruction is not
+                    {
+                        OpCode: OpCode.Move,
+                        Operands: [LocalVariable destination, LocalVariable source]
+                    }
+                    || bases.ContainsKey(destination)
+                    || !bases.TryGetValue(source, out var tableBase))
+                    continue;
+
+                bases[destination] = tableBase;
+                changed = true;
+            }
+        }
+
+        return bases;
+    }
+
+    private static bool IsValidatedFfnovaEncodedTypeTable(MethodAnalysisContext method, ulong tableBase)
+    {
+        var app = method.AppContext;
+        var binary = app.Binary;
+        if (tableBase == 0 || (tableBase & 3) != 0
+            || !binary.TryMapVirtualAddressToRaw(tableBase, out var tableRaw)
+            || tableRaw < 0
+            || tableRaw > binary.RawLength - 4 * binary.PointerSizeBytes)
+            return false;
+
+        // Four consecutive encoded entries must each decode through the real
+        // 24.1 Type registry and identify a managed class or value type. This
+        // prevents ordinary integer/string tables from being mistaken for types.
+        for (var index = 0; index < 4; index++)
+        {
+            try
+            {
+                var encoded = binary.ReadPointerAtVirtualAddress(tableBase + (ulong)(index * binary.PointerSizeBytes));
+                var nativeType = binary.GetIl2CppTypeFromPointer(encoded);
+                if (nativeType.Type is not (LibMC2IL.BinaryStructures.Il2CppTypeEnum.IL2CPP_TYPE_CLASS
+                    or LibMC2IL.BinaryStructures.Il2CppTypeEnum.IL2CPP_TYPE_VALUETYPE))
+                    return false;
+
+                var managedType = app.ResolveIl2CppType(nativeType);
+                if (string.IsNullOrWhiteSpace(managedType.FullName))
+                    return false;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool TryResolveFfnovaEncodedTypeTableElement(
+        MethodAnalysisContext method, IOperand operand,
+        Dictionary<LocalVariable, ulong> tableBases, out TypeAnalysisContext resolvedType)
+    {
+        resolvedType = null!;
+        if (method.AppContext.Binary is not { is32Bit: true } binary
+            || method.AppContext.MetadataVersion != 24.1f
+            || operand is not MemoryOperand
+            {
+                Base: LocalVariable tableLocal,
+                Index: null,
+                Scale: 0,
+                Addend: >= 0
+            } memory
+            || !tableBases.TryGetValue(tableLocal, out var tableBase)
+            || memory.Addend % binary.PointerSizeBytes != 0
+            || memory.Addend > binary.RawLength)
+            return false;
+
+        ulong elementAddress;
+        try
+        {
+            elementAddress = checked(tableBase + (ulong)memory.Addend);
+        }
+        catch (OverflowException)
+        {
+            return false;
+        }
+
+        if (!binary.TryMapVirtualAddressToRaw(elementAddress, out var raw)
+            || raw < 0
+            || raw > binary.RawLength - binary.PointerSizeBytes)
+            return false;
+
+        try
+        {
+            var encoded = binary.ReadPointerAtVirtualAddress(elementAddress);
+            var nativeType = binary.GetIl2CppTypeFromPointer(encoded);
+            if (nativeType.Type is not (LibMC2IL.BinaryStructures.Il2CppTypeEnum.IL2CPP_TYPE_CLASS
+                or LibMC2IL.BinaryStructures.Il2CppTypeEnum.IL2CPP_TYPE_VALUETYPE))
+                return false;
+
+            resolvedType = method.AppContext.ResolveIl2CppType(nativeType);
+            if (string.IsNullOrWhiteSpace(resolvedType.FullName))
+            {
+                resolvedType = null!;
+                return false;
+            }
+
+            TraceFfnovaFieldResolution(method,
+                $"TYPE_TABLE_ENTRY local={tableLocal.Name}; address=0x{elementAddress:X}; encoded=0x{encoded:X}; type={resolvedType.FullName}");
+            return true;
+        }
+        catch
+        {
+            resolvedType = null!;
+            return false;
+        }
     }
 
     private static bool IsDelegateMethodPointerArgument(Instruction instruction, int operandIndex)
