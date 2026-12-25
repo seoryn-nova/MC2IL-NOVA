@@ -93,6 +93,7 @@ public static class MetadataInitGuardRemover
             {
                 var relevant = block.Instructions.Any(instruction =>
                     instruction.OpCode == OpCode.ConditionalJump
+                    || instruction.IsCall
                     || instruction.Operands.OfType<MemoryOperand>().Any(memory =>
                         memory.Addend == hasCctorFlagOffset || memory.Addend == cctorFinishedOffset)
                     || instruction.Operands.OfType<StringLiteral>().Any(literal =>
