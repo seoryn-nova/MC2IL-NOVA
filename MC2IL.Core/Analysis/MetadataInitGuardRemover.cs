@@ -182,7 +182,7 @@ public static class MetadataInitGuardRemover
             DeadCodeEliminator.Run(cfg, discardedLoads);
     }
 
-    private static HashSet<ulong> FindArmV7ClassInitTargets(
+    internal static HashSet<ulong> FindArmV7ClassInitTargets(
         ISILControlFlowGraph cfg, Dictionary<LocalVariable, Instruction> definitions,
         long hasCctorFlagOffset, long cctorFinishedOffset)
     {
