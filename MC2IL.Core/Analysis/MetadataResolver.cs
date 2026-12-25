@@ -1045,7 +1045,36 @@ public static class MetadataResolver
 
                 if (local.Type == null)
                 {
-                    TraceFfnovaFieldResolution(method, $"UNRESOLVED base type; addend=0x{memory.Addend:X}");
+                    TraceFfnovaFieldResolution(method, $"UNRESOLVED base type; addend=0x{memory.Addend:X}; local={local.Name}; register={local.Register}");
+                    if (traceFfnova && memory.Addend == 0x5C)
+                    {
+                        var pending = new Queue<(LocalVariable Local, int Depth)>();
+                        var visited = new HashSet<LocalVariable>();
+                        pending.Enqueue((local, 0));
+                        while (pending.Count != 0)
+                        {
+                            var (current, depth) = pending.Dequeue();
+                            if (!visited.Add(current) || depth > 3)
+                                continue;
+
+                            var producers = instructions
+                                .Where(candidate => ReferenceEquals(candidate.Destination, current))
+                                .ToArray();
+                            TraceFfnovaFieldResolution(method,
+                                $"STATIC_BASE_PRODUCER local={current.Name}; type={current.Type?.FullName ?? "<unknown>"}; depth={depth}; definitions={producers.Length}");
+                            foreach (var producer in producers)
+                            {
+                                TraceFfnovaFieldResolution(method, $"STATIC_BASE_DEF {producer}");
+                                if (depth == 3)
+                                    continue;
+                                foreach (var source in producer.Sources.OfType<LocalVariable>())
+                                    pending.Enqueue((source, depth + 1));
+                                foreach (var source in producer.Operands.OfType<MemoryOperand>().SelectMany(memoryOperand =>
+                                    new[] { memoryOperand.Base, memoryOperand.Index }).OfType<LocalVariable>())
+                                    pending.Enqueue((source, depth + 1));
+                            }
+                        }
+                    }
                     continue;
                 }
 
