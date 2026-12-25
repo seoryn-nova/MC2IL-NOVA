@@ -832,7 +832,8 @@ public static class MetadataResolver
                 var encoded = binary.ReadPointerAtVirtualAddress(tableBase + (ulong)(index * binary.PointerSizeBytes));
                 var nativeType = binary.GetIl2CppTypeFromPointer(encoded);
                 if (nativeType.Type is not (LibMC2IL.BinaryStructures.Il2CppTypeEnum.IL2CPP_TYPE_CLASS
-                    or LibMC2IL.BinaryStructures.Il2CppTypeEnum.IL2CPP_TYPE_VALUETYPE))
+                    or LibMC2IL.BinaryStructures.Il2CppTypeEnum.IL2CPP_TYPE_VALUETYPE
+                    or LibMC2IL.BinaryStructures.Il2CppTypeEnum.IL2CPP_TYPE_GENERICINST))
                     return false;
 
                 var managedType = app.ResolveIl2CppType(nativeType);
@@ -887,7 +888,8 @@ public static class MetadataResolver
             var encoded = binary.ReadPointerAtVirtualAddress(elementAddress);
             var nativeType = binary.GetIl2CppTypeFromPointer(encoded);
             if (nativeType.Type is not (LibMC2IL.BinaryStructures.Il2CppTypeEnum.IL2CPP_TYPE_CLASS
-                or LibMC2IL.BinaryStructures.Il2CppTypeEnum.IL2CPP_TYPE_VALUETYPE))
+                or LibMC2IL.BinaryStructures.Il2CppTypeEnum.IL2CPP_TYPE_VALUETYPE
+                or LibMC2IL.BinaryStructures.Il2CppTypeEnum.IL2CPP_TYPE_GENERICINST))
                 return false;
 
             resolvedType = method.AppContext.ResolveIl2CppType(nativeType);
