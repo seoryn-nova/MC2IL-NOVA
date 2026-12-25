@@ -65,17 +65,24 @@ public static class MetadataInitGuardRemover
     }
 
     internal static void RemoveArmV7CctorGuards(
+        ISILControlFlowGraph cfg, long hasCctorFlagOffset, long cctorFinishedOffset)
+        => RemoveArmV7CctorGuardsCore(cfg, hasCctorFlagOffset, cctorFinishedOffset, traceTarget: false);
+
+    private static void RemoveArmV7CctorGuards(
         MethodAnalysisContext method, long hasCctorFlagOffset, long cctorFinishedOffset)
+        => RemoveArmV7CctorGuardsCore(method.ControlFlowGraph!, hasCctorFlagOffset, cctorFinishedOffset,
+            traceTarget: method.Name == "InitDefaultCSSettingFromConfig"
+                && method.DeclaringType?.FullName == "COW.UIModelCustomRoom");
+
+    private static void RemoveArmV7CctorGuardsCore(
+        ISILControlFlowGraph cfg, long hasCctorFlagOffset, long cctorFinishedOffset, bool traceTarget)
     {
-        var cfg = method.ControlFlowGraph!;
         const int hasCctorMask = 2;
         var definitions = new Dictionary<LocalVariable, Instruction>();
         foreach (var instruction in cfg.Instructions)
             if (instruction.Destination is LocalVariable local)
                 definitions[local] = instruction;
 
-        var traceTarget = method.Name == "InitDefaultCSSettingFromConfig"
-            && method.DeclaringType?.FullName == "COW.UIModelCustomRoom";
         if (traceTarget)
         {
             Console.WriteLine($"[ARMV7_CCTOR_TRACE] begin method={method.FullName}; metadata={method.AppContext.MetadataVersion}; hasCctorOffset=0x{hasCctorFlagOffset:X}; finishedOffset=0x{cctorFinishedOffset:X}; blocks={cfg.Blocks.Count}; instructions={cfg.Instructions.Count}");
