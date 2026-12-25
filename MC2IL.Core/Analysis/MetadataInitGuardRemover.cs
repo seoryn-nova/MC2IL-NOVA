@@ -108,6 +108,13 @@ public static class MetadataInitGuardRemover
             }
         }
 
+        // The 1.62.2 ARMv7 binary does not export ClassInit by name. Recover its address
+        // only from repeated, structurally exact slow paths: a has_cctor/cctor_finished
+        // guard, one raw call taking that same Il2CppClass* and cctor_finished value, and
+        // the same target appearing behind at least two independent class guards.
+        var rawClassInitTargets = FindArmV7ClassInitTargets(
+            cfg, definitions, hasCctorFlagOffset, cctorFinishedOffset);
+
         var discardedLoads = new HashSet<Instruction>();
         foreach (var guard in cfg.Blocks.ToArray())
         {
@@ -138,8 +145,13 @@ public static class MetadataInitGuardRemover
                 continue;
 
             var slow = finishedCheck.Successors.First(successor => successor != merge);
-            if (!TryCollectRegion(cfg, finishedCheck, slow, merge, false, null, null, out var region)
-                || !region.SelectMany(block => block.Instructions).Any(i => InitializesClass(i, klass, definitions)))
+            bool IsValidatedRawClassInitCall(Instruction candidate) =>
+                IsValidatedArmV7ClassInitCall(candidate, rawClassInitTargets, klass, value, definitions);
+
+            if (!TryCollectRegion(cfg, finishedCheck, slow, merge, false, null, null, out var region,
+                    additionalClassInitCall: IsValidatedRawClassInitCall)
+                || !region.SelectMany(block => block.Instructions).Any(i =>
+                    InitializesClass(i, klass, definitions) || IsValidatedRawClassInitCall(i)))
                 continue;
 
             region.Add(finishedCheck);
@@ -162,6 +174,135 @@ public static class MetadataInitGuardRemover
 
         if (discardedLoads.Count != 0)
             DeadCodeEliminator.Run(cfg, discardedLoads);
+    }
+
+    private static HashSet<ulong> FindArmV7ClassInitTargets(
+        ISILControlFlowGraph cfg, Dictionary<LocalVariable, Instruction> definitions,
+        long hasCctorFlagOffset, long cctorFinishedOffset)
+    {
+        var matches = new Dictionary<ulong, HashSet<Block>>();
+
+        foreach (var guard in cfg.Blocks)
+        {
+            if (!TryGetArmV7SlowPath(guard, definitions, hasCctorFlagOffset, cctorFinishedOffset,
+                    out var merge, out var klass, out var finishedValue, out var slow))
+                continue;
+
+            if (slow.Predecessors.Count != 1
+                || slow.Successors is not [var successor] || successor != merge)
+                continue;
+
+            var calls = slow.Instructions.Where(instruction => instruction.IsCall).ToArray();
+            if (calls is not [var call] || !TryGetArmV7RawClassInitCall(
+                    call, klass, finishedValue, definitions, out var target))
+                continue;
+
+            if (slow.Instructions.Any(instruction => instruction != call && !IsSafeArmV7ClassInitSlowPathInstruction(instruction)))
+                continue;
+
+            if (!matches.TryGetValue(target, out var guards))
+                matches[target] = guards = [];
+            guards.Add(guard);
+        }
+
+        // A single matching call is not enough to classify an unknown native target. Require
+        // the same target in at least two independent class-initializer guard slow paths.
+        return matches.Where(pair => pair.Value.Count >= 2).Select(pair => pair.Key).ToHashSet();
+    }
+
+    private static bool TryGetArmV7SlowPath(
+        Block guard, Dictionary<LocalVariable, Instruction> definitions,
+        long hasCctorFlagOffset, long cctorFinishedOffset,
+        out Block merge, out LocalVariable klass, out LocalVariable finishedValue, out Block slow)
+    {
+        merge = null!;
+        klass = null!;
+        finishedValue = null!;
+        slow = null!;
+
+        const int hasCctorMask = 2;
+        if (guard.Successors.Count != 2
+            || guard.Instructions.LastOrDefault() is not
+                { OpCode: OpCode.ConditionalJump, Operands: [Block mergeTarget, LocalVariable condition] }
+            || !guard.Successors.Contains(mergeTarget)
+            || !TryGetClassFlagTest(condition, definitions, hasCctorFlagOffset, hasCctorMask,
+                out var flagLoad, out var classPointer, out var trueWhenSet)
+            || trueWhenSet || flagLoad.MemoryAccessSize != 1)
+            return false;
+
+        var finishedCheck = guard.Successors.First(successor => successor != mergeTarget);
+        if (finishedCheck.Predecessors is not [var predecessor] || predecessor != guard
+            || finishedCheck.Successors.Count != 2 || !finishedCheck.Successors.Contains(mergeTarget)
+            || finishedCheck.Instructions.LastOrDefault() is not
+                { OpCode: OpCode.ConditionalJump, Operands: [Block ready, LocalVariable finished] } branch
+            || ready != mergeTarget
+            || !definitions.TryGetValue(finished, out var comparison)
+            || comparison is not { OpCode: OpCode.CheckNotEqual, Operands: [_, LocalVariable value, Immediate { Value: 0 }] }
+            || !definitions.TryGetValue(value, out var finishedLoad)
+            || finishedLoad is not { OpCode: OpCode.Move, MemoryAccessSize: 4, Operands: [_, MemoryOperand
+                { Base: LocalVariable checkedClass, Index: null, Scale: 0, Addend: var finishedOffset }] }
+            || finishedOffset != cctorFinishedOffset
+            || !ReferenceEquals(classPointer, checkedClass)
+            || !finishedCheck.Instructions.All(instruction => instruction == branch || instruction == finishedLoad
+                || IsSideEffectFree(instruction) && instruction is not { OpCode: OpCode.Move, Operands: [_, MemoryOperand] }))
+            return false;
+
+        merge = mergeTarget;
+        klass = classPointer;
+        finishedValue = value;
+        slow = finishedCheck.Successors.First(successor => successor != mergeTarget);
+        return true;
+    }
+
+    private static bool TryGetArmV7RawClassInitCall(
+        Instruction instruction, LocalVariable klass, LocalVariable finishedValue,
+        Dictionary<LocalVariable, Instruction> definitions, out ulong target)
+    {
+        target = 0;
+        IOperand classArgument;
+        IOperand finishedArgument;
+
+        if (instruction is { OpCode: OpCode.Call, Operands: [Immediate address, LocalVariable, var classArg, var finishedArg, ..] })
+        {
+            target = address.UnsignedValue;
+            classArgument = classArg;
+            finishedArgument = finishedArg;
+        }
+        else if (instruction is { OpCode: OpCode.CallVoid, Operands: [Immediate address, var classArg, var finishedArg, ..] })
+        {
+            target = address.UnsignedValue;
+            classArgument = classArg;
+            finishedArgument = finishedArg;
+        }
+        else
+            return false;
+
+        if (target == 0
+            || classArgument is not LocalVariable classLocal
+            || finishedArgument is not LocalVariable finishedLocal)
+            return false;
+
+        return ReferenceEquals(FollowCopies(classLocal, definitions), FollowCopies(klass, definitions))
+            && ReferenceEquals(FollowCopies(finishedLocal, definitions), FollowCopies(finishedValue, definitions));
+    }
+
+    private static bool IsValidatedArmV7ClassInitCall(
+        Instruction instruction, HashSet<ulong> targets, LocalVariable klass, LocalVariable finishedValue,
+        Dictionary<LocalVariable, Instruction> definitions)
+        => targets.Count != 0
+            && TryGetArmV7RawClassInitCall(instruction, klass, finishedValue, definitions, out var target)
+            && targets.Contains(target);
+
+    private static bool IsSafeArmV7ClassInitSlowPathInstruction(Instruction instruction)
+    {
+        if (instruction.OpCode is OpCode.Nop or OpCode.Jump)
+            return true;
+
+        if (instruction is { OpCode: OpCode.Move, Operands: [LocalVariable, TypeAnalysisContext
+                and not (RuntimeMethodInfoAnalysisContext or RuntimeFieldInfoAnalysisContext)] })
+            return true;
+
+        return instruction is { OpCode: OpCode.Move, Operands: [LocalVariable, LocalVariable] };
     }
 
     // The ARM64 metadata initialization slow path returns the same Il2CppClass*
@@ -924,7 +1065,8 @@ public static class MetadataInitGuardRemover
 
     private static bool TryCollectRegion(ISILControlFlowGraph cfg, Block guard, Block initEntry, Block merge,
         bool allowMetadataInitWithoutStore, long? metadataFlagAddress, Func<Block, int, IOperand, bool>? isInitializedFlagValue,
-        out HashSet<Block> region, bool allowStaticFieldReloads = false)
+        out HashSet<Block> region, bool allowStaticFieldReloads = false,
+        Func<Instruction, bool>? additionalClassInitCall = null)
     {
         region = [];
 
@@ -957,7 +1099,7 @@ public static class MetadataInitGuardRemover
                 continue;
 
             if (!ClassifyBlock(block, metadataFlagAddress, isInitializedFlagValue,
-                    ref sawMetadataInit, ref sawClassInit, ref sawFlagStore))
+                    ref sawMetadataInit, ref sawClassInit, ref sawFlagStore, additionalClassInitCall))
                 return false;
 
             foreach (var successor in block.Successors)
@@ -1124,7 +1266,7 @@ public static class MetadataInitGuardRemover
     // or any other store would have an effect we cannot silently drop, so it disqualifies the region.
     private static bool ClassifyBlock(Block block, long? metadataFlagAddress,
         Func<Block, int, IOperand, bool>? isInitializedFlagValue, ref bool sawMetadataInit, ref bool sawClassInit,
-        ref bool sawFlagStore)
+        ref bool sawFlagStore, Func<Instruction, bool>? additionalClassInitCall = null)
     {
         for (var index = 0; index < block.Instructions.Count; index++)
         {
@@ -1135,13 +1277,10 @@ public static class MetadataInitGuardRemover
                     break;
 
                 case OpCode.Call or OpCode.CallVoid:
-                    if (instruction.Operands is not [StringLiteral { Value: var name }, ..])
-                        return false;
-
-                    if (name is InitializeRuntimeMetadata or InitializeMethod)
-                        sawMetadataInit = true;
-                    else if (name is ClassInitExport or ClassInitActual or ClassInitCodegen)
+                    if (IsClassInitCall(instruction) || additionalClassInitCall?.Invoke(instruction) == true)
                         sawClassInit = true;
+                    else if (IsMetadataInitCall(instruction))
+                        sawMetadataInit = true;
                     else
                         return false;
 
