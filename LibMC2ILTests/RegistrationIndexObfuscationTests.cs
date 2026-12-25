@@ -94,24 +94,33 @@ public class RegistrationIndexObfuscationTests
         Assert.Equal(-1, decoded);
     }
 
+    private static int DecodeFfnovaArmV7FieldOffset(int value)
+    {
+        var method = typeof(LibMC2IL.Il2CppBinary).GetMethod(
+            "DecodeFfnovaArmV7FieldOffset24_1",
+            BindingFlags.NonPublic | BindingFlags.Static);
+        Assert.NotNull(method);
+        return (int)method.Invoke(null, [value])!;
+    }
+
     [Fact]
     public void DecodesFfnovaArmV7Metadata241FieldOffsets()
     {
-        Assert.Equal(0x44, LibMC2IL.Il2CppBinary.DecodeFfnovaArmV7FieldOffset24_1(0x1F1F1F5B));
-        Assert.Equal(0x20, LibMC2IL.Il2CppBinary.DecodeFfnovaArmV7FieldOffset24_1(0x1F1F1F3F));
-        Assert.Equal(0x0C, LibMC2IL.Il2CppBinary.DecodeFfnovaArmV7FieldOffset24_1(0x1F1F1F13));
+        Assert.Equal(0x44, DecodeFfnovaArmV7FieldOffset(0x1F1F1F5B));
+        Assert.Equal(0x20, DecodeFfnovaArmV7FieldOffset(0x1F1F1F3F));
+        Assert.Equal(0x0C, DecodeFfnovaArmV7FieldOffset(0x1F1F1F13));
     }
 
     [Fact]
     public void DecodesFfnovaArmV7StaticFieldOffsetToZero()
     {
-        Assert.Equal(0, LibMC2IL.Il2CppBinary.DecodeFfnovaArmV7FieldOffset24_1(0x1F1F1F1F));
+        Assert.Equal(0, DecodeFfnovaArmV7FieldOffset(0x1F1F1F1F));
     }
 
     [Fact]
     public void PreservesUnavailableFieldOffsetSentinel()
     {
-        Assert.Equal(-1, LibMC2IL.Il2CppBinary.DecodeFfnovaArmV7FieldOffset24_1(-1));
+        Assert.Equal(-1, DecodeFfnovaArmV7FieldOffset(-1));
     }
 
     [Fact]
