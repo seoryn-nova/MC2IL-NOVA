@@ -44,6 +44,48 @@ public class GuardRemovalSafetyTests
         return Build(instructions);
     }
 
+    private static ISILControlFlowGraph ArmV7RawCctorGuards(
+        ulong firstTarget, ulong secondTarget, bool secondUsesWrongClass = false,
+        bool secondUsesWrongFinishedValue = false)
+    {
+        var instructions = new List<Instruction>();
+
+        void AppendGuard(string prefix, ulong target, bool wrongClass = false, bool wrongFinished = false)
+        {
+            var klass = Local(prefix + "_klass");
+            var otherClass = Local(prefix + "_otherClass");
+            var flag = Local(prefix + "_flag");
+            var masked = Local(prefix + "_masked");
+            var flagIsZero = Local(prefix + "_flagIsZero");
+            var finished = Local(prefix + "_finished");
+            var otherFinished = Local(prefix + "_otherFinished");
+            var isFinished = Local(prefix + "_isFinished");
+            var result = Local(prefix + "_result");
+            var merge = new Instruction(0, OpCode.Nop);
+
+            instructions.Add(new Instruction(0, OpCode.Move, klass, new MemoryOperand(null, null, 0x5000)));
+            instructions.Add(new Instruction(0, OpCode.Move, otherClass, new MemoryOperand(null, null, 0x6000)));
+            instructions.Add(new Instruction(0, OpCode.Move, flag, new MemoryOperand(klass, null, 0xBF)) { MemoryAccessSize = 1 });
+            instructions.Add(new Instruction(0, OpCode.And, masked, flag, Imm(2)));
+            instructions.Add(new Instruction(0, OpCode.CheckEqual, flagIsZero, masked, Imm(0)));
+            instructions.Add(new Instruction(0, OpCode.ConditionalJump, merge, flagIsZero));
+            instructions.Add(new Instruction(0, OpCode.Move, finished, new MemoryOperand(klass, null, 0x70)) { MemoryAccessSize = 4 });
+            instructions.Add(new Instruction(0, OpCode.Move, otherFinished, new MemoryOperand(klass, null, 0x74)) { MemoryAccessSize = 4 });
+            instructions.Add(new Instruction(0, OpCode.CheckNotEqual, isFinished, finished, Imm(0)));
+            instructions.Add(new Instruction(0, OpCode.ConditionalJump, merge, isFinished));
+            instructions.Add(new Instruction(0, OpCode.Call, new Immediate((long)target), result,
+                wrongClass ? otherClass : klass,
+                wrongFinished ? otherFinished : finished,
+                Imm(0), Imm(0), Imm(0)));
+            instructions.Add(merge);
+            instructions.Add(new Instruction(0, OpCode.Return));
+        }
+
+        AppendGuard("first", firstTarget);
+        AppendGuard("second", secondTarget, secondUsesWrongClass, secondUsesWrongFinishedValue);
+        return Build(instructions);
+    }
+
     private static ISILControlFlowGraph ClassGuard(List<Instruction> body, Instruction merge,
         out LocalVariable klass)
     {
@@ -84,6 +126,54 @@ public class GuardRemovalSafetyTests
 
         MetadataInitGuardRemover.RemoveArmV7CctorGuards(
             graph, hasCctorFlagOffset: 0xBB, cctorFinishedOffset: 0x74);
+
+        Assert.That(graph.Instructions.Any(i => i.OpCode == OpCode.ConditionalJump), Is.True);
+        Assert.That(graph.Instructions.Any(i => i.IsCall), Is.True);
+    }
+
+    [Test]
+    public void RemovesRepeatedRawArmV7ClassInitCallsWithMatchingClassAndCctorArguments()
+    {
+        var graph = ArmV7RawCctorGuards(0x775150, 0x775150);
+
+        MetadataInitGuardRemover.RemoveArmV7CctorGuards(
+            graph, hasCctorFlagOffset: 0xBF, cctorFinishedOffset: 0x70);
+
+        Assert.That(graph.Instructions.Any(i => i.OpCode == OpCode.ConditionalJump), Is.False);
+        Assert.That(graph.Instructions.Any(i => i.IsCall), Is.False);
+    }
+
+    [Test]
+    public void KeepsRawArmV7ClassInitTargetSeenOnlyOnce()
+    {
+        var graph = ArmV7RawCctorGuards(0x775150, 0x775151);
+
+        MetadataInitGuardRemover.RemoveArmV7CctorGuards(
+            graph, hasCctorFlagOffset: 0xBF, cctorFinishedOffset: 0x70);
+
+        Assert.That(graph.Instructions.Any(i => i.OpCode == OpCode.ConditionalJump), Is.True);
+        Assert.That(graph.Instructions.Any(i => i.IsCall), Is.True);
+    }
+
+    [Test]
+    public void KeepsRepeatedRawArmV7CallWithMismatchedClassArgument()
+    {
+        var graph = ArmV7RawCctorGuards(0x775150, 0x775150, secondUsesWrongClass: true);
+
+        MetadataInitGuardRemover.RemoveArmV7CctorGuards(
+            graph, hasCctorFlagOffset: 0xBF, cctorFinishedOffset: 0x70);
+
+        Assert.That(graph.Instructions.Any(i => i.OpCode == OpCode.ConditionalJump), Is.True);
+        Assert.That(graph.Instructions.Any(i => i.IsCall), Is.True);
+    }
+
+    [Test]
+    public void KeepsRepeatedRawArmV7CallWithMismatchedCctorFinishedArgument()
+    {
+        var graph = ArmV7RawCctorGuards(0x775150, 0x775150, secondUsesWrongFinishedValue: true);
+
+        MetadataInitGuardRemover.RemoveArmV7CctorGuards(
+            graph, hasCctorFlagOffset: 0xBF, cctorFinishedOffset: 0x70);
 
         Assert.That(graph.Instructions.Any(i => i.OpCode == OpCode.ConditionalJump), Is.True);
         Assert.That(graph.Instructions.Any(i => i.IsCall), Is.True);
