@@ -234,6 +234,29 @@ public static class MetadataResolver
                 if (address == 0)
                     continue;
 
+                // FFNOVA diagnostics: check whether an absolute static slot contains a
+                // validated direct/XOR-encoded Il2CppType pointer before altering behavior.
+                if (isLocalMoveSource && IsFfnovaFieldTraceTarget(method)
+                    && operand is MemoryOperand { Base: null, Index: null, Scale: 0 }
+                    && method.AppContext.Binary.TryMapVirtualAddressToRaw(address, out var typeSlotRaw)
+                    && typeSlotRaw >= 0
+                    && typeSlotRaw <= method.AppContext.Binary.RawLength - method.AppContext.Binary.PointerSizeBytes)
+                {
+                    var pointerValue = method.AppContext.Binary.ReadPointerAtVirtualAddress(address);
+                    try
+                    {
+                        var nativeType = method.AppContext.Binary.GetIl2CppTypeFromPointer(pointerValue);
+                        var managedType = method.AppContext.ResolveIl2CppType(nativeType);
+                        TraceFfnovaFieldResolution(method,
+                            $"ABSOLUTE_SLOT address=0x{address:X}; rawPointer=0x{pointerValue:X}; validatedType={managedType.FullName}; nativeType={nativeType}");
+                    }
+                    catch (Exception error)
+                    {
+                        TraceFfnovaFieldResolution(method,
+                            $"ABSOLUTE_SLOT address=0x{address:X}; rawPointer=0x{pointerValue:X}; no validated Il2CppType ({error.GetType().Name})");
+                    }
+                }
+
                 // Writing an immediate to Wn constructs a 32-bit value, often the first
                 // fragment of a MOVZ/MOVK sequence. An incidental match in the binary must
                 // not replace that fragment with a metadata handle before constant folding.
@@ -536,7 +559,7 @@ public static class MetadataResolver
             var declaringType = method.DeclaringType;
             var fieldSummary = declaringType == null ? "<no declaring type>" : string.Join("; ",
                 declaringType.Fields.Select(field =>
-                    $"{field.Name}[static={field.IsStatic},offset={field.BackingData?.FieldOffset ?? -1},type={field.FieldType.FullName}]"));
+                    $"{field.Name}[static={field.IsStatic},offset={field.BackingData?.FieldOffset ?? -1}]"));
             TraceFfnovaFieldResolution(method,
                 $"PASS begin; instructionSet={method.AppContext.InstructionSet.GetType().Name}; pointerSize={method.AppContext.Binary.PointerSizeBytes}; declaringFields={fieldSummary}");
         }
@@ -618,7 +641,7 @@ public static class MetadataResolver
                 if (traceFfnova)
                 {
                     var ownerFields = string.Join("; ", owner.Fields.Select(candidate =>
-                        $"{candidate.Name}[static={candidate.IsStatic},literal={(candidate.Attributes & FieldAttributes.Literal) != 0},offset={candidate.BackingData?.FieldOffset ?? -1},type={candidate.FieldType.FullName}]"));
+                        $"{candidate.Name}[static={candidate.IsStatic},literal={(candidate.Attributes & FieldAttributes.Literal) != 0},offset={candidate.BackingData?.FieldOffset ?? -1}]"));
                     TraceFfnovaFieldResolution(method,
                         $"OWNER type={owner.FullName}; staticStorage={staticOwner != null}; lookupOffset=0x{lookupOffset:X}; valueTypeBase={valueTypeBase}; ownerFields={ownerFields}");
                 }
