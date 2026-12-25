@@ -615,8 +615,18 @@ public abstract class Il2CppBinary(Stream input) : ClassReadingBinaryReader(inpu
         throw new KeyNotFoundException($"Il2CppType pointer/index 0x{pointer:X} was not found in the loaded type table.");
     }
 
-    internal static int DecodeFfnovaArmV7FieldOffset24_1(int encodedOffset)
-        => encodedOffset < 0 ? encodedOffset : unchecked(encodedOffset ^ Il2CppRegistrationIndexObfuscation.XorKey);
+    internal static int DecodeFfnovaArmV7FieldOffset24_1(int encodedOffset, uint storageSize)
+    {
+        // Valid native offsets remain untouched. Decode only values outside the owning
+        // instance/static storage when the XOR-decoded result is within that storage.
+        if (encodedOffset < 0 || (uint)encodedOffset < storageSize)
+            return encodedOffset;
+
+        var decoded = unchecked(encodedOffset ^ Il2CppRegistrationIndexObfuscation.XorKey);
+        return decoded >= 0 && (uint)decoded < storageSize
+            ? decoded
+            : encodedOffset;
+    }
 
     public int GetFieldOffsetFromIndex(Il2CppVariableWidthIndex<Il2CppTypeDefinition> typeIndex, int fieldIndexInType, Il2CppVariableWidthIndex<Il2CppFieldDefinition> fieldIndex, bool isValueType, bool isStatic)
     {
@@ -646,11 +656,29 @@ public abstract class Il2CppBinary(Stream input) : ClassReadingBinaryReader(inpu
                 offset = (int)_fieldOffsets[fieldIndex.Value];
             }
 
-            // FFNOVA's Unity 2018.4.11f1 ARMv7 / metadata 24.1 image stores
-            // every field offset XOR-encoded with the same key used by its
-            // registration indices. Preserve the -1 unavailable sentinel.
-            if (is32Bit && MetadataVersion == 24.1f && offset >= 0)
-                offset = DecodeFfnovaArmV7FieldOffset24_1(offset);
+            // FFNOVA ARMv7 metadata 24.1 contains a mixture of ordinary and XOR-encoded
+            // field offsets. Decode only when the raw value is outside the owning type's
+            // actual storage size and the decoded value is inside it. This preserves
+            // already-valid offsets on types such as UIModelCustomRoom.
+            if (is32Bit && MetadataVersion == 24.1f && offset >= 0
+                && (uint)typeIndex.Value < (uint)TypeDefinitionSizePointers.Length)
+            {
+                try
+                {
+                    var sizePointer = TypeDefinitionSizePointers[typeIndex.Value];
+                    if (sizePointer != 0)
+                    {
+                        var typeSizes = ReadReadableAtVirtualAddress<Il2CppTypeDefinitionSizes>(sizePointer);
+                        var storageSize = isStatic ? typeSizes.static_fields_size : typeSizes.instance_size;
+                        if (storageSize > 0)
+                            offset = DecodeFfnovaArmV7FieldOffset24_1(offset, storageSize);
+                    }
+                }
+                catch
+                {
+                    // A failed optional size read must not discard an otherwise readable field offset.
+                }
+            }
 
             if (offset > 0)
             {
