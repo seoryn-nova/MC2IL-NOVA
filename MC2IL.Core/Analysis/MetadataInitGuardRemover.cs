@@ -209,7 +209,7 @@ public static class MetadataInitGuardRemover
         // cctor slow block, and its class pointer and cctor_finished value must be the
         // exact values tested by the surrounding guard. If several such paths exist,
         // their common target is retained as additional corroboration.
-        return matches.Where(pair => pair.Value.Count >= 1).Select(pair => pair.Key).ToHashSet();
+        return new HashSet<ulong>(matches.Where(pair => pair.Value.Count >= 1).Select(pair => pair.Key));
     }
 
     private static bool TryGetArmV7SlowPath(
@@ -270,11 +270,11 @@ public static class MetadataInitGuardRemover
             classArgument = classArg;
             finishedArgument = finishedArg;
         }
-        else if (instruction is { OpCode: OpCode.CallVoid, Operands: [Immediate address, var classArg, var finishedArg, ..] })
+        else if (instruction is { OpCode: OpCode.CallVoid, Operands: [Immediate voidAddress, var voidClassArg, var voidFinishedArg, ..] })
         {
-            target = address.UnsignedValue;
-            classArgument = classArg;
-            finishedArgument = finishedArg;
+            target = voidAddress.UnsignedValue;
+            classArgument = voidClassArg;
+            finishedArgument = voidFinishedArg;
         }
         else
             return false;
