@@ -199,6 +199,10 @@ public static class MetadataResolver
         // second Move. Track only tables whose first four entries independently
         // resolve to real class/value types in the loaded Il2CppType registry.
         var ffnovaTypeTableBases = FindFfnovaEncodedTypeTableBases(method, instructions);
+        // For pre-v27 metadata, GOT entries can hold the address of a BSS metadata
+        // usage slot. The following Move dereferences that BSS slot to obtain its
+        // TypeInfo / MethodInfo / FieldInfo value; preserve that provenance.
+        var ffnovaMetadataUsageSlotLocals = FindFfnovaMetadataUsageSlotLocals(method, instructions);
 
         foreach (var instruction in instructions)
         {
@@ -227,6 +231,26 @@ public static class MetadataResolver
                     continue;
 
                 var operand = instruction.Operands[i];
+
+                // A GOT load may only produce the address of an IL2CPP metadata
+                // usage slot. Resolve its value at the next pointer-sized dereference.
+                if (isLocalMoveSource
+                    && instruction.MemoryAccessSize == method.AppContext.Binary.PointerSizeBytes
+                    && operand is MemoryOperand
+                    {
+                        Base: LocalVariable usageSlotLocal,
+                        Index: null,
+                        Scale: 0,
+                        Addend: 0
+                    }
+                    && ffnovaMetadataUsageSlotLocals.TryGetValue(usageSlotLocal, out var slotUsage)
+                    && TryResolveFfnovaMetadataUsageSlotValue(method, slotUsage, out var usageSlotValue))
+                {
+                    instruction.SetOperand(i, usageSlotValue);
+                    TraceFfnovaFieldResolution(method,
+                        $"METADATA_USAGE_DEREF local={usageSlotLocal.Name}; usageType={slotUsage.Type}; rawValue=0x{slotUsage.RawValue:X}; resolved={usageSlotValue}");
+                    continue;
+                }
 
                 // Resolve the second dereference of a validated FFNOVA Type-index
                 // table. The table pointer itself is not an Il2CppClass/Il2CppType
@@ -617,6 +641,117 @@ public static class MetadataResolver
         bool IsReadablePointer(ulong address) => address % (ulong)binary.PointerSizeBytes == 0
             && binary.TryMapVirtualAddressToRaw(address, out var raw)
             && raw >= 0 && raw <= binary.RawLength - binary.PointerSizeBytes;
+    }
+
+    private static Dictionary<LocalVariable, MetadataUsage> FindFfnovaMetadataUsageSlotLocals(
+        MethodAnalysisContext method, List<Instruction> instructions)
+    {
+        var slots = new Dictionary<LocalVariable, MetadataUsage>();
+        var app = method.AppContext;
+        var libContext = app.LibMC2ILContext;
+        var binary = app.Binary;
+        if (!binary.is32Bit || app.MetadataVersion != 24.1f)
+            return slots;
+
+        foreach (var instruction in instructions)
+        {
+            if (instruction is not
+                {
+                    OpCode: OpCode.Move,
+                    Operands: [LocalVariable destination,
+                        MemoryOperand { Base: null, Index: null, Scale: 0, Addend: > 0 } absoluteSlot]
+                })
+                continue;
+
+            var gotAddress = unchecked((ulong)absoluteSlot.Addend);
+            // A direct metadata-usage address is already the value slot; only
+            // record the pointer provenance when the GOT indirection is required.
+            if (ResolveMetadataGlobalAtAddress(libContext, gotAddress, followIndirection: false) is not null
+                || !binary.TryMapVirtualAddressToRaw(gotAddress, out var raw)
+                || raw < 0
+                || raw > binary.RawLength - binary.PointerSizeBytes)
+                continue;
+
+            var usageSlotAddress = binary.ReadPointerAtVirtualAddress(gotAddress);
+            if (usageSlotAddress == 0 || usageSlotAddress == gotAddress
+                || (usageSlotAddress % (ulong)binary.PointerSizeBytes) != 0)
+                continue;
+
+            var usage = libContext.GetAnyGlobalByAddress(usageSlotAddress);
+            if (usage == null || !IsValidMetadataUsage(libContext, usage))
+                continue;
+
+            slots[destination] = usage;
+            TraceFfnovaFieldResolution(method,
+                $"METADATA_USAGE_SLOT local={destination.Name}; got=0x{gotAddress:X}; slot=0x{usageSlotAddress:X}; usageType={usage.Type}; rawValue=0x{usage.RawValue:X}");
+        }
+
+        // Preserve provenance through simple SSA copies.
+        var changed = true;
+        while (changed)
+        {
+            changed = false;
+            foreach (var instruction in instructions)
+            {
+                if (instruction is not
+                    {
+                        OpCode: OpCode.Move,
+                        Operands: [LocalVariable destination, LocalVariable source]
+                    }
+                    || slots.ContainsKey(destination)
+                    || !slots.TryGetValue(source, out var usage))
+                    continue;
+
+                slots[destination] = usage;
+                changed = true;
+            }
+        }
+
+        return slots;
+    }
+
+    private static bool TryResolveFfnovaMetadataUsageSlotValue(
+        MethodAnalysisContext method, MetadataUsage usage, out IOperand resolvedOperand)
+    {
+        resolvedOperand = null!;
+        var app = method.AppContext;
+        if (!IsValidMetadataUsage(app.LibMC2ILContext, usage))
+            return false;
+
+        switch (usage.Type)
+        {
+            case MetadataUsageType.Type:
+            case MetadataUsageType.TypeInfo:
+                resolvedOperand = app.ResolveIl2CppType(usage.AsType());
+                return true;
+
+            case MetadataUsageType.StringLiteral:
+                resolvedOperand = new StringLiteral(usage.AsLiteral());
+                return true;
+
+            case MetadataUsageType.MethodDef:
+            case MetadataUsageType.MethodRef:
+                if (app.ResolveContextForMethod(usage) is
+                    { DeclaringType: { } methodDeclaringType } methodContext)
+                {
+                    resolvedOperand = new RuntimeMethodInfoAnalysisContext(
+                        methodContext, methodDeclaringType.DeclaringAssembly);
+                    return true;
+                }
+                return false;
+
+            case MetadataUsageType.FieldInfo:
+                if (app.ResolveContextForField(usage.AsField()) is
+                    { DeclaringType.DeclaringAssembly: { } fieldAssembly } fieldContext)
+                {
+                    resolvedOperand = new RuntimeFieldInfoAnalysisContext(fieldContext, fieldAssembly);
+                    return true;
+                }
+                return false;
+
+            default:
+                return false;
+        }
     }
 
     private static Dictionary<LocalVariable, ulong> FindFfnovaEncodedTypeTableBases(
