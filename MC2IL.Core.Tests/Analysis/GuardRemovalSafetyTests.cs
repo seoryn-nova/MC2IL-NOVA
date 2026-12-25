@@ -78,12 +78,12 @@ public class GuardRemovalSafetyTests
                 wrongFinished ? otherFinished : finished,
                 Imm(0), Imm(0), Imm(0)));
             instructions.Add(merge);
-            instructions.Add(new Instruction(0, OpCode.Return));
         }
 
         AppendGuard("first", firstTarget);
         if (includeSecond)
             AppendGuard("second", secondTarget, secondUsesWrongClass, secondUsesWrongFinishedValue);
+        instructions.Add(new Instruction(0, OpCode.Return));
         return Build(instructions);
     }
 
