@@ -18,6 +18,70 @@ public class PhiImmediateTypeTests
         return (changed, destination);
     }
 
+    private static (bool Changed, LocalVariable Destination) InferPair(TypeAnalysisContext firstType, TypeAnalysisContext secondType)
+    {
+        var destination = new LocalVariable("merged", new Register(null, "merged"));
+        var first = new LocalVariable("first", new Register(null, "first"), firstType);
+        var second = new LocalVariable("second", new Register(null, "second"), secondType);
+        var phi = new Instruction(-1, OpCode.Phi, Ops(destination, first, second));
+        var changed = LocalVariables.PropagatePhi(phi, new Dictionary<LocalVariable, Instruction?>());
+        return (changed, destination);
+    }
+
+    [Test]
+    public void RuntimeClassPhiJoinsSeparateHandlesForSameRepresentedType()
+    {
+        var owner = Types.SystemObjectType;
+        var first = new RuntimeClassTypeAnalysisContext(owner, owner.DeclaringAssembly);
+        var second = new RuntimeClassTypeAnalysisContext(owner, owner.DeclaringAssembly);
+
+        var (changed, destination) = InferPair(first, second);
+
+        Assert.That(changed, Is.True);
+        Assert.That(destination.Type, Is.SameAs(first));
+    }
+
+    [Test]
+    public void RuntimeClassPhiRejectsDifferentRepresentedTypes()
+    {
+        var firstOwner = Types.SystemObjectType;
+        var secondOwner = Types.SystemStringType;
+        var first = new RuntimeClassTypeAnalysisContext(firstOwner, firstOwner.DeclaringAssembly);
+        var second = new RuntimeClassTypeAnalysisContext(secondOwner, secondOwner.DeclaringAssembly);
+
+        var (changed, destination) = InferPair(first, second);
+
+        Assert.That(changed, Is.False);
+        Assert.That(destination.Type, Is.Null);
+    }
+
+    [Test]
+    public void StaticFieldStoragePhiJoinsSeparateHandlesForSameOwner()
+    {
+        var owner = Types.SystemObjectType;
+        var first = new StaticFieldStorageTypeAnalysisContext(owner, owner.DeclaringAssembly);
+        var second = new StaticFieldStorageTypeAnalysisContext(owner, owner.DeclaringAssembly);
+
+        var (changed, destination) = InferPair(first, second);
+
+        Assert.That(changed, Is.True);
+        Assert.That(destination.Type, Is.SameAs(first));
+    }
+
+    [Test]
+    public void StaticFieldStoragePhiRejectsDifferentOwners()
+    {
+        var firstOwner = Types.SystemObjectType;
+        var secondOwner = Types.SystemStringType;
+        var first = new StaticFieldStorageTypeAnalysisContext(firstOwner, firstOwner.DeclaringAssembly);
+        var second = new StaticFieldStorageTypeAnalysisContext(secondOwner, secondOwner.DeclaringAssembly);
+
+        var (changed, destination) = InferPair(first, second);
+
+        Assert.That(changed, Is.False);
+        Assert.That(destination.Type, Is.Null);
+    }
+
     [Test]
     public void Int32PhiInfersTypeFromImmediateOne()
     {
