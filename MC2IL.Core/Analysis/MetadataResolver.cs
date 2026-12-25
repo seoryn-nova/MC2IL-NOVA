@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
@@ -16,6 +17,28 @@ namespace MC2IL.Core.Analysis;
 
 public static class MetadataResolver
 {
+    private static readonly ConcurrentDictionary<string, int> FfnovaFieldTraceCounts = new();
+
+    private static bool IsFfnovaFieldTraceTarget(MethodAnalysisContext method)
+        => method.AppContext.Binary.is32Bit && method.FullName is
+            "COW.RoomCreateRuleDataManager::GetFirstMapConfig"
+            or "COW.RoomCreateRuleDataManager::GetCSShopWeaponList"
+            or "COW.UIModelCustomRoom::InitDefaultCSSettingFromConfig"
+            or "COW.CSSharedItemDataManager::FindBattleFlagConfigDataByID"
+            or "COW.CSSharedItemDataManager::FindBattleFlagConfigDataByLinkID"
+            or "COW.TDMLikeShopConfigDataManager::GetTDMLikeConfigName"
+            or "COW.TDMLikeShopConfigDataManager::GetShopConfigRes";
+
+    private static void TraceFfnovaFieldResolution(MethodAnalysisContext method, string message)
+    {
+        if (!IsFfnovaFieldTraceTarget(method))
+            return;
+
+        var count = FfnovaFieldTraceCounts.AddOrUpdate(method.FullName, 1, (_, previous) => previous + 1);
+        if (count <= 300)
+            Console.Error.WriteLine($"[FFNOVA_FIELD_TRACE] {method.FullName}: {message}");
+    }
+
     private static readonly Encoding StrictUtf8 = new UTF8Encoding(false, true);
     private const int MaxNativeStringByteLength = 1024 * 1024;
 
@@ -507,6 +530,17 @@ public static class MetadataResolver
 
     internal static bool ResolveFieldOffsets(MethodAnalysisContext method, List<Instruction> instructions)
     {
+        var traceFfnova = IsFfnovaFieldTraceTarget(method);
+        if (traceFfnova)
+        {
+            var declaringType = method.DeclaringType;
+            var fieldSummary = declaringType == null ? "<no declaring type>" : string.Join("; ",
+                declaringType.Fields.Select(field =>
+                    $"{field.Name}[static={field.IsStatic},offset={field.BackingData?.FieldOffset ?? -1},type={field.FieldType.FullName}]"));
+            TraceFfnovaFieldResolution(method,
+                $"PASS begin; instructionSet={method.AppContext.InstructionSet.GetType().Name}; pointerSize={method.AppContext.Binary.PointerSizeBytes}; declaringFields={fieldSummary}");
+        }
+
         var changed = ResolvePhiIndexedFieldLoads(method, instructions);
         Dictionary<LocalVariable, (LocalVariable Base, long Offset)>? fieldAddresses = null;
 
@@ -519,12 +553,28 @@ public static class MetadataResolver
                 if (operand is not MemoryOperand memory)
                     continue;
 
+                // FFNOVA ARMv7 diagnostics: preserve the exact address shape before
+                // deciding whether this access can be represented as a managed field.
+                if (traceFfnova)
+                    TraceFfnovaFieldResolution(method,
+                        $"MEM operand={i}; instruction={instruction}; base={memory.Base?.ToString() ?? "<absolute>"}; addend=0x{memory.Addend:X}; index={memory.Index?.ToString() ?? "<none>"}; scale={memory.Scale}; accessSize={instruction.MemoryAccessSize?.ToString() ?? "<unknown>"}; operandWidth={instruction.OperandWidth?.ToString() ?? "<unknown>"}");
+
                 // Has to be [base (local) + addend (field offset)]
                 if (memory.Index != null || memory.Scale != 0)
+                {
+                    TraceFfnovaFieldResolution(method, "SKIP indexed/scaled memory operand");
                     continue;
+                }
 
                 if (memory.Base is not LocalVariable local)
+                {
+                    TraceFfnovaFieldResolution(method, "SKIP base is not a LocalVariable");
                     continue;
+                }
+
+                if (traceFfnova)
+                    TraceFfnovaFieldResolution(method,
+                        $"BASE local={local.Name}; type={local.Type?.FullName ?? "<unknown>"}; typeContext={local.Type?.GetType().Name ?? "<null>"}");
 
                 // ARM64 often computes the base of an inline struct once, then loads
                 // several fields through it. Recover the original object and byte offset.
@@ -540,7 +590,10 @@ public static class MetadataResolver
                 }
 
                 if (local.Type == null)
+                {
+                    TraceFfnovaFieldResolution(method, $"UNRESOLVED base type; addend=0x{memory.Addend:X}");
                     continue;
+                }
 
                 // check if static field access
                 var staticOwner = (local.Type as StaticFieldStorageTypeAnalysisContext)?.OwnerType;
@@ -560,6 +613,14 @@ public static class MetadataResolver
 
                     owner = byRefOwner.ElementType;
                     valueTypeBase = true;
+                }
+
+                if (traceFfnova)
+                {
+                    var ownerFields = string.Join("; ", owner.Fields.Select(candidate =>
+                        $"{candidate.Name}[static={candidate.IsStatic},literal={(candidate.Attributes & FieldAttributes.Literal) != 0},offset={candidate.BackingData?.FieldOffset ?? -1},type={candidate.FieldType.FullName}]"));
+                    TraceFfnovaFieldResolution(method,
+                        $"OWNER type={owner.FullName}; staticStorage={staticOwner != null}; lookupOffset=0x{lookupOffset:X}; valueTypeBase={valueTypeBase}; ownerFields={ownerFields}");
                 }
 
                 var genericOwner = owner as GenericInstanceTypeAnalysisContext;
@@ -634,7 +695,14 @@ public static class MetadataResolver
                 }
 
                 if (fieldPath == null)
+                {
+                    TraceFfnovaFieldResolution(method,
+                        $"NO FIELD PATH; owner={owner.FullName}; lookupOffset=0x{lookupOffset:X}; staticStorage={staticOwner != null}; genericOwner={genericOwner != null}");
                     continue;
+                }
+                if (traceFfnova)
+                    TraceFfnovaFieldResolution(method,
+                        $"RESOLVED path={string.Join(" -> ", fieldPath.Select(candidate => candidate.DeclaringType.FullName + "::" + candidate.Name + "@0x" + candidate.Offset.ToString("X")))}");
 
                 // Make sure we have a full GIT for field access. Open generic fields are not valid
                 // descriptors. Generic value-type layouts remain unresolved because their field
