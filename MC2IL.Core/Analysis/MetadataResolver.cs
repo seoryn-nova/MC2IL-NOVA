@@ -510,9 +510,9 @@ public static class MetadataResolver
                 $"CLASS_HEADER slot=0x{slotAddress:X}; class=0x{pointer:X}; image=0x{image:X}; name=0x{nameAddress:X}; namespace=0x{namespaceAddress:X}");
 
             if (image == 0 || nameAddress == 0 || namespaceAddress == 0
-                || !binary.TryMapVirtualAddressToRaw(image, out var imageRaw) || imageRaw < 0
-                || !binary.TryMapVirtualAddressToRaw(nameAddress, out var nameRaw) || nameRaw < 0
-                || !binary.TryMapVirtualAddressToRaw(namespaceAddress, out var namespaceRaw) || namespaceRaw < 0)
+                || !binary.TryMapVirtualAddressToRaw(image, out _)
+                || !binary.TryMapVirtualAddressToRaw(nameAddress, out _)
+                || !binary.TryMapVirtualAddressToRaw(namespaceAddress, out _))
             {
                 Reject($"class header at 0x{pointer:X} has a null or non-file-backed image/name/namespace pointer");
                 return null;
