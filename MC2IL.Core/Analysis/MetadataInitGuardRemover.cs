@@ -205,9 +205,11 @@ public static class MetadataInitGuardRemover
             guards.Add(guard);
         }
 
-        // A single matching call is not enough to classify an unknown native target. Require
-        // the same target in at least two independent class-initializer guard slow paths.
-        return matches.Where(pair => pair.Value.Count >= 2).Select(pair => pair.Key).ToHashSet();
+        // One exact guarded call is sufficient: the target must be the sole call in the
+        // cctor slow block, and its class pointer and cctor_finished value must be the
+        // exact values tested by the surrounding guard. If several such paths exist,
+        // their common target is retained as additional corroboration.
+        return matches.Where(pair => pair.Value.Count >= 1).Select(pair => pair.Key).ToHashSet();
     }
 
     private static bool TryGetArmV7SlowPath(
