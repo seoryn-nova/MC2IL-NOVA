@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using MC2IL.Core.Extensions;
@@ -678,8 +679,21 @@ public static class LocalVariables
                     changed |= PropagateNumericConversion(instruction, method.AppContext.SystemTypes);
                     break;
                 case OpCode.Phi:
-                    changed |= PropagatePhi(instruction, definitions ??= BuildUniqueDefinitionMap(instructions));
+                {
+                    var traceRuntimeClassPhi = method.Name == "GetFirstMapConfig"
+                        && method.DeclaringType?.FullName == "COW.RoomCreateRuleDataManager"
+                        && instruction.Operands.FirstOrDefault() is LocalVariable { Type: null }
+                        && instruction.Operands.Skip(1).OfType<LocalVariable>()
+                            .Any(input => input.Type is RuntimeClassTypeAnalysisContext or StaticFieldStorageTypeAnalysisContext);
+                    if (traceRuntimeClassPhi)
+                        Console.WriteLine($"[FFNOVA_PHI_TRACE] BEFORE {instruction}; inputs={string.Join(" | ", instruction.Operands.Skip(1).Select(input => input is LocalVariable local ? $"{local.Name}:{local.Type?.GetType().Name ?? "<null>"}:{local.Type?.FullName ?? "<unknown>"}" : input.ToString()))}");
+
+                    var phiChanged = PropagatePhi(instruction, definitions ??= BuildUniqueDefinitionMap(instructions));
+                    if (traceRuntimeClassPhi && instruction.Operands[0] is LocalVariable merged)
+                        Console.WriteLine($"[FFNOVA_PHI_TRACE] AFTER {merged.Name}; changed={phiChanged}; type={merged.Type?.GetType().Name ?? "<null>"}:{merged.Type?.FullName ?? "<unknown>"}");
+                    changed |= phiChanged;
                     break;
+                }
                 case OpCode.Add or OpCode.Subtract or OpCode.Multiply:
                     changed |= PropagateArithmetic(instruction, method)
                         || PropagateIntegerArithmetic(instruction, method);
