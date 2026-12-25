@@ -38,7 +38,9 @@ public static class MetadataInitGuardRemover
     {
         var cfg = method.ControlFlowGraph!;
         var supportsClassReloads = SupportsClassReloads(method);
-        var armV7ClassLayout = method.AppContext.InstructionSet is ArmV7InstructionSet
+        var armV7Unity2018Layout = method.AppContext.InstructionSet is ArmV7InstructionSet
+            && method.AppContext.MetadataVersion == 24.1f;
+        var armV7ClassLayout245 = method.AppContext.InstructionSet is ArmV7InstructionSet
             && method.AppContext.MetadataVersion == 24.5f;
         // These Il2CppClass offsets are only verified for the ARM64 metadata-v29 layout.
         // Keep class-init guards in unknown layouts instead of treating an unrelated byte as
@@ -51,15 +53,20 @@ public static class MetadataInitGuardRemover
             : Array.Empty<long>();
         if (supportsClassReloads)
             RemoveArm64ClassMetadataGuards(method, cfg);
-        if (armV7ClassLayout)
-            RemoveArmV7CctorGuards(cfg);
-        Run(cfg, flagOffsets, keepBareCalls: supportsClassReloads || armV7ClassLayout, dominance: method.DominatorInfo,
+        // Unity 2018.4 / metadata 24.1 ARMv7 uses the original Il2CppClass layout:
+        // has_cctor lives in bit 1 of byte 0xBF and cctor_finished is at 0x70.
+        // Metadata 24.5 uses the later offsets 0xBB / 0x74. Keep these layouts separate.
+        if (armV7Unity2018Layout)
+            RemoveArmV7CctorGuards(cfg, hasCctorFlagOffset: 0xBF, cctorFinishedOffset: 0x70);
+        if (armV7ClassLayout245)
+            RemoveArmV7CctorGuards(cfg, hasCctorFlagOffset: 0xBB, cctorFinishedOffset: 0x74);
+        Run(cfg, flagOffsets, keepBareCalls: supportsClassReloads || armV7Unity2018Layout || armV7ClassLayout245, dominance: method.DominatorInfo,
             allowStaticFieldReloads: supportsClassReloads && !method.AppContext.Binary.is32Bit);
     }
 
-    private static void RemoveArmV7CctorGuards(ISILControlFlowGraph cfg)
+    internal static void RemoveArmV7CctorGuards(
+        ISILControlFlowGraph cfg, long hasCctorFlagOffset, long cctorFinishedOffset)
     {
-        const int hasCctorFlagOffset = 0xBB;
         const int hasCctorMask = 2;
         var definitions = new Dictionary<LocalVariable, Instruction>();
         foreach (var instruction in cfg.Instructions)
@@ -88,7 +95,8 @@ public static class MetadataInitGuardRemover
                 || comparison is not { OpCode: OpCode.CheckNotEqual, Operands: [_, LocalVariable value, Immediate { Value: 0 }] }
                 || !definitions.TryGetValue(value, out var finishedLoad)
                 || finishedLoad is not { OpCode: OpCode.Move, MemoryAccessSize: 4, Operands: [_, MemoryOperand
-                    { Base: LocalVariable checkedClass, Index: null, Scale: 0, Addend: CctorFinishedOffset32 }] }
+                    { Base: LocalVariable checkedClass, Index: null, Scale: 0, Addend: var finishedOffset }] }
+                || finishedOffset != cctorFinishedOffset
                 || !ReferenceEquals(klass, checkedClass)
                 || !finishedCheck.Instructions.All(instruction => instruction == branch || instruction == finishedLoad
                     || IsSideEffectFree(instruction) && instruction is not { OpCode: OpCode.Move, Operands: [_, MemoryOperand] }))
