@@ -17,6 +17,33 @@ public class GuardRemovalSafetyTests
         return new ISILControlFlowGraph(instructions);
     }
 
+    private static ISILControlFlowGraph ArmV7CctorGuard(long flagOffset, long finishedOffset)
+    {
+        var klass = Local("klass");
+        var flag = Local("hasCctor");
+        var masked = Local("masked");
+        var flagIsZero = Local("flagIsZero");
+        var finished = Local("finished");
+        var isFinished = Local("isFinished");
+        var merge = new Instruction(0, OpCode.Return);
+        var instructions = new List<Instruction>
+        {
+            new(0, OpCode.Move, klass, new MemoryOperand(null, null, 0x5000)),
+            new(0, OpCode.Move, flag, new MemoryOperand(klass, null, flagOffset)) { MemoryAccessSize = 1 },
+            new(0, OpCode.And, masked, flag, Imm(2)),
+            new(0, OpCode.CheckEqual, flagIsZero, masked, Imm(0)),
+            new(0, OpCode.ConditionalJump, merge, flagIsZero),
+            new(0, OpCode.Move, finished, new MemoryOperand(klass, null, finishedOffset)) { MemoryAccessSize = 4 },
+            new(0, OpCode.CheckNotEqual, isFinished, finished, Imm(0)),
+            new(0, OpCode.ConditionalJump, merge, isFinished),
+            new(0, OpCode.CallVoid, Str("il2cpp_runtime_class_init_export"), klass),
+            new(0, OpCode.Jump, merge),
+            merge,
+        };
+
+        return Build(instructions);
+    }
+
     private static ISILControlFlowGraph ClassGuard(List<Instruction> body, Instruction merge,
         out LocalVariable klass)
     {
@@ -35,6 +62,31 @@ public class GuardRemovalSafetyTests
         instructions.Add(new Instruction(0, OpCode.Jump, merge));
         instructions.Add(merge);
         return Build(instructions);
+    }
+
+    [Test]
+    public void RemovesUnity2018ArmV7CctorGuardUsingMetadata241Offsets()
+    {
+        var graph = ArmV7CctorGuard(flagOffset: 0xBF, finishedOffset: 0x70);
+
+        MetadataInitGuardRemover.RemoveArmV7CctorGuards(
+            graph, hasCctorFlagOffset: 0xBF, cctorFinishedOffset: 0x70);
+
+        Assert.That(graph.Instructions.Any(i => i.OpCode == OpCode.ConditionalJump), Is.False);
+        Assert.That(graph.Instructions.Any(i => i.IsCall), Is.False);
+        Assert.That(graph.Instructions.Any(i => i is { OpCode: OpCode.Move, Operands: [_, MemoryOperand] }), Is.False);
+    }
+
+    [Test]
+    public void DoesNotApplyUnity2018OffsetsToLaterArmV7Layout()
+    {
+        var graph = ArmV7CctorGuard(flagOffset: 0xBF, finishedOffset: 0x70);
+
+        MetadataInitGuardRemover.RemoveArmV7CctorGuards(
+            graph, hasCctorFlagOffset: 0xBB, cctorFinishedOffset: 0x74);
+
+        Assert.That(graph.Instructions.Any(i => i.OpCode == OpCode.ConditionalJump), Is.True);
+        Assert.That(graph.Instructions.Any(i => i.IsCall), Is.True);
     }
 
     [Test]
