@@ -94,33 +94,47 @@ public class RegistrationIndexObfuscationTests
         Assert.Equal(-1, decoded);
     }
 
-    private static int DecodeFfnovaArmV7FieldOffset(int value)
+    private static int DecodeFfnovaArmV7FieldOffset(int value, uint storageSize)
     {
         var method = typeof(LibMC2IL.Il2CppBinary).GetMethod(
             "DecodeFfnovaArmV7FieldOffset24_1",
             BindingFlags.NonPublic | BindingFlags.Static);
         Assert.NotNull(method);
-        return (int)method.Invoke(null, [value])!;
+        return (int)method.Invoke(null, [value, storageSize])!;
     }
 
     [Fact]
-    public void DecodesFfnovaArmV7Metadata241FieldOffsets()
+    public void DecodesFfnovaArmV7Metadata241FieldOffsetsWithinInstanceStorage()
     {
-        Assert.Equal(0x44, DecodeFfnovaArmV7FieldOffset(0x1F1F1F5B));
-        Assert.Equal(0x20, DecodeFfnovaArmV7FieldOffset(0x1F1F1F3F));
-        Assert.Equal(0x0C, DecodeFfnovaArmV7FieldOffset(0x1F1F1F13));
+        Assert.Equal(0x44, DecodeFfnovaArmV7FieldOffset(0x1F1F1F5B, 0x100));
+        Assert.Equal(0x20, DecodeFfnovaArmV7FieldOffset(0x1F1F1F3F, 0x100));
+        Assert.Equal(0x0C, DecodeFfnovaArmV7FieldOffset(0x1F1F1F13, 0x100));
     }
 
     [Fact]
-    public void DecodesFfnovaArmV7StaticFieldOffsetToZero()
+    public void DecodesFfnovaArmV7StaticFieldOffsetToZeroWithinStaticStorage()
     {
-        Assert.Equal(0, DecodeFfnovaArmV7FieldOffset(0x1F1F1F1F));
+        Assert.Equal(0, DecodeFfnovaArmV7FieldOffset(0x1F1F1F1F, 4));
+    }
+
+    [Fact]
+    public void PreservesAlreadyValidUnobfuscatedFieldOffsets()
+    {
+        Assert.Equal(12, DecodeFfnovaArmV7FieldOffset(12, 128));
+        Assert.Equal(4, DecodeFfnovaArmV7FieldOffset(4, 8));
+        Assert.Equal(0, DecodeFfnovaArmV7FieldOffset(0, 8));
+    }
+
+    [Fact]
+    public void DoesNotDecodeWhenXorResultIsOutsideOwningStorage()
+    {
+        Assert.Equal(300, DecodeFfnovaArmV7FieldOffset(300, 256));
     }
 
     [Fact]
     public void PreservesUnavailableFieldOffsetSentinel()
     {
-        Assert.Equal(-1, DecodeFfnovaArmV7FieldOffset(-1));
+        Assert.Equal(-1, DecodeFfnovaArmV7FieldOffset(-1, 128));
     }
 
     [Fact]
