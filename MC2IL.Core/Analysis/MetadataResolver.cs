@@ -455,51 +455,104 @@ public static class MetadataResolver
     {
         var app = method.AppContext;
         var binary = app.Binary;
-        var libContext = app.LibMC2ILContext;
-        if (!binary.is32Bit || app.MetadataVersion != 24.1f
-            || !binary.TryMapVirtualAddressToRaw(slotAddress, out var slotRaw)
-            || slotRaw < 0 || slotRaw > binary.RawLength - 4)
+        if (!binary.is32Bit || app.MetadataVersion != 24.1f)
             return null;
 
-        var klass = binary.ReadPointerAtVirtualAddress(slotAddress);
-        if (klass == 0 || (klass & 3) != 0
-            || !binary.TryMapVirtualAddressToRaw(klass, out var classRaw)
-            || classRaw < 0 || classRaw > binary.RawLength - 24)
-            return null;
+        void Reject(string reason)
+            => TraceFfnovaFieldResolution(method, $"CLASS_SLOT 0x{slotAddress:X}: {reason}");
 
-        // Il2CppClass fields at offsets 0, 8 and 12 are respectively image, name and namespace.
-        var image = binary.ReadPointerAtVirtualAddress(klass);
-        var nameAddress = binary.ReadPointerAtVirtualAddress(klass + 8);
-        var namespaceAddress = binary.ReadPointerAtVirtualAddress(klass + 12);
-        if (image == 0 || nameAddress == 0 || namespaceAddress == 0
-            || !binary.TryMapVirtualAddressToRaw(image, out var imageRaw) || imageRaw < 0
-            || !binary.TryMapVirtualAddressToRaw(nameAddress, out var nameRaw) || nameRaw < 0
-            || !binary.TryMapVirtualAddressToRaw(namespaceAddress, out var namespaceRaw) || namespaceRaw < 0)
+        if (!binary.TryMapVirtualAddressToRaw(slotAddress, out var slotRaw)
+            || slotRaw < 0 || slotRaw > binary.RawLength - binary.PointerSizeBytes)
+        {
+            Reject("slot is not file-backed");
             return null;
+        }
 
-        var nativeName = ReadNativeUtf8String(libContext, nameAddress);
-        var nativeNamespace = ReadNativeUtf8String(libContext, namespaceAddress);
-        if (string.IsNullOrEmpty(nativeName) || nativeNamespace == null)
+        var pointer = binary.ReadPointerAtVirtualAddress(slotAddress);
+        if (pointer == 0 || (pointer & 3) != 0
+            || !binary.TryMapVirtualAddressToRaw(pointer, out var candidateRaw)
+            || candidateRaw < 0 || candidateRaw > binary.RawLength - 24)
+        {
+            Reject($"candidate pointer 0x{pointer:X} is null, unaligned, or not file-backed");
             return null;
+        }
 
+        // Some generated globals point directly to an Il2CppType record instead of
+        // an Il2CppClass. Accept it only when the enum tag and metadata class index
+        // both resolve through the real 24.1 metadata tables.
         try
         {
-            // byval_arg is an inline Il2CppType, not an Il2CppType*.
-            var byValType = binary.ReadReadableAtVirtualAddress<LibMC2IL.BinaryStructures.Il2CppType>(klass + 16);
+            var directType = binary.ReadReadableAtVirtualAddress<LibMC2IL.BinaryStructures.Il2CppType>(pointer);
+            if (directType.Type is LibMC2IL.BinaryStructures.Il2CppTypeEnum.IL2CPP_TYPE_CLASS
+                or LibMC2IL.BinaryStructures.Il2CppTypeEnum.IL2CPP_TYPE_VALUETYPE)
+            {
+                var definition = directType.AsClass();
+                var resolved = app.ResolveIl2CppType(directType);
+                TraceFfnovaFieldResolution(method,
+                    $"RESOLVED direct Il2CppType slot=0x{slotAddress:X}; pointer=0x{pointer:X}; type={definition.FullName}");
+                return resolved;
+            }
+        }
+        catch (Exception error)
+        {
+            Reject($"direct Il2CppType candidate 0x{pointer:X} rejected ({error.GetType().Name}: {error.Message})");
+        }
+
+        // Unity 2018.x ARMv7 Il2CppClass begins with image, gc_desc, name,
+        // namespace, then the inline 8-byte Il2CppType byval_arg at byte offset 0x10.
+        var stage = "class header";
+        try
+        {
+            var image = binary.ReadPointerAtVirtualAddress(pointer);
+            var nameAddress = binary.ReadPointerAtVirtualAddress(pointer + 8);
+            var namespaceAddress = binary.ReadPointerAtVirtualAddress(pointer + 12);
+            TraceFfnovaFieldResolution(method,
+                $"CLASS_HEADER slot=0x{slotAddress:X}; class=0x{pointer:X}; image=0x{image:X}; name=0x{nameAddress:X}; namespace=0x{namespaceAddress:X}");
+
+            if (image == 0 || nameAddress == 0 || namespaceAddress == 0
+                || !binary.TryMapVirtualAddressToRaw(image, out var imageRaw) || imageRaw < 0
+                || !binary.TryMapVirtualAddressToRaw(nameAddress, out var nameRaw) || nameRaw < 0
+                || !binary.TryMapVirtualAddressToRaw(namespaceAddress, out var namespaceRaw) || namespaceRaw < 0)
+            {
+                Reject($"class header at 0x{pointer:X} has a null or non-file-backed image/name/namespace pointer");
+                return null;
+            }
+
+            stage = "native names";
+            var nativeName = ReadNativeUtf8String(app.LibMC2ILContext, nameAddress);
+            var nativeNamespace = ReadNativeUtf8String(app.LibMC2ILContext, namespaceAddress);
+            if (string.IsNullOrEmpty(nativeName) || nativeNamespace == null)
+            {
+                Reject($"class strings could not be read (name='{nativeName ?? "<null>"}', namespace='{nativeNamespace ?? "<null>"}')");
+                return null;
+            }
+
+            stage = "embedded byval_arg";
+            var byValType = binary.ReadReadableAtVirtualAddress<LibMC2IL.BinaryStructures.Il2CppType>(pointer + 16);
             if (byValType.Type is not (LibMC2IL.BinaryStructures.Il2CppTypeEnum.IL2CPP_TYPE_CLASS
                 or LibMC2IL.BinaryStructures.Il2CppTypeEnum.IL2CPP_TYPE_VALUETYPE))
+            {
+                Reject($"class byval_arg has non-class type tag {byValType.Type} (name='{nativeName}', namespace='{nativeNamespace}')");
                 return null;
+            }
 
+            stage = "metadata/name validation";
             var typeDefinition = byValType.AsClass();
             if (!string.Equals(typeDefinition.Name, nativeName, StringComparison.Ordinal)
                 || !string.Equals(typeDefinition.Namespace ?? string.Empty, nativeNamespace, StringComparison.Ordinal))
+            {
+                Reject($"class identity mismatch: native='{nativeNamespace}.{nativeName}', metadata='{typeDefinition.FullName}'");
                 return null;
+            }
 
-            return app.ResolveIl2CppType(byValType);
+            var managed = app.ResolveIl2CppType(byValType);
+            TraceFfnovaFieldResolution(method,
+                $"RESOLVED Il2CppClass slot=0x{slotAddress:X}; class=0x{pointer:X}; type={managed.FullName}");
+            return managed;
         }
-        catch
+        catch (Exception error)
         {
-            // A candidate is accepted only when every metadata lookup succeeds.
+            Reject($"class pointer 0x{pointer:X} failed at {stage} ({error.GetType().Name}: {error.Message})");
             return null;
         }
     }
