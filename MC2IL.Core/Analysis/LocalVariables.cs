@@ -680,8 +680,12 @@ public static class LocalVariables
                     break;
                 case OpCode.Phi:
                 {
-                    var traceRuntimeClassPhi = method.Name == "GetFirstMapConfig"
-                        && method.DeclaringType?.FullName == "COW.RoomCreateRuleDataManager"
+                    var traceRuntimeClassPhi = method.DeclaringType?.FullName switch
+                    {
+                        "COW.RoomCreateRuleDataManager" => method.Name is "GetFirstMapConfig" or "GetCSShopWeaponList",
+                        "COW.UIModelCustomRoom" => method.Name == "InitDefaultCSSettingFromConfig",
+                        _ => false,
+                    }
                         && instruction.Operands.FirstOrDefault() is LocalVariable { Type: null }
                         && instruction.Operands.Skip(1).OfType<LocalVariable>()
                             .Any(input => input.Type is RuntimeClassTypeAnalysisContext or StaticFieldStorageTypeAnalysisContext);
