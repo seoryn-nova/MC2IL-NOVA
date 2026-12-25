@@ -72,8 +72,12 @@ public static class MetadataInitGuardRemover
     private static void RemoveArmV7CctorGuards(
         MethodAnalysisContext method, long hasCctorFlagOffset, long cctorFinishedOffset)
         => RemoveArmV7CctorGuardsCore(method.ControlFlowGraph!, hasCctorFlagOffset, cctorFinishedOffset,
-            traceTarget: method.Name == "InitDefaultCSSettingFromConfig"
-                && method.DeclaringType?.FullName == "COW.UIModelCustomRoom",
+            traceTarget: method.DeclaringType?.FullName switch
+            {
+                "COW.UIModelCustomRoom" => method.Name == "InitDefaultCSSettingFromConfig",
+                "COW.RoomCreateRuleDataManager" => method.Name is "GetFirstMapConfig" or "GetCSShopWeaponList",
+                _ => false,
+            },
             metadataVersion: method.AppContext.MetadataVersion);
 
     private static void RemoveArmV7CctorGuardsCore(
@@ -114,6 +118,8 @@ public static class MetadataInitGuardRemover
         // the same target appearing behind at least two independent class guards.
         var rawClassInitTargets = FindArmV7ClassInitTargets(
             cfg, definitions, hasCctorFlagOffset, cctorFinishedOffset);
+        if (traceTarget)
+            Console.WriteLine($"[ARMV7_CCTOR_TARGETS] validated={string.Join(",", rawClassInitTargets.Select(target => $"0x{target:X}"))}");
 
         var discardedLoads = new HashSet<Instruction>();
         foreach (var guard in cfg.Blocks.ToArray())
