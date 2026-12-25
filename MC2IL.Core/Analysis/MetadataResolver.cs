@@ -297,6 +297,18 @@ public static class MetadataResolver
                         instruction.SetOperand(i, method.AppContext.ResolveIl2CppType(typeGlobal));
                         continue;
                     }
+                    // On this Unity 2018.x ARMv7 build, some global slots contain
+                    // Il2CppClass* values rather than Il2CppType* values. The class embeds
+                    // its byval_arg Il2CppType at +0x10; accept it only after matching both
+                    // native name strings against the recovered metadata definition.
+                    if (!isArm64WordLiteral
+                        && TryResolveFfnovaClassPointerAtAddress(method, address) is { } classType)
+                    {
+                        instruction.SetOperand(i, classType);
+                        TraceFfnovaFieldResolution(method,
+                            $"RESOLVED Il2CppClass slot=0x{address:X}; type={classType.FullName}");
+                        continue;
+                    }
                 }
 
                 // Method metadata usage (MethodInfo*). On metadata v27+ GetMethodGlobalByAddress can return
@@ -433,6 +445,64 @@ public static class MetadataResolver
         => usage.IsValid
             || usage.Type == MetadataUsageType.MethodRef
             && usage.RawValue < libContext.Metadata.AllGenericMethodSpecs.Length;
+
+    // Unity 2018.x ARMv7 Il2CppClass begins with image, gc_desc, name,
+    // namespace, then the inline 8-byte Il2CppType byval_arg at byte offset 0x10.
+    // Resolve only file-backed class records whose native name/namespace agree with
+    // the embedded type's metadata definition. BSS-only runtime objects intentionally
+    // remain unresolved because their bytes are not present in the ELF file.
+    private static TypeAnalysisContext? TryResolveFfnovaClassPointerAtAddress(MethodAnalysisContext method, ulong slotAddress)
+    {
+        var app = method.AppContext;
+        var binary = app.Binary;
+        var libContext = app.LibMC2ILContext;
+        if (!binary.is32Bit || app.MetadataVersion != 24.1f
+            || !binary.TryMapVirtualAddressToRaw(slotAddress, out var slotRaw)
+            || slotRaw < 0 || slotRaw > binary.RawLength - 4)
+            return null;
+
+        var klass = binary.ReadPointerAtVirtualAddress(slotAddress);
+        if (klass == 0 || (klass & 3) != 0
+            || !binary.TryMapVirtualAddressToRaw(klass, out var classRaw)
+            || classRaw < 0 || classRaw > binary.RawLength - 24)
+            return null;
+
+        // Il2CppClass fields at offsets 0, 8 and 12 are respectively image, name and namespace.
+        var image = binary.ReadPointerAtVirtualAddress(klass);
+        var nameAddress = binary.ReadPointerAtVirtualAddress(klass + 8);
+        var namespaceAddress = binary.ReadPointerAtVirtualAddress(klass + 12);
+        if (image == 0 || nameAddress == 0 || namespaceAddress == 0
+            || !binary.TryMapVirtualAddressToRaw(image, out var imageRaw) || imageRaw < 0
+            || !binary.TryMapVirtualAddressToRaw(nameAddress, out var nameRaw) || nameRaw < 0
+            || !binary.TryMapVirtualAddressToRaw(namespaceAddress, out var namespaceRaw) || namespaceRaw < 0)
+            return null;
+
+        var nativeName = ReadNativeUtf8String(libContext, nameAddress);
+        var nativeNamespace = ReadNativeUtf8String(libContext, namespaceAddress);
+        if (string.IsNullOrEmpty(nativeName) || nativeNamespace == null)
+            return null;
+
+        try
+        {
+            // byval_arg is an inline Il2CppType, not an Il2CppType*.
+            var byValType = binary.ReadReadableAtVirtualAddress<LibMC2IL.Metadata.Il2CppType>(klass + 16);
+            if (byValType.Type is not (LibMC2IL.BinaryStructures.Il2CppTypeEnum.IL2CPP_TYPE_CLASS
+                or LibMC2IL.BinaryStructures.Il2CppTypeEnum.IL2CPP_TYPE_VALUETYPE))
+                return null;
+
+            var typeDefinition = byValType.AsClass();
+            if (!string.Equals(typeDefinition.Name, nativeName, StringComparison.Ordinal)
+                || !string.Equals(typeDefinition.Namespace ?? string.Empty, nativeNamespace, StringComparison.Ordinal))
+                return null;
+
+            return app.ResolveIl2CppType(byValType);
+        }
+        catch
+        {
+            // A candidate is accepted only when every metadata lookup succeeds.
+            return null;
+        }
+    }
 
     private static void ResolveIndirectElfMetadataUsages(MethodAnalysisContext method)
     {
