@@ -1259,6 +1259,10 @@ public static class LocalVariables
     private static bool SameRuntimeHandleType(TypeAnalysisContext left, TypeAnalysisContext right) =>
         (left, right) switch
         {
+            (RuntimeClassTypeAnalysisContext a, RuntimeClassTypeAnalysisContext b) =>
+                SameType(a.RepresentedType, b.RepresentedType),
+            (StaticFieldStorageTypeAnalysisContext a, StaticFieldStorageTypeAnalysisContext b) =>
+                SameType(a.OwnerType, b.OwnerType),
             (RuntimeMethodInfoAnalysisContext a, RuntimeMethodInfoAnalysisContext b) =>
                 ReferenceEquals(a.RepresentedMethod, b.RepresentedMethod),
             (RuntimeFieldInfoAnalysisContext a, RuntimeFieldInfoAnalysisContext b) =>
