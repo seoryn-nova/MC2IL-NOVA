@@ -65,12 +65,12 @@ public class GuardRemovalSafetyTests
 
             instructions.Add(new Instruction(0, OpCode.Move, klass, new MemoryOperand(null, null, 0x5000)));
             instructions.Add(new Instruction(0, OpCode.Move, otherClass, new MemoryOperand(null, null, 0x6000)));
+            instructions.Add(new Instruction(0, OpCode.Move, otherFinished, Imm(1)));
             instructions.Add(new Instruction(0, OpCode.Move, flag, new MemoryOperand(klass, null, 0xBF)) { MemoryAccessSize = 1 });
             instructions.Add(new Instruction(0, OpCode.And, masked, flag, Imm(2)));
             instructions.Add(new Instruction(0, OpCode.CheckEqual, flagIsZero, masked, Imm(0)));
             instructions.Add(new Instruction(0, OpCode.ConditionalJump, merge, flagIsZero));
             instructions.Add(new Instruction(0, OpCode.Move, finished, new MemoryOperand(klass, null, 0x70)) { MemoryAccessSize = 4 });
-            instructions.Add(new Instruction(0, OpCode.Move, otherFinished, new MemoryOperand(klass, null, 0x74)) { MemoryAccessSize = 4 });
             instructions.Add(new Instruction(0, OpCode.CheckNotEqual, isFinished, finished, Imm(0)));
             instructions.Add(new Instruction(0, OpCode.ConditionalJump, merge, isFinished));
             instructions.Add(new Instruction(0, OpCode.Call, new Immediate((long)target), result,
