@@ -485,7 +485,7 @@ public static class MetadataResolver
         try
         {
             // byval_arg is an inline Il2CppType, not an Il2CppType*.
-            var byValType = binary.ReadReadableAtVirtualAddress<LibMC2IL.Metadata.Il2CppType>(klass + 16);
+            var byValType = binary.ReadReadableAtVirtualAddress<LibMC2IL.BinaryStructures.Il2CppType>(klass + 16);
             if (byValType.Type is not (LibMC2IL.BinaryStructures.Il2CppTypeEnum.IL2CPP_TYPE_CLASS
                 or LibMC2IL.BinaryStructures.Il2CppTypeEnum.IL2CPP_TYPE_VALUETYPE))
                 return null;
