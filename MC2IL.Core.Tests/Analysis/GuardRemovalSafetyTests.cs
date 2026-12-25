@@ -133,6 +133,21 @@ public class GuardRemovalSafetyTests
     }
 
     [Test]
+    public void FindsRawArmV7ClassInitTargetOnlyFromMatchingGuardArguments()
+    {
+        var graph = ArmV7RawCctorGuards(0x775150, 0x775150);
+        var definitions = new Dictionary<LocalVariable, Instruction>();
+        foreach (var instruction in graph.Instructions)
+            if (instruction.Destination is LocalVariable destination)
+                definitions[destination] = instruction;
+
+        var targets = MetadataInitGuardRemover.FindArmV7ClassInitTargets(
+            graph, definitions, hasCctorFlagOffset: 0xBF, cctorFinishedOffset: 0x70);
+
+        Assert.That(targets, Does.Contain(0x775150ul));
+    }
+
+    [Test]
     public void RemovesRepeatedRawArmV7ClassInitCallsWithMatchingClassAndCctorArguments()
     {
         var graph = ArmV7RawCctorGuards(0x775150, 0x775150);
