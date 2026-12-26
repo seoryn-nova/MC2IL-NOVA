@@ -139,7 +139,9 @@ public sealed class CSharpOutputFormat : MC2ILOutputFormat
         using var module = new PEFile(path, PEStreamOptions.PrefetchEntireImage);
         var resolver = new SafeAssemblyResolver(new UniversalAssemblyResolver(path, throwOnError: false,
             module.DetectTargetFrameworkId(), module.DetectRuntimePack(), PEStreamOptions.PrefetchMetadata));
-        var settings = new DecompilerSettings
+        // Free Fire 1.62.2 targets Unity 2018.4.11f1, whose scripting compiler is C# 7.3.
+        // Generate source at that language level rather than ILSpy's modern default.
+        var settings = new DecompilerSettings(LanguageVersion.CSharp7_3)
         {
             ThrowOnAssemblyResolveErrors = false,
             UseNestedDirectoriesForNamespaces = true,
