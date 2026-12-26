@@ -30,4 +30,5 @@ public class MC2ILRuntimeArgs
     public bool LowMemoryMode;
     public bool ReuseSingletonInstances;
     public IReadOnlyList<string> RecoverySelectors = [];
+    public IReadOnlyList<string>? RecoveryAssemblyNames;
 }
