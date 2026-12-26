@@ -16,6 +16,11 @@ public class ArmV7BlockTransferTests
         public override ulong UnderlyingPointer => thumb ? 0x1001UL : 0x1000UL;
     }
 
+    private sealed class SyntheticMethodAtAddress(ulong address) : MethodAnalysisContext(null!)
+    {
+        public override ulong UnderlyingPointer => address;
+    }
+
     private sealed class SyntheticVoidMethod(ApplicationAnalysisContext app)
         : MethodAnalysisContext(null, app.SystemTypes.SystemObjectType)
     {
@@ -111,6 +116,115 @@ public class ArmV7BlockTransferTests
         Assert.That(((Immediate)code[1].Operands[0]).Value, Is.EqualTo(-4));
     }
 
+
+    [Test]
+    public void VfpPushStoresDoubleRegisterAndDecrementsStackByEightBytes()
+    {
+        // Exact VFP prologue instruction from COWGameEntry.Restart: vpush {d8}.
+        var code = Lift("028B2DED");
+
+        Assert.That(code.Select(i => i.OpCode),
+            Is.EqualTo(new[] { OpCode.ShiftStack, OpCode.Move }));
+        Assert.That(((Immediate)code[0].Operands[0]).Value, Is.EqualTo(-8));
+        Assert.That(((StackOffset)code[1].Operands[0]).Offset, Is.Zero);
+        Assert.That(((Register)code[1].Operands[1]).Name, Is.EqualTo("d8"));
+        Assert.That(code[1].MemoryAccessSize, Is.EqualTo(8));
+        Assert.That(code[1].OperandWidth, Is.EqualTo(64));
+        Assert.That(code.Any(i => i.OpCode == OpCode.NotImplemented), Is.False);
+    }
+
+    [Test]
+    public void VfpPopRestoresDoubleRegisterAndIncrementsStackByEightBytes()
+    {
+        // Exact VFP epilogue instruction from COWGameEntry.Restart: vpop {d8}.
+        var code = Lift("028BBDEC");
+
+        Assert.That(code.Select(i => i.OpCode),
+            Is.EqualTo(new[] { OpCode.Move, OpCode.ShiftStack }));
+        Assert.That(((Register)code[0].Operands[0]).Name, Is.EqualTo("d8"));
+        Assert.That(((StackOffset)code[0].Operands[1]).Offset, Is.Zero);
+        Assert.That(code[0].MemoryAccessSize, Is.EqualTo(8));
+        Assert.That(code[0].OperandWidth, Is.EqualTo(64));
+        Assert.That(((Immediate)code[1].Operands[0]).Value, Is.EqualTo(8));
+        Assert.That(code.Any(i => i.OpCode == OpCode.NotImplemented), Is.False);
+    }
+
+    [Test]
+    public void VfpPushAndPopHandleContiguousDoubleRegisterLists()
+    {
+        // vpush {d8, d9}; vpop {d8, d9}
+        var push = Lift("048B2DED");
+        var pop = Lift("048BBDEC");
+
+        Assert.That(((Immediate)push[0].Operands[0]).Value, Is.EqualTo(-16));
+        Assert.That(push.Skip(1).Select(i => ((StackOffset)i.Operands[0]).Offset),
+            Is.EqualTo(new[] { 0, 8 }));
+        Assert.That(push.Skip(1).Select(i => ((Register)i.Operands[1]).Name),
+            Is.EqualTo(new[] { "d8", "d9" }));
+        Assert.That(push.Skip(1).All(i => i.MemoryAccessSize == 8 && i.OperandWidth == 64), Is.True);
+
+        Assert.That(pop.Take(2).Select(i => ((Register)i.Operands[0]).Name),
+            Is.EqualTo(new[] { "d8", "d9" }));
+        Assert.That(pop.Take(2).Select(i => ((StackOffset)i.Operands[1]).Offset),
+            Is.EqualTo(new[] { 0, 8 }));
+        Assert.That(((Immediate)pop[2].Operands[0]).Value, Is.EqualTo(16));
+        Assert.That(pop.Take(2).All(i => i.MemoryAccessSize == 8 && i.OperandWidth == 64), Is.True);
+    }
+
+    [Test]
+    public void ExactFreeFire1622CowGameEntryRestartBodyLiftsWithoutNotImplemented()
+    {
+        // Exact 296-byte method range extracted from the SHA-256-pinned Free Fire
+        // 1.62.2 ARMv7 libil2cpp.so at VA 0x00A183A4.
+        const string hex =
+            "104c2de908b08de2028b2ded0040a0e1f0009fe500008fe00000d0e5000050e30600001a" +
+            "e0009fe500009fe7000090e59d36f5ebd4009fe50110a0e30010cfe7cc009fe500009fe7" +
+            "000090e5bf10d0e5020011e30300000a701090e5000051e30000001a5073f5eb0000a0e3" +
+            "914151ebdae7ffeb9c009fe500009fe7000090e5bf10d0e5020011e30600000a701090e5" +
+            "000051e30300001a4373f5eb78009fe500009fe7000090e570109fe5483600e35c2090e5" +
+            "01109fe7000091e5031082e0008a91edbf10d0e5020011e30600000a701090e5000051e3" +
+            "0300001a3273f5eb3c009fe500009fe7000090e5c80af7ee5c0090e5020bc0ed0400a0e1" +
+            "028bbdec104cbde886faffeaa0c8710314dd630378c87103fcdc6303b43f63038c3f6303" +
+            "0cd96303dcd86303";
+        var rawBytes = Convert.FromHexString(hex);
+        Assert.That(rawBytes, Has.Length.EqualTo(296));
+
+        var method = new SyntheticMethodAtAddress(0x00A183A4UL)
+        {
+            RawBytes = new MC2IL.Core.BinarySlice(rawBytes)
+        };
+
+        using var disassembler = CapstoneDisassembler.CreateArmDisassembler(ArmDisassembleMode.Arm);
+        disassembler.EnableInstructionDetails = true;
+        var native = disassembler.Iterate(rawBytes, 0x00A183A4).ToList();
+        var code = new ArmV7InstructionSet.Lifter(method, native).Lift();
+
+        Assert.That(code.Any(i => i.OpCode == OpCode.NotImplemented), Is.False,
+            "The exact Restart method must lift without NotImplemented after VFP stack support.");
+
+        var stackAdjustments = code
+            .Where(i => i.OpCode == OpCode.ShiftStack)
+            .Select(i => ((Immediate)i.Operands[0]).Value)
+            .ToArray();
+        Assert.That(stackAdjustments, Does.Contain(-8));
+        Assert.That(stackAdjustments, Does.Contain(8));
+
+        var savedD8 = code.Single(i =>
+            i.OpCode == OpCode.Move
+            && i.Operands[0] is StackOffset
+            && i.Operands[1] is Register { Name: "d8" });
+        Assert.That(((StackOffset)savedD8.Operands[0]).Offset, Is.Zero);
+        Assert.That(savedD8.MemoryAccessSize, Is.EqualTo(8));
+        Assert.That(savedD8.OperandWidth, Is.EqualTo(64));
+
+        var restoredD8 = code.Single(i =>
+            i.OpCode == OpCode.Move
+            && i.Operands[0] is Register { Name: "d8" }
+            && i.Operands[1] is StackOffset);
+        Assert.That(((StackOffset)restoredD8.Operands[1]).Offset, Is.Zero);
+        Assert.That(restoredD8.MemoryAccessSize, Is.EqualTo(8));
+        Assert.That(restoredD8.OperandWidth, Is.EqualTo(64));
+    }
 
     [Test]
     public void NeonQImmediateAndVst1DoubleRegisterWritebackAreLowered()
