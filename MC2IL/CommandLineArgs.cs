@@ -48,6 +48,9 @@ public class CommandLineArgs
     [Option("list-assemblies", HelpText = "List the assemblies in the specified game and exit without exporting.")]
     public bool ListAssemblies { get; set; }
 
+    [Option("list-types", HelpText = "List exact IL2CPP type names and exit without exporting. Can be restricted with --csharp-assemblies.")]
+    public bool ListTypes { get; set; }
+
     [Option("find-method", HelpText = "Find method declarations whose name contains the supplied text, print their full recovery selectors, and exit without exporting.")]
     public string? FindMethod { get; set; }
 
