@@ -502,6 +502,17 @@ internal static class Program
 
         ConsoleLogger.ShowVerbose = options.Verbose;
 
+        var recoverySelectors = options.RecoverySelectors.ToList();
+        if (options.RecoverySelectorsFile is { Length: > 0 } selectorsPath)
+        {
+            if (!File.Exists(selectorsPath))
+                throw new SoftException($"Recovery selector file was not found: {selectorsPath}");
+
+            recoverySelectors.AddRange(File.ReadLines(selectorsPath)
+                .Select(line => line.Trim())
+                .Where(line => line.Length != 0 && !line.StartsWith('#')));
+        }
+
 #pragma warning disable IL2026 // RequiresUnreferencedCode
         MC2ILApi.Init(options.PluginsDirectory);
 #pragma warning restore IL2026
@@ -526,7 +537,7 @@ internal static class Program
         if (!options.AreForceOptionsValid)
             throw new SoftException("Invalid force option configuration");
 
-        if (options.ListAssemblies && (options.OutputFormatIds.Any() || options.CSharpAssemblies != null || options.RecoverySelectors.Any()))
+        if (options.ListAssemblies && (options.OutputFormatIds.Any() || options.CSharpAssemblies != null || recoverySelectors.Any()))
             throw new SoftException("--list-assemblies lists assemblies without exporting. Run it without --output-as, --csharp-assemblies or --recover-only.");
 
         if (options.FindMethod is not null)
@@ -534,7 +545,7 @@ internal static class Program
             if (string.IsNullOrWhiteSpace(options.FindMethod))
                 throw new SoftException("--find-method requires a nonempty method name or fragment.");
             if (options.ListAssemblies || options.OutputFormatIds.Any() || options.CSharpAssemblies != null
-                || options.RecoverySelectors.Any() || options.ProcessorsToUse.Any()
+                || recoverySelectors.Any() || options.ProcessorsToUse.Any()
                 || options.ProcessorConfigOptions.Any() || options.WasmFrameworkFilePath != null
                 || options.StringsMinimumLength != null)
                 throw new SoftException("--find-method is a metadata lookup. Use it without output formats, processors, --list-assemblies or --recover-only.");
@@ -598,7 +609,7 @@ internal static class Program
 
         result.LowMemoryMode = options.LowMemoryMode;
         result.ReuseSingletonInstances = options.ReuseSingletonInstances;
-        result.RecoverySelectors = options.RecoverySelectors.ToArray();
+        result.RecoverySelectors = recoverySelectors.Distinct(StringComparer.Ordinal).ToArray();
         result.FindMethodName = options.FindMethod;
 
         // if(string.IsNullOrEmpty(options.OutputFormatId))      // throw new SoftException("No output format specified, so nothing to do!");
