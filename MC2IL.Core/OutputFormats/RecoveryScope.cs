@@ -21,8 +21,35 @@ public sealed class RecoveryScope
     public IEnumerable<string> TopLevelTypesIn(string assemblyFileName) =>
         _topLevelTypes.TryGetValue(assemblyFileName, out var types) ? types : Enumerable.Empty<string>();
 
-    public static RecoveryScope Resolve(ApplicationAnalysisContext context, IEnumerable<string> selectors)
+    public static RecoveryScope Resolve(
+        ApplicationAnalysisContext context,
+        IEnumerable<string> selectors,
+        IEnumerable<string>? selectedAssemblyNames = null)
     {
+        HashSet<AssemblyAnalysisContext>? selectedAssemblies = null;
+        if (selectedAssemblyNames is not null)
+        {
+            selectedAssemblies = new HashSet<AssemblyAnalysisContext>();
+            foreach (var name in selectedAssemblyNames.Distinct(StringComparer.OrdinalIgnoreCase))
+            {
+                var matches = context.Assemblies
+                    .Where(assembly => string.Equals(assembly.Name, name, StringComparison.OrdinalIgnoreCase)
+                        || name.EndsWith(".dll", StringComparison.OrdinalIgnoreCase)
+                            && string.Equals(assembly.Name, name.Substring(0, name.Length - 4), StringComparison.OrdinalIgnoreCase))
+                    .ToArray();
+                if (matches.Length != 1)
+                {
+                    var problem = matches.Length == 0 ? "was not found" : "is ambiguous";
+                    throw new ArgumentException($"Recovery assembly '{name}' {problem}.");
+                }
+
+                selectedAssemblies.Add(matches[0]);
+            }
+
+            if (selectedAssemblies.Count == 0)
+                throw new ArgumentException("At least one recovery assembly must be selected.");
+        }
+
         var wholeTypes = new HashSet<string>(StringComparer.Ordinal);
         var methodsByType = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
         var missing = new HashSet<(string Type, string? Method)>();
@@ -53,6 +80,9 @@ public sealed class RecoveryScope
         var result = new RecoveryScope();
         foreach (var type in context.AllTypes)
         {
+            if (selectedAssemblies is not null && !selectedAssemblies.Contains(type.DeclaringAssembly))
+                continue;
+
             if (AsmResolverAssemblyPopulator.IsTypeContextModule(type))
                 continue;
 
