@@ -48,6 +48,9 @@ public class CommandLineArgs
     [Option("list-assemblies", HelpText = "List the assemblies in the specified game and exit without exporting.")]
     public bool ListAssemblies { get; set; }
 
+    [Option("list-types", HelpText = "List exact IL2CPP type names and exit without exporting. Can be restricted with --csharp-assemblies.")]
+    public bool ListTypes { get; set; }
+
     [Option("find-method", HelpText = "Find method declarations whose name contains the supplied text, print their full recovery selectors, and exit without exporting.")]
     public string? FindMethod { get; set; }
 
@@ -57,6 +60,9 @@ public class CommandLineArgs
 
     [Option("recover-only", HelpText = "Recover only the specified types or methods (Full.Type or Full.Type::Method; comma-separated). Applies to csharp and dll_il_recovery.", Separator = ',')]
     public IEnumerable<string> RecoverySelectors { get; set; } = new List<string>();
+
+    [Option("recover-only-file", HelpText = "Read additional recovery selectors from a UTF-8 text file, one full type name or Type::Method selector per line. Blank lines and lines beginning with # are ignored.")]
+    public string? RecoverySelectorsFile { get; set;}
 
     [Option("csharp-assemblies", HelpText = "Limit C# output to a comma-separated list of assembly names. Use with --output-as csharp.")]
     public string? CSharpAssemblies { get; set; }
