@@ -575,7 +575,8 @@ internal static class Program
         {
             ListAssemblies = options.ListAssemblies,
             ListTypes = options.ListTypes,
-            ListTypesAssemblies = assemblyNames
+            ListTypesAssemblies = assemblyNames,
+            RecoveryAssemblyNames = assemblyNames
         };
 
         if (options.ForcedBinaryPath == null)
@@ -841,13 +842,16 @@ internal static class Program
         if (runtimeArgs.ListTypes)
         {
             var selectedAssemblies = runtimeArgs.ListTypesAssemblies is { Count: > 0 }
-                ? new HashSet<string>(runtimeArgs.ListTypesAssemblies, StringComparer.OrdinalIgnoreCase)
+                ? MC2ILApi.CurrentAppContext.Assemblies
+                    .Where(assembly => runtimeArgs.ListTypesAssemblies.Any(name =>
+                        string.Equals(assembly.Name, name, StringComparison.OrdinalIgnoreCase)
+                        || name.EndsWith(".dll", StringComparison.OrdinalIgnoreCase)
+                            && string.Equals(assembly.Name, name.Substring(0, name.Length - 4), StringComparison.OrdinalIgnoreCase)))
+                    .ToHashSet()
                 : null;
 
             var types = MC2ILApi.CurrentAppContext.AllTypes
-                .Where(type => selectedAssemblies == null
-                    || selectedAssemblies.Contains(type.DeclaringAssembly.CleanAssemblyName)
-                    || selectedAssemblies.Contains(type.DeclaringAssembly.Name))
+                .Where(type => selectedAssemblies == null || selectedAssemblies.Contains(type.DeclaringAssembly))
                 .OrderBy(type => type.FullName, StringComparer.Ordinal)
                 .ToList();
 
@@ -911,7 +915,10 @@ internal static class Program
         {
             try
             {
-                var scope = RecoveryScope.Resolve(MC2ILApi.CurrentAppContext, runtimeArgs.RecoverySelectors);
+                var scope = RecoveryScope.Resolve(
+                    MC2ILApi.CurrentAppContext,
+                    runtimeArgs.RecoverySelectors,
+                    runtimeArgs.RecoveryAssemblyNames);
                 MC2ILApi.CurrentAppContext.RecoveryScope = scope;
                 Logger.InfoNewline($"Selected {scope.MethodCount} method declarations for scoped recovery.");
             }
