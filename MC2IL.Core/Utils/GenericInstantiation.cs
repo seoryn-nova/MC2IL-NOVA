@@ -127,7 +127,7 @@ internal static class GenericInstantiation
     }
 
     public static bool HasAnyGenericParameters(this TypeAnalysisContext type)
-        => HasAnyGenericParameters(type, new HashSet<TypeAnalysisContext>(ReferenceEqualityComparer.Instance));
+        => HasAnyGenericParameters(type, new HashSet<TypeAnalysisContext>(TypeContextReferenceComparer.Instance));
 
     private static bool HasAnyGenericParameters(TypeAnalysisContext type, HashSet<TypeAnalysisContext> visited)
     {
