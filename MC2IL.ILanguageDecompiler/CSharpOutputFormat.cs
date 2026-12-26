@@ -69,8 +69,14 @@ public sealed class CSharpOutputFormat : MC2ILOutputFormat
             var assemblies = Directory.GetFiles(recoveryDirectory, "*.dll");
             Array.Sort(assemblies, StringComparer.Ordinal);
             if (_keepDlls)
+            {
                 foreach (var path in assemblies)
                     File.Copy(path, Path.Combine(outputRoot, Path.GetFileName(path)), overwrite: true);
+
+                var auditPath = Path.Combine(recoveryDirectory, "recovery-audit.json");
+                if (File.Exists(auditPath))
+                    File.Copy(auditPath, Path.Combine(outputRoot, Path.GetFileName(auditPath)), overwrite: true);
+            }
 
             var sourceAssemblies = assemblies
                 .Where(path => selectedFiles == null || selectedFiles.Contains(Path.GetFileName(path)))
