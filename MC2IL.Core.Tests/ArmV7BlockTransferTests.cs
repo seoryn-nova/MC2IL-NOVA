@@ -17,9 +17,15 @@ public class ArmV7BlockTransferTests
     }
 
     private sealed class SyntheticMethodAtAddress(ulong address, ApplicationAnalysisContext app)
-        : MethodAnalysisContext(app)
+        : MethodAnalysisContext(null, app.SystemTypes.SystemObjectType)
     {
+        private readonly ApplicationAnalysisContext _app = app;
+
         public override ulong UnderlyingPointer => address;
+        public override string DefaultName => "SyntheticVoidMethodAtAddress";
+        public override TypeAnalysisContext DefaultReturnType => _app.SystemTypes.SystemVoidType;
+        public override MethodAttributes DefaultAttributes => MethodAttributes.Private | MethodAttributes.Static;
+        public override MethodImplAttributes DefaultImplAttributes => MethodImplAttributes.Managed;
     }
 
     private sealed class SyntheticVoidMethod(ApplicationAnalysisContext app)
