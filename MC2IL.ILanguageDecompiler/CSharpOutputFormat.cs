@@ -153,7 +153,8 @@ public sealed class CSharpOutputFormat : MC2ILOutputFormat
 
         if (selectedTypes != null)
         {
-            var remaining = new HashSet<string>(selectedTypes, StringComparer.Ordinal);
+            var selectedTypeNames = new HashSet<string>(selectedTypes, StringComparer.Ordinal);
+            var foundTypeNames = new HashSet<string>(StringComparer.Ordinal);
             var source = new CSharpDecompiler(module, resolver, settings);
             var usedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var metadata = module.Metadata;
@@ -165,8 +166,9 @@ public sealed class CSharpOutputFormat : MC2ILOutputFormat
                 var ns = metadata.GetString(type.Namespace);
                 var name = metadata.GetString(type.Name);
                 var fullName = string.IsNullOrEmpty(ns) ? name : ns + "." + name;
-                if (!remaining.Remove(fullName))
+                if (!selectedTypeNames.Contains(fullName))
                     continue;
+                foundTypeNames.Add(fullName);
 
                 var relativePath = WholeProjectDecompiler.GetFileNameForType(ns, name, ".cs",
                     settings.UseNestedDirectoriesForNamespaces);
@@ -182,7 +184,7 @@ public sealed class CSharpOutputFormat : MC2ILOutputFormat
                     "// Scoped export: only selected method bodies were recovered." + Environment.NewLine + text);
             }
 
-            foreach (var type in remaining.OrderBy(type => type, StringComparer.Ordinal))
+            foreach (var type in selectedTypeNames.Except(foundTypeNames).OrderBy(type => type, StringComparer.Ordinal))
                 Logger.WarnNewline($"Selected type {type} was not found in {module.Name}.", "CSharpOutput");
             return;
         }
