@@ -113,6 +113,64 @@ public class ArmV7BlockTransferTests
 
 
     [Test]
+    public void VfpPushStoresDoubleRegisterAndDecrementsStackByEightBytes()
+    {
+        // Exact VFP prologue instruction from COWGameEntry.Restart:
+        // vpush {d8}
+        var code = Lift("028B2DED");
+
+        Assert.That(code.Select(i => i.OpCode),
+            Is.EqualTo(new[] { OpCode.ShiftStack, OpCode.Move }));
+        Assert.That(((Immediate)code[0].Operands[0]).Value, Is.EqualTo(-8));
+        Assert.That(code[1].Operands[0], Is.TypeOf<StackOffset>());
+        Assert.That(((StackOffset)code[1].Operands[0]).Offset, Is.Zero);
+        Assert.That(((Register)code[1].Operands[1]).Name, Is.EqualTo("d8"));
+        Assert.That(code[1].MemoryAccessSize, Is.EqualTo(8));
+        Assert.That(code[1].OperandWidth, Is.EqualTo(64));
+        Assert.That(code.Any(i => i.OpCode == OpCode.NotImplemented), Is.False);
+    }
+
+    [Test]
+    public void VfpPopRestoresDoubleRegisterAndIncrementsStackByEightBytes()
+    {
+        // Exact VFP epilogue instruction from COWGameEntry.Restart:
+        // vpop {d8}
+        var code = Lift("028BBDEC");
+
+        Assert.That(code.Select(i => i.OpCode),
+            Is.EqualTo(new[] { OpCode.Move, OpCode.ShiftStack }));
+        Assert.That(((Register)code[0].Operands[0]).Name, Is.EqualTo("d8"));
+        Assert.That(code[0].Operands[1], Is.TypeOf<StackOffset>());
+        Assert.That(((StackOffset)code[0].Operands[1]).Offset, Is.Zero);
+        Assert.That(code[0].MemoryAccessSize, Is.EqualTo(8));
+        Assert.That(code[0].OperandWidth, Is.EqualTo(64));
+        Assert.That(((Immediate)code[1].Operands[0]).Value, Is.EqualTo(8));
+        Assert.That(code.Any(i => i.OpCode == OpCode.NotImplemented), Is.False);
+    }
+
+    [Test]
+    public void VfpPushAndPopHandleContiguousDoubleRegisterLists()
+    {
+        // vpush {d8, d9}; vpop {d8, d9}
+        var push = Lift("048B2DED");
+        var pop = Lift("048BBDEC");
+
+        Assert.That(((Immediate)push[0].Operands[0]).Value, Is.EqualTo(-16));
+        Assert.That(push.Skip(1).Select(i => ((StackOffset)i.Operands[0]).Offset),
+            Is.EqualTo(new[] { 0, 8 }));
+        Assert.That(push.Skip(1).Select(i => ((Register)i.Operands[1]).Name),
+            Is.EqualTo(new[] { "d8", "d9" }));
+        Assert.That(push.Skip(1).All(i => i.MemoryAccessSize == 8 && i.OperandWidth == 64), Is.True);
+
+        Assert.That(pop.Take(2).Select(i => ((Register)i.Operands[0]).Name),
+            Is.EqualTo(new[] { "d8", "d9" }));
+        Assert.That(pop.Take(2).Select(i => ((StackOffset)i.Operands[1]).Offset),
+            Is.EqualTo(new[] { 0, 8 }));
+        Assert.That(((Immediate)pop[2].Operands[0]).Value, Is.EqualTo(16));
+        Assert.That(pop.Take(2).All(i => i.MemoryAccessSize == 8 && i.OperandWidth == 64), Is.True);
+    }
+
+    [Test]
     public void NeonQImmediateAndVst1DoubleRegisterWritebackAreLowered()
     {
         // Exact ARM bytes observed in Free Fire 1.62.2 Player.TakeDamage:
