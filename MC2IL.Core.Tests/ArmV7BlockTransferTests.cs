@@ -208,8 +208,13 @@ public class ArmV7BlockTransferTests
         var native = disassembler.Iterate(rawBytes, 0x00A183A4).ToList();
         var code = new ArmV7InstructionSet.Lifter(method, native).Lift();
 
-        Assert.That(code.Any(i => i.OpCode == OpCode.NotImplemented), Is.False,
-            "The exact Restart method must lift without NotImplemented after VFP stack support.");
+        var unsupportedInstructions = code
+            .Where(i => i.OpCode == OpCode.NotImplemented)
+            .Select(i => i.Operands.FirstOrDefault()?.ToString() ?? i.ToString())
+            .ToArray();
+        Assert.That(unsupportedInstructions, Is.Empty,
+            "The exact Restart method must lift without NotImplemented after VFP stack support. Unsupported: "
+            + string.Join(" | ", unsupportedInstructions));
 
         var stackAdjustments = code
             .Where(i => i.OpCode == OpCode.ShiftStack)
