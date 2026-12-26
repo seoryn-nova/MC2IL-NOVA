@@ -58,6 +58,9 @@ public class CommandLineArgs
     [Option("recover-only", HelpText = "Recover only the specified types or methods (Full.Type or Full.Type::Method; comma-separated). Applies to csharp and dll_il_recovery.", Separator = ',')]
     public IEnumerable<string> RecoverySelectors { get; set; } = new List<string>();
 
+    [Option("recover-only-file", HelpText = "Read additional recovery selectors from a UTF-8 text file, one full type name or Type::Method selector per line. Blank lines and lines beginning with # are ignored.")]
+    public string? RecoverySelectorsFile { get; set; }
+
     [Option("csharp-assemblies", HelpText = "Limit C# output to a comma-separated list of assembly names. Use with --output-as csharp.")]
     public string? CSharpAssemblies { get; set; }
 
