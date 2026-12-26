@@ -1120,6 +1120,16 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
                     return new MemoryOperand(addend: unchecked(absolute + (uint)memory.Displacement));
                 if (_constants.TryGetValue(indexName, out var index))
                     return new MemoryOperand(addend: unchecked(absolute + index * (uint)scale + (uint)memory.Displacement));
+
+                // A PC-relative address with a runtime register index is still a
+                // valid effective address. Keep the known PC+displacement as the
+                // constant addend and preserve the unknown index as a register.
+                // Returning null here incorrectly turned common IL2CPP GOT loads
+                // such as "ldr r0, [pc, r0]" into NotImplemented.
+                return new MemoryOperand(
+                    indexRegister: Reg(indexName),
+                    addend: unchecked(absolute + (uint)memory.Displacement),
+                    scale: scale);
             }
             if (baseName == "sp" && indexName == null) return new StackOffset(memory.Displacement);
             return baseName is null or "pc" or "invalid" ? null
