@@ -283,6 +283,36 @@ public class ArmV7BlockTransferTests
     }
 
     [Test]
+    public void PcIndexedLoadAndStorePreserveUnknownRegisterIndex()
+    {
+        // LDR r3, [pc, r3] and STRB r1, [pc, r0].
+        // With an unknown index register, these are dynamic memory operands,
+        // not unsupported instructions and not constant-folded addresses.
+        var load = Lift("03309FE7");
+        Assert.That(load.Select(i => i.OpCode), Is.EqualTo(new[] { OpCode.Move }));
+        Assert.That(load.Any(i => i.OpCode == OpCode.NotImplemented), Is.False);
+        var loadAddress = (MemoryOperand)load[0].Operands[1];
+        Assert.That(loadAddress.Base, Is.Null);
+        Assert.That(((Register)loadAddress.Index!).Name, Is.EqualTo("r3"));
+        Assert.That(loadAddress.Addend, Is.EqualTo(0x1008));
+        Assert.That(loadAddress.Scale, Is.EqualTo(1));
+        Assert.That(load[0].MemoryAccessSize, Is.EqualTo(4));
+        Assert.That(load[0].OperandWidth, Is.EqualTo(32));
+
+        var store = Lift("0010CFE7");
+        Assert.That(store.Select(i => i.OpCode), Is.EqualTo(new[] { OpCode.Move }));
+        Assert.That(store.Any(i => i.OpCode == OpCode.NotImplemented), Is.False);
+        var storeAddress = (MemoryOperand)store[0].Operands[0];
+        Assert.That(storeAddress.Base, Is.Null);
+        Assert.That(((Register)storeAddress.Index!).Name, Is.EqualTo("r0"));
+        Assert.That(storeAddress.Addend, Is.EqualTo(0x1008));
+        Assert.That(storeAddress.Scale, Is.EqualTo(1));
+        Assert.That(((Register)store[0].Operands[1]).Name, Is.EqualTo("r1"));
+        Assert.That(store[0].MemoryAccessSize, Is.EqualTo(1));
+        Assert.That(store[0].OperandWidth, Is.EqualTo(32));
+    }
+
+    [Test]
     public void FreeFire1622AckBitSetterGroupsItsThreeLsInstructions()
     {
         // Exact ARMv7 bytes through the final ACK-bit move. The return epilogue is omitted
