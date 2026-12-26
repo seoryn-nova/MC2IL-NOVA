@@ -853,7 +853,11 @@ internal static class Program
 
             Logger.InfoNewline($"Found {types.Count} IL2CPP type definitions.");
             foreach (var type in types)
+            {
                 Console.WriteLine($"TYPE_SELECTOR: {type.FullName}");
+                Console.WriteLine(
+                    $"TYPE_DIAGNOSTIC: {type.FullName}|{type.DeclaringAssembly.Name}|0x{type.Definition?.Token ?? 0:X8}");
+            }
 
             CleanupExtractedFiles();
             MC2ILPluginManager.CallOnFinish();
