@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 using System.Linq;
 using System.Runtime.CompilerServices;
 using MC2IL.Core.Model.Contexts;
@@ -8,6 +9,15 @@ namespace MC2IL.Core.Utils;
 
 internal static class GenericInstantiation
 {
+    private sealed class TypeReferenceComparer : IEqualityComparer<TypeAnalysisContext>
+    {
+        public static readonly TypeReferenceComparer Instance = new();
+
+        public bool Equals(TypeAnalysisContext? x, TypeAnalysisContext? y) => ReferenceEquals(x, y);
+
+        public int GetHashCode(TypeAnalysisContext obj) => RuntimeHelpers.GetHashCode(obj);
+    }
+
     private sealed class TypeContextReferenceComparer : IEqualityComparer<TypeAnalysisContext>
     {
         public static readonly TypeContextReferenceComparer Instance = new();
