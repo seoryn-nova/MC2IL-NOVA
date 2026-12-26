@@ -510,7 +510,7 @@ internal static class Program
 
             recoverySelectors.AddRange(File.ReadLines(selectorsPath)
                 .Select(line => line.Trim())
-                .Where(line => line.Length != 0 && !line.StartsWith('#')));
+                .Where(line => line.Length != 0 && !line.StartsWith("#", StringComparison.Ordinal)));
         }
 
 #pragma warning disable IL2026 // RequiresUnreferencedCode
