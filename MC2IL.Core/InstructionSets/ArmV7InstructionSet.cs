@@ -425,6 +425,11 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
                 case ArmInstructionId.ARM_INS_NOP:
                 case ArmInstructionId.ARM_INS_IT: // Capstone attaches the condition to each covered instruction.
                     return;
+                case ArmInstructionId.ARM_INS_VPUSH:
+                case ArmInstructionId.ARM_INS_VPOP:
+                    if (TryLiftVfpStackTransfer(instruction))
+                        return;
+                    break;
                 case ArmInstructionId.ARM_INS_PUSH:
                 case ArmInstructionId.ARM_INS_POP:
                 {
@@ -955,6 +960,75 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
 
             if (returns)
                 Return();
+
+            return true;
+        }
+
+        private bool TryLiftVfpStackTransfer(ArmInstruction instruction)
+        {
+            var push = instruction.Id == ArmInstructionId.ARM_INS_VPUSH;
+            if (!push && instruction.Id != ArmInstructionId.ARM_INS_VPOP)
+                return false;
+
+            // VFP PUSH/POP is encoded as a contiguous S-register or D-register list.
+            // Capstone exposes the list entries as individual register operands.
+            // Do not reinterpret lanes, Q registers, or mixed-width lists as stack slots.
+            var operands = instruction.Details.Operands;
+            if (operands.Length == 0)
+                return false;
+
+            var registers = new List<Register>(operands.Length);
+            var registerPrefix = '\0';
+            var registerWidth = 0;
+            var previousIndex = -2;
+
+            foreach (var operand in operands)
+            {
+                if (operand.Type != ArmOperandType.Register || operand.NeonLane >= 0)
+                    return false;
+
+                var name = operand.Register.Name;
+                if (name.Length < 2 || name[0] is not ('s' or 'd')
+                    || !int.TryParse(name.Substring(1), out var index)
+                    || index is < 0 or > 31)
+                    return false;
+
+                if (registerPrefix == '\0')
+                {
+                    registerPrefix = name[0];
+                    registerWidth = registerPrefix == 'd' ? 8 : 4;
+                }
+                else if (name[0] != registerPrefix)
+                {
+                    return false;
+                }
+
+                if (index != previousIndex + 1 && previousIndex != -2)
+                    return false;
+
+                previousIndex = index;
+                registers.Add(Reg(name));
+            }
+
+            var byteCount = checked(registers.Count * registerWidth);
+            if (push)
+                Add(OpCode.ShiftStack, new Immediate(-byteCount));
+
+            for (var i = 0; i < registers.Count; i++)
+            {
+                Instruction transfer;
+                var stackSlot = new StackOffset(i * registerWidth);
+                if (push)
+                    transfer = Add(OpCode.Move, stackSlot, registers[i]);
+                else
+                    transfer = Move(registers[i], stackSlot);
+
+                transfer.MemoryAccessSize = registerWidth;
+                transfer.OperandWidth = registerWidth * 8;
+            }
+
+            if (!push)
+                Add(OpCode.ShiftStack, new Immediate(byteCount));
 
             return true;
         }
