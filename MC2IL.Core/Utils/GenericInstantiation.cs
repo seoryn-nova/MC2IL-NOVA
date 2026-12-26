@@ -1,5 +1,6 @@
 using System.Collections.Generic;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using MC2IL.Core.Model.Contexts;
 using LibMC2IL.BinaryStructures;
 
@@ -7,8 +8,19 @@ namespace MC2IL.Core.Utils;
 
 internal static class GenericInstantiation
 {
+    private sealed class TypeContextReferenceComparer : IEqualityComparer<TypeAnalysisContext>
+    {
+        public static readonly TypeContextReferenceComparer Instance = new();
+
+        public bool Equals(TypeAnalysisContext? left, TypeAnalysisContext? right)
+            => ReferenceEquals(left, right);
+
+        public int GetHashCode(TypeAnalysisContext value)
+            => RuntimeHelpers.GetHashCode(value);
+    }
+
     public static TypeAnalysisContext Instantiate(TypeAnalysisContext type, IReadOnlyList<TypeAnalysisContext> genericTypeParameters, IReadOnlyList<TypeAnalysisContext> genericMethodParameters)
-        => Instantiate(type, genericTypeParameters, genericMethodParameters, new HashSet<TypeAnalysisContext>(ReferenceEqualityComparer.Instance));
+        => Instantiate(type, genericTypeParameters, genericMethodParameters, new HashSet<TypeAnalysisContext>(TypeContextReferenceComparer.Instance));
 
     private static TypeAnalysisContext Instantiate(
         TypeAnalysisContext type,
