@@ -537,8 +537,14 @@ internal static class Program
         if (!options.AreForceOptionsValid)
             throw new SoftException("Invalid force option configuration");
 
-        if (options.ListAssemblies && (options.OutputFormatIds.Any() || options.CSharpAssemblies != null || recoverySelectors.Any()))
-            throw new SoftException("--list-assemblies lists assemblies without exporting. Run it without --output-as, --csharp-assemblies or --recover-only.");
+        if (options.ListAssemblies && (options.ListTypes || options.OutputFormatIds.Any() || options.CSharpAssemblies != null || recoverySelectors.Any()))
+            throw new SoftException("--list-assemblies lists assemblies without exporting. Run it without --list-types, --output-as, --csharp-assemblies or --recover-only.");
+
+        if (options.ListTypes && (options.ListAssemblies || options.FindMethod is not null
+            || options.OutputFormatIds.Any() || recoverySelectors.Any()
+            || options.ProcessorsToUse.Any() || options.ProcessorConfigOptions.Any()
+            || options.WasmFrameworkFilePath != null || options.StringsMinimumLength != null))
+            throw new SoftException("--list-types lists exact IL2CPP types without exporting. Use it alone, optionally with --csharp-assemblies.");
 
         if (options.FindMethod is not null)
         {
@@ -552,8 +558,8 @@ internal static class Program
         }
 
         var assemblyNames = options.CSharpAssemblies?.Split(',').Select(name => name.Trim()).ToArray();
-        if (assemblyNames != null && !options.OutputFormatIds.Contains(CSharpOutputFormat.FormatId))
-            throw new SoftException("--csharp-assemblies requires --output-as csharp.");
+        if (assemblyNames != null && !options.OutputFormatIds.Contains(CSharpOutputFormat.FormatId) && !options.ListTypes)
+            throw new SoftException("--csharp-assemblies requires --output-as csharp, unless used with --list-types.");
         if (assemblyNames?.Any(string.IsNullOrEmpty) == true)
             throw new SoftException("--csharp-assemblies requires a comma-separated list of nonempty assembly names.");
 
@@ -565,7 +571,12 @@ internal static class Program
 
         MC2ILApi.ConfigureLib(false);
 
-        var result = new MC2ILRuntimeArgs { ListAssemblies = options.ListAssemblies };
+        var result = new MC2ILRuntimeArgs
+        {
+            ListAssemblies = options.ListAssemblies,
+            ListTypes = options.ListTypes,
+            ListTypesAssemblies = assemblyNames
+        };
 
         if (options.ForcedBinaryPath == null)
         {
@@ -821,6 +832,28 @@ internal static class Program
             Logger.InfoNewline("Assemblies in the game:");
             foreach (var assembly in MC2ILApi.CurrentAppContext.Assemblies.OrderBy(assembly => assembly.Name, StringComparer.OrdinalIgnoreCase))
                 Console.WriteLine($"  {assembly.Name}");
+
+            CleanupExtractedFiles();
+            MC2ILPluginManager.CallOnFinish();
+            return 0;
+        }
+
+        if (runtimeArgs.ListTypes)
+        {
+            var selectedAssemblies = runtimeArgs.ListTypesAssemblies is { Count: > 0 }
+                ? new HashSet<string>(runtimeArgs.ListTypesAssemblies, StringComparer.OrdinalIgnoreCase)
+                : null;
+
+            var types = MC2ILApi.CurrentAppContext.AllTypes
+                .Where(type => selectedAssemblies == null
+                    || selectedAssemblies.Contains(type.DeclaringAssembly.CleanAssemblyName)
+                    || selectedAssemblies.Contains(type.DeclaringAssembly.Name))
+                .OrderBy(type => type.FullName, StringComparer.Ordinal)
+                .ToList();
+
+            Logger.InfoNewline($"Found {types.Count} IL2CPP type definitions.");
+            foreach (var type in types)
+                Console.WriteLine($"TYPE_SELECTOR: {type.FullName}");
 
             CleanupExtractedFiles();
             MC2ILPluginManager.CallOnFinish();
