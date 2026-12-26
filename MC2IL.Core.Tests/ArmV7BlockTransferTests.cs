@@ -16,7 +16,8 @@ public class ArmV7BlockTransferTests
         public override ulong UnderlyingPointer => thumb ? 0x1001UL : 0x1000UL;
     }
 
-    private sealed class SyntheticMethodAtAddress(ulong address) : MethodAnalysisContext(null!)
+    private sealed class SyntheticMethodAtAddress(ulong address, ApplicationAnalysisContext app)
+        : MethodAnalysisContext(app)
     {
         public override ulong UnderlyingPointer => address;
     }
@@ -189,7 +190,9 @@ public class ArmV7BlockTransferTests
         var rawBytes = Convert.FromHexString(hex);
         Assert.That(rawBytes, Has.Length.EqualTo(296));
 
-        var method = new SyntheticMethodAtAddress(0x00A183A4UL)
+        MC2IL.Core.MC2ILApi.ResetInternalState();
+        var appContext = TestGameLoader.LoadSimple2019Game();
+        var method = new SyntheticMethodAtAddress(0x00A183A4UL, appContext)
         {
             RawBytes = new MC2IL.Core.BinarySlice(rawBytes)
         };
