@@ -7,6 +7,7 @@ using AsmResolver.DotNet.Signatures;
 using AsmResolver.PE.DotNet.Metadata.Tables;
 using MC2IL.Core.Model.Contexts;
 using MC2IL.Core.Model.CustomAttributes;
+using MC2IL.Core.Logging;
 using MC2IL.Core.Utils;
 using LibMC2IL.BinaryStructures;
 
@@ -356,9 +357,12 @@ public static class AsmResolverAssemblyPopulator
 
         CopyMethodsInType(typeContext, ilTypeDefinition);
 
-        CopyPropertiesInType(typeContext, ilTypeDefinition);
-
-        CopyEventsInType(typeContext, ilTypeDefinition);
+        // A metadata accessor must only be associated with one Property/Event semantics row.
+        // Keep the original MethodDefinition even when malformed/aliased metadata references it
+        // from more than one member; omit only the duplicate semantics association.
+        var claimedSemanticMethods = new HashSet<MethodDefinition>();
+        CopyPropertiesInType(typeContext, ilTypeDefinition, claimedSemanticMethods);
+        CopyEventsInType(typeContext, ilTypeDefinition, claimedSemanticMethods);
     }
 
     private static void CopyFieldsInType(TypeAnalysisContext typeContext, TypeDefinition ilTypeDefinition)
@@ -455,7 +459,31 @@ public static class AsmResolverAssemblyPopulator
         }
     }
 
-    private static void CopyPropertiesInType(TypeAnalysisContext typeContext, TypeDefinition ilTypeDefinition)
+    private static MethodDefinition? ClaimSemanticMethod(
+        MethodDefinition? method,
+        HashSet<MethodDefinition> claimedMethods,
+        string memberName,
+        string role)
+    {
+        if (method is null)
+            return null;
+
+        if (method.Semantics is not null || !claimedMethods.Add(method))
+        {
+            Logger.WarnNewline(
+                $"Skipping duplicate {role} semantics association for {memberName}: {method.FullName}. " +
+                "The method definition and body are preserved; only the conflicting property/event association is omitted.",
+                "AsmResolver");
+            return null;
+        }
+
+        return method;
+    }
+
+    private static void CopyPropertiesInType(
+        TypeAnalysisContext typeContext,
+        TypeDefinition ilTypeDefinition,
+        HashSet<MethodDefinition> claimedSemanticMethods)
     {
         foreach (var propertyCtx in typeContext.Properties)
         {
@@ -466,8 +494,17 @@ public static class AsmResolverAssemblyPopulator
 
             var managedProperty = new PropertyDefinition(propertyCtx.Name, (PropertyAttributes)propertyCtx.Attributes, propertySignature);
 
-            var managedGetter = propertyCtx.Getter?.GetExtraData<MethodDefinition>("AsmResolverMethod");
-            var managedSetter = propertyCtx.Setter?.GetExtraData<MethodDefinition>("AsmResolverMethod");
+            var memberName = $"{typeContext.FullName}.{propertyCtx.Name}";
+            var managedGetter = ClaimSemanticMethod(
+                propertyCtx.Getter?.GetExtraData<MethodDefinition>("AsmResolverMethod"),
+                claimedSemanticMethods,
+                memberName,
+                "getter");
+            var managedSetter = ClaimSemanticMethod(
+                propertyCtx.Setter?.GetExtraData<MethodDefinition>("AsmResolverMethod"),
+                claimedSemanticMethods,
+                memberName,
+                "setter");
 
             managedProperty.SetSemanticMethods(managedGetter, managedSetter);
 
@@ -495,7 +532,10 @@ public static class AsmResolverAssemblyPopulator
         }
     }
 
-    private static void CopyEventsInType(TypeAnalysisContext cppTypeDefinition, TypeDefinition ilTypeDefinition)
+    private static void CopyEventsInType(
+        TypeAnalysisContext cppTypeDefinition,
+        TypeDefinition ilTypeDefinition,
+        HashSet<MethodDefinition> claimedSemanticMethods)
     {
         foreach (var eventCtx in cppTypeDefinition.Events)
         {
@@ -503,9 +543,22 @@ public static class AsmResolverAssemblyPopulator
 
             var managedEvent = new EventDefinition(eventCtx.Name, (EventAttributes)eventCtx.Attributes, eventType);
 
-            var managedAdder = eventCtx.Adder?.GetExtraData<MethodDefinition>("AsmResolverMethod");
-            var managedRemover = eventCtx.Remover?.GetExtraData<MethodDefinition>("AsmResolverMethod");
-            var managedInvoker = eventCtx.Invoker?.GetExtraData<MethodDefinition>("AsmResolverMethod");
+            var memberName = $"{cppTypeDefinition.FullName}.{eventCtx.Name}";
+            var managedAdder = ClaimSemanticMethod(
+                eventCtx.Adder?.GetExtraData<MethodDefinition>("AsmResolverMethod"),
+                claimedSemanticMethods,
+                memberName,
+                "event add");
+            var managedRemover = ClaimSemanticMethod(
+                eventCtx.Remover?.GetExtraData<MethodDefinition>("AsmResolverMethod"),
+                claimedSemanticMethods,
+                memberName,
+                "event remove");
+            var managedInvoker = ClaimSemanticMethod(
+                eventCtx.Invoker?.GetExtraData<MethodDefinition>("AsmResolverMethod"),
+                claimedSemanticMethods,
+                memberName,
+                "event raise");
 
             managedEvent.SetSemanticMethods(managedAdder, managedRemover, managedInvoker);
 
