@@ -1181,7 +1181,9 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
             var call = callee?.IsVoid == true ? Add(OpCode.CallVoid, new Immediate((long)address))
                 : Add(OpCode.Call, new Immediate((long)address), Reg("r0"));
             if (callee?.IsVoid == true) call.ImplicitDefinition = Reg("r0");
-            call.AddOperands(callee != null ? Convention.ResolveForCall(callee) : Convention.ResolveForUnmanaged(method.AppContext, address));
+            // Preserve the complete raw AAPCS core-register bank. The method-aware resolver
+            // runs before stack analysis for unique targets and after SSA for late targets.
+            call.AddOperands(Convention.ResolveForUnmanaged(method.AppContext, address));
             InvalidateCall();
         }
 
