@@ -191,6 +191,9 @@ public class Arm64CallingConventionResolver : BaseCallingConventionResolver
     }
 
     internal static FieldAnalysisContext[]? GetFloatAggregateFields(TypeAnalysisContext type)
+        => GetFloatAggregateFields(type, PtrSize);
+
+    internal static FieldAnalysisContext[]? GetFloatAggregateFields(TypeAnalysisContext type, int pointerSize)
     {
         if (!type.IsValueType || type.IsEnumType || type.Definition == null || IsFloatingPoint(type))
             return null;
@@ -202,7 +205,7 @@ public class Arm64CallingConventionResolver : BaseCallingConventionResolver
 
         var precision = fields[0].FieldType;
         var stride = precision.FullName == "System.Double" ? 8 : 4;
-        if (TypeSizes.UnboxedSize(type, PtrSize) != fields.Length * stride)
+        if (TypeSizes.UnboxedSize(type, pointerSize) != fields.Length * stride)
             return null;
 
         for (var i = 0; i < fields.Length; i++)
