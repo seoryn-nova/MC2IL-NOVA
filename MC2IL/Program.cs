@@ -866,15 +866,22 @@ internal static class Program
                 var metadataFullName = type.Definition!.FullName!;
                 var metadataRootFullName = root.Definition!.FullName!;
                 Console.WriteLine($"TYPE_SELECTOR: {metadataFullName}");
-                var diagnostic = new
+                using (var diagnosticBuffer = new MemoryStream())
                 {
-                    FullName = metadataFullName,
-                    DisplayFullName = type.FullName,
-                    RootFullName = metadataRootFullName,
-                    Assembly = type.DeclaringAssembly.Name,
-                    MetadataToken = type.Definition!.Token
-                };
-                Console.WriteLine("TYPE_DIAGNOSTIC_JSON: " + System.Text.Json.JsonSerializer.Serialize(diagnostic));
+                    using (var diagnosticWriter = new System.Text.Json.Utf8JsonWriter(diagnosticBuffer))
+                    {
+                        diagnosticWriter.WriteStartObject();
+                        diagnosticWriter.WriteString("FullName", metadataFullName);
+                        diagnosticWriter.WriteString("DisplayFullName", type.FullName);
+                        diagnosticWriter.WriteString("RootFullName", metadataRootFullName);
+                        diagnosticWriter.WriteString("Assembly", type.DeclaringAssembly.Name);
+                        diagnosticWriter.WriteNumber("MetadataToken", type.Definition!.Token);
+                        diagnosticWriter.WriteEndObject();
+                    }
+
+                    var diagnosticJson = System.Text.Encoding.UTF8.GetString(diagnosticBuffer.ToArray());
+                    Console.WriteLine("TYPE_DIAGNOSTIC_JSON: " + diagnosticJson);
+                }
             }
 
             CleanupExtractedFiles();
