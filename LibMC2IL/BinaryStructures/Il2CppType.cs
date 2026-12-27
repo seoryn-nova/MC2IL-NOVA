@@ -28,22 +28,45 @@ public class Il2CppType : ReadableClass
         return rawIndex;
     }
 
+    internal static bool TryDecodeFfnovaArmV7TypeBits(uint rawBits, out uint decodedBits)
+    {
+        decodedBits = rawBits;
+        var candidateBits = rawBits ^ (uint)Il2CppRegistrationIndexObfuscation.XorKey;
+        var rawTag = (byte)((rawBits >> 16) & 0xFF);
+        var candidateTag = (byte)((candidateBits >> 16) & 0xFF);
+        var rawTagDefined = Enum.IsDefined(typeof(Il2CppTypeEnum), (Il2CppTypeEnum)rawTag);
+        var candidateTagDefined = Enum.IsDefined(typeof(Il2CppTypeEnum), (Il2CppTypeEnum)candidateTag);
+
+        // Preserve the original conservative recovery for an invalid raw tag.
+        if (!rawTagDefined && candidateTagDefined)
+        {
+            decodedBits = candidateBits;
+            return true;
+        }
+
+        // FFNOVA ARMv7 metadata 24.1 also contains valid-to-valid aliases.
+        // The observed encrypted records carry num_mods=31; after XOR the
+        // decoded num_mods is zero. Require both tags to be defined so a
+        // genuine TypedByRef (num_mods=0) is not rewritten to an invalid
+        // record with 31 modifiers.
+        var rawNumMods = (rawBits >> 24) & 0x3F;
+        var decodedNumMods = (candidateBits >> 24) & 0x3F;
+        if (rawTagDefined && candidateTagDefined
+            && rawNumMods == 31 && decodedNumMods == 0)
+        {
+            decodedBits = candidateBits;
+            return true;
+        }
+
+        return false;
+    }
+
     private void InitUnionAndFlags()
     {
-        // FFNOVA 1.62.2 has a guarded XOR transform on some IL2CPP type
-        // bitfields. Decode only an unknown raw type tag and only when the
-        // transformed tag is a defined IL2CPP type.
-        if (IsFfnovaArmV7Metadata241)
-        {
-            var rawTag = (Il2CppTypeEnum)((Bits >> 16) & 0xFF);
-            if (!Enum.IsDefined(typeof(Il2CppTypeEnum), rawTag))
-            {
-                var candidateBits = Bits ^ (uint)Il2CppRegistrationIndexObfuscation.XorKey;
-                var candidateTag = (Il2CppTypeEnum)((candidateBits >> 16) & 0xFF);
-                if (Enum.IsDefined(typeof(Il2CppTypeEnum), candidateTag))
-                    Bits = candidateBits;
-            }
-        }
+        // FFNOVA-specific decoding is tightly gated to ARMv7 / metadata 24.1.
+        if (IsFfnovaArmV7Metadata241
+            && TryDecodeFfnovaArmV7TypeBits(Bits, out var decodedBits))
+            Bits = decodedBits;
 
         Attrs = Bits & 0b1111_1111_1111_1111; //Lowest 16 bits
         Type = (Il2CppTypeEnum)((Bits >> 16) & 0b1111_1111); //Bits 16-23

@@ -58,6 +58,9 @@ public sealed class LibMC2ILReflectionCache
         _il2CppTypeCache.Clear();
     }
 
+    private static bool IsDefinedTypeTag(byte tag) =>
+        Enum.IsDefined(typeof(Il2CppTypeEnum), (Il2CppTypeEnum)tag);
+
     internal void Init(LibMC2ILContext context)
     {
         Reset();
@@ -99,8 +102,8 @@ public sealed class LibMC2ILReflectionCache
                     }
                 }
 
-                if (!Enum.IsDefined(typeof(Il2CppTypeEnum), rawTag)
-                    || !Enum.IsDefined(typeof(Il2CppTypeEnum), decodedTag)
+                if (!IsDefinedTypeTag(rawTag)
+                    || !IsDefinedTypeTag(decodedTag)
                     || rawTag == decodedTag)
                     continue;
 
@@ -258,6 +261,40 @@ public sealed class LibMC2ILReflectionCache
 
         LibLogger.InfoNewline(
             $"[FFNOVA_INIT] Binary class-type cache complete: {classTypeCount}; ReflectionCache.Init finished.");
+
+        // Field-layout evidence from the actual ARMv7 metadata, not inferred from C#.
+        var auditTypes = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "COW.RoomCreateRuleDataManager",
+            "COW.MapConfigData",
+            "COW.UIModelCustomRoom",
+            "COW.TDMLikeShopConfigDataManager",
+            "COW.CSSharedItemDataManager",
+            "GCommon.NetworkMessageDispatcher",
+            "GCommon.TCPMsgPacket",
+        };
+
+        foreach (var typeDefinition in context.Metadata.typeDefs)
+        {
+            if (typeDefinition.FullName is not { } fullName || !auditTypes.Contains(fullName))
+                continue;
+
+            try
+            {
+                foreach (var field in typeDefinition.FieldInfos ?? [])
+                {
+                    LibLogger.InfoNewline(
+                        $"[FFNOVA_FIELD_LAYOUT] type={fullName} field={field.Field.Name} " +
+                        $"offset=0x{field.FieldOffset:X} attributes={field.Attributes} " +
+                        $"rawType={field.Field.RawFieldType?.Type} resolvedType={field.Field.FieldType}");
+                }
+            }
+            catch (Exception ex)
+            {
+                LibLogger.WarnNewline(
+                    $"[FFNOVA_FIELD_LAYOUT] Failed for {fullName}: {ex.GetType().Name}: {ex.Message}");
+            }
+        }
     }
 
     public Il2CppTypeDefinition? GetType(string name, string? @namespace = null)
