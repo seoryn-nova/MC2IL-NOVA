@@ -70,6 +70,49 @@ public class ArmV7StackArgumentRecoveryTests
     }
 
     [Test]
+    public void MethodInfoSlotUsesPhysicalAapcs32LayoutForRegisterAndStackArguments()
+    {
+        var app = CreateAppContext();
+        var types = app.SystemTypes;
+        var caller = new InjectedMethodAnalysisContext(
+            types.SystemObjectType, "Caller", types.SystemVoidType,
+            MethodAttributes.Public | MethodAttributes.Static, []);
+
+        var fiveWordMethod = new InjectedMethodAnalysisContext(
+            types.SystemObjectType, "FiveWords", types.SystemVoidType,
+            MethodAttributes.Public,
+            [types.SystemInt32Type, types.SystemInt32Type, types.SystemInt32Type,
+             types.SystemInt32Type, types.SystemInt32Type]);
+        var fiveWordCall = new Instruction(1, OpCode.Call, new Immediate(0x3000),
+            new LocalVariable("ret", R("ret"), types.SystemVoidType),
+            R("r0"), R("r1"), R("r2"), R("r3"),
+            new LocalVariable("methodInfo", R("stack8"), types.SystemIntPtrType));
+        fiveWordCall.CapturedStackArgumentOperandIndices[8] = 6;
+
+        Assert.That(app.InstructionSet.CallingConventionResolver,
+            Is.TypeOf<ArmV7CallingConventionResolver>());
+        var resolver = (ArmV7CallingConventionResolver)app.InstructionSet.CallingConventionResolver!;
+        Assert.That(resolver.TryGetMethodInfoOperandIndex(fiveWordMethod, caller, fiveWordCall, 2, out var fiveWordIndex), Is.True);
+        Assert.That(fiveWordIndex, Is.EqualTo(6),
+            "this + 3 integer parameters consume r0-r3; the last two parameters are stack-passed before MethodInfo* at stack_8.");
+
+        var pairThenScalarMethod = new InjectedMethodAnalysisContext(
+            types.SystemObjectType, "PairThenScalar", types.SystemVoidType,
+            MethodAttributes.Public,
+            [types.SystemInt64Type, types.SystemInt32Type]);
+        var pairThenScalarCall = new Instruction(1, OpCode.Call, new Immediate(0x3004),
+            new LocalVariable("ret2", R("ret2"), types.SystemVoidType),
+            R("r0"), R("r1"), R("r2"), R("r3"),
+            new LocalVariable("methodInfo2", R("stack4"), types.SystemIntPtrType));
+        pairThenScalarCall.CapturedStackArgumentOperandIndices[4] = 6;
+
+        Assert.That(resolver.TryGetMethodInfoOperandIndex(
+            pairThenScalarMethod, caller, pairThenScalarCall, 2, out var pairThenScalarIndex), Is.True);
+        Assert.That(pairThenScalarIndex, Is.EqualTo(6),
+            "The Int64 pair consumes aligned r2:r3; the following scalar spills at stack_0 and MethodInfo* follows at stack_4.");
+    }
+
+    [Test]
     public void MethodInfoSharedCallResolutionRejectsIncompatibleInstanceReceiver()
     {
         var app = CreateAppContext();
