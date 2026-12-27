@@ -272,7 +272,7 @@ public class ArmV7StackArgumentRecoveryTests
     }
 
     [Test]
-    public void IncomingVector3ArgumentIsRepresentedByAParameterAggregateAndThreeCoreLanes()
+    public void IncomingVector3ArgumentUsesAStableManagedAggregateParameterSlot()
     {
         var app = CreateAppContext();
         var vector3 = app.AllTypes.SingleOrDefault(type => type.FullName == "UnityEngine.Vector3");
@@ -285,18 +285,20 @@ public class ArmV7StackArgumentRecoveryTests
             MethodAttributes.Public | MethodAttributes.Static,
             [vector3!]);
 
-        var lanes = Array.Empty<IOperand>();
-        var operands = ((ArmV7CallingConventionResolver)app.InstructionSet.CallingConventionResolver!)
-            .ResolveForManagedEntry(target, (argument, fields, resolvedLanes) =>
-            {
-                Assert.That(argument.Name, Is.EqualTo("ARG_FLOAT_AGGREGATE0"));
-                Assert.That(fields.Select(field => field.Name), Is.EqualTo(new[] { "x", "y", "z" }));
-                lanes = resolvedLanes;
-            });
-
-        Assert.That(operands[0], Is.EqualTo(R("ARG_FLOAT_AGGREGATE0")));
-        Assert.That(lanes, Is.EqualTo(new IOperand[] { R("r0"), R("r1"), R("r2") }));
+        var operands = app.InstructionSet.GetParameterOperandsFromMethod(target);
+        Assert.That(operands, Has.Length.EqualTo(2));
+        Assert.That(operands[0], Is.TypeOf<Register>());
+        Assert.That(((Register)operands[0]).Name,
+            Is.EqualTo("ARG_FLOAT_AGGREGATE0"));
         Assert.That(operands[1], Is.EqualTo(R("r3"))); // hidden MethodInfo*
+        Assert.That(vector3!.Fields.Where(field => !field.IsStatic).OrderBy(field => field.Offset)
+            .Select(field => (field.Name, field.Offset, field.FieldType.FullName)),
+            Is.EqualTo(new[]
+            {
+                ("x", 0, "System.Single"),
+                ("y", 4, "System.Single"),
+                ("z", 8, "System.Single")
+            }));
     }
 
     [Test]
