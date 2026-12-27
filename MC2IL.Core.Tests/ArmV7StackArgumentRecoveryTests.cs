@@ -580,7 +580,7 @@ public class ArmV7StackArgumentRecoveryTests
         Assert.That(((UnrecoveredCallArgument)call.Operands[2]).ExpectedType, Is.SameAs(decimalType));
         Assert.That(call.Operands[3], Is.TypeOf<StackOffset>());
         Assert.That(((StackOffset)call.Operands[3]).Offset, Is.EqualTo(4));
-        Assert.That(call.Operands.Skip(1).OfType<UnrecoveredCallArgument>(), Has.Count.EqualTo(1));
+        Assert.That(call.Operands.Skip(1).OfType<UnrecoveredCallArgument>().ToArray(), Has.Length.EqualTo(1));
     }
 
     [Test]
