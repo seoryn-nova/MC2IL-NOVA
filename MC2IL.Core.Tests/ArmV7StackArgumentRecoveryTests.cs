@@ -34,6 +34,33 @@ public class ArmV7StackArgumentRecoveryTests
     }
 
     [Test]
+    public void UnresolvedNativeMethodInfoArgumentDoesNotAbortLocalCreation()
+    {
+        var app = CreateAppContext();
+        var unsupportedType = app.SystemTypes.SystemDecimalType;
+        var method = new InjectedMethodAnalysisContext(
+            app.SystemTypes.SystemObjectType,
+            "UnsupportedAggregateParameter",
+            app.SystemTypes.SystemVoidType,
+            MethodAttributes.Public | MethodAttributes.Static,
+            [unsupportedType]);
+
+        method.ParameterOperands =
+        [
+            new UnrecoveredCallArgument(unsupportedType),
+            new UnrecoveredCallArgument(app.SystemTypes.SystemIntPtrType)
+        ];
+        method.ControlFlowGraph = new ISILControlFlowGraph([
+            new Instruction(0, OpCode.Return)
+        ]);
+
+        Assert.DoesNotThrow(() => LocalVariables.CreateAll(method));
+        Assert.That(method.ParameterLocals, Is.Empty);
+        Assert.That(method.AnalysisWarnings.Any(warning => warning.Contains("Native MethodInfo* argument location is unresolved")),
+            Is.True);
+    }
+
+    [Test]
     public void PointerArithmeticFromAByRefStructParameterResolvesToItsFieldOnArmV7()
     {
         var app = CreateAppContext();
