@@ -2059,11 +2059,11 @@ public static class IlGenerator
                     break;
                 }
 
-                var uint32 = context.AppContext.SystemTypes.SystemUInt32Type;
-                LoadOperand(low, method, locals, writeLine, uint32);
+                var int32 = context.AppContext.SystemTypes.SystemInt32Type;
+                LoadOperand(low, method, locals, writeLine, int32);
                 instructions.Add(CilOpCodes.Conv_U4);
                 instructions.Add(CilOpCodes.Conv_U8);
-                LoadOperand(high, method, locals, writeLine, uint32);
+                LoadOperand(high, method, locals, writeLine, int32);
                 instructions.Add(CilOpCodes.Conv_U4);
                 instructions.Add(CilOpCodes.Conv_U8);
                 instructions.Add(CilOpCodes.Ldc_I4, 32);
