@@ -305,6 +305,50 @@ internal sealed class ArmV7CallingConventionResolver : BaseCallingConventionReso
 
     }
 
+    internal bool TryGetMethodInfoOperandIndex(
+        MethodAnalysisContext targetMethod,
+        MethodAnalysisContext caller,
+        Instruction call,
+        int firstArgumentOperandIndex,
+        out int operandIndex)
+    {
+        var logicalArguments = ResolveParameters(targetMethod, incoming: false, bindAggregate: null);
+        if (logicalArguments.Length == 0)
+        {
+            operandIndex = -1;
+            return false;
+        }
+
+        // ResolveParameters advances the exact AAPCS32 core-register and stack state for
+        // each managed argument (including aligned 64-bit pairs and C.5-split composites).
+        // Its final logical argument is the native MethodInfo* slot.
+        switch (logicalArguments[^1])
+        {
+            case Register register:
+            {
+                var coreIndex = Array.IndexOf(CoreRegisters, register.Name);
+                var mappedIndex = firstArgumentOperandIndex + coreIndex;
+                if (coreIndex >= 0 && mappedIndex >= 0 && mappedIndex < call.Operands.Count)
+                {
+                    operandIndex = mappedIndex;
+                    return true;
+                }
+                break;
+            }
+            case StackOffset stackOffset:
+                if (call.CapturedStackArgumentOperandIndices.TryGetValue(stackOffset.Offset, out var capturedIndex)
+                    && capturedIndex >= 0 && capturedIndex < call.Operands.Count)
+                {
+                    operandIndex = capturedIndex;
+                    return true;
+                }
+                break;
+        }
+
+        operandIndex = -1;
+        return false;
+    }
+
     private static IOperand[] ResolveParameters(
         MethodAnalysisContext ctx,
         bool incoming,
