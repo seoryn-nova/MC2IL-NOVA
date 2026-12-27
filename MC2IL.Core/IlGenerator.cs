@@ -2050,6 +2050,37 @@ public static class IlGenerator
                 StoreToOperand(instruction.Operands[0], method, locals, writeLine);
                 break;
 
+            case OpCode.PackInt64:
+            {
+                if (instruction.Operands is not [var destination, TypeAnalysisContext pairType, var low, var high])
+                {
+                    instructions.Add(CilOpCodes.Ldstr, Diagnostic($"Invalid ARMv7 64-bit pair instruction: {instruction}"));
+                    instructions.Add(CilOpCodes.Call, writeLine);
+                    break;
+                }
+
+                var uint32 = context.AppContext.SystemTypes.SystemUInt32Type;
+                LoadOperand(low, method, locals, writeLine, uint32);
+                instructions.Add(CilOpCodes.Conv_U4);
+                instructions.Add(CilOpCodes.Conv_U8);
+                LoadOperand(high, method, locals, writeLine, uint32);
+                instructions.Add(CilOpCodes.Conv_U4);
+                instructions.Add(CilOpCodes.Conv_U8);
+                instructions.Add(CilOpCodes.Ldc_I4, 32);
+                instructions.Add(CilOpCodes.Shl);
+                instructions.Add(CilOpCodes.Or);
+
+                // AAPCS carries a Double's IEEE-754 bits in the same rN:rN+1 pair
+                // as an integer. Reinterpret the combined bits; never numerically convert.
+                if (pairType.FullName == "System.Double")
+                    EmitBitReinterpretation(module, instructions, NumericConversionKind.I64ReinterpretFloat64);
+                else if (pairType.FullName is not ("System.Int64" or "System.UInt64"))
+                    context.AddWarning($"Unsupported ARMv7 pair reconstruction type: {pairType.FullName}");
+
+                StoreToOperand(destination, method, locals, writeLine);
+                break;
+            }
+
             case OpCode.PackFloatAggregate:
             {
                 var aggregateType = (TypeAnalysisContext)instruction.Operands[1];
