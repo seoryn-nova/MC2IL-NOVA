@@ -783,7 +783,7 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
                     Integer(OpCode.And, byte0, source, new Immediate(0x000000FF));
                     Integer(OpCode.And, byte1, source, new Immediate(0x0000FF00));
                     Integer(OpCode.And, byte2, source, new Immediate(0x00FF0000));
-                    Integer(OpCode.And, byte3, source, new Immediate(0xFF000000));
+                    Integer(OpCode.And, byte3, source, new Immediate(unchecked((int)0xFF000000)));
                     Integer(OpCode.ShiftLeft, byte0, byte0, new Immediate(24));
                     Integer(OpCode.ShiftLeft, byte1, byte1, new Immediate(8));
                     Integer(OpCode.ShiftRightUnsigned, byte2, byte2, new Immediate(8));
