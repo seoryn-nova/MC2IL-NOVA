@@ -254,7 +254,7 @@ public static class LocalVariables
         PropagateFromParameters(method);
         SeedRuntimeClassTypes(method, instructions);
         SeedNewobjResults(method, instructions);
-        SeedFloatAggregateTypes(instructions);
+        SeedFloatAggregateTypes(instructions, method.AppContext.Binary.PointerSizeBytes);
         SeedMethodInfoTypes(method, instructions);
         SeedComparisonResults(method, instructions);
         SeedLiteralTypes(method, instructions);
@@ -422,12 +422,12 @@ public static class LocalVariables
         }
     }
 
-    private static void SeedFloatAggregateTypes(List<Instruction> instructions)
+    private static void SeedFloatAggregateTypes(List<Instruction> instructions, int pointerSizeBytes)
     {
         foreach (var instruction in instructions)
         {
             if (instruction is not { OpCode: OpCode.PackFloatAggregate, Operands: [LocalVariable destination, TypeAnalysisContext type, ..] }
-                || Arm64CallingConventionResolver.GetFloatAggregateFields(type) is not { } fields)
+                || Arm64CallingConventionResolver.GetFloatAggregateFields(type, pointerSizeBytes) is not { } fields)
                 continue;
 
             destination.Type = type;
