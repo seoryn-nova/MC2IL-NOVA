@@ -106,6 +106,11 @@ public static class LibMC2ILUtils
         return "<" + string.Join(", ", typeNames) + ">";
     }
 
+    internal static bool TryEnterTypeNamePath(
+        HashSet<(Il2CppTypeEnum Type, ulong Datapoint)> activePath,
+        Il2CppType type)
+        => activePath.Add((type.Type, type.Datapoint));
+
     public static string GetTypeName(LibMC2ILContext context, Il2CppType type, bool fullName = false)
     {
         var activePath = new HashSet<(Il2CppTypeEnum Type, ulong Datapoint)>();
@@ -119,7 +124,7 @@ public static class LibMC2ILUtils
         HashSet<(Il2CppTypeEnum Type, ulong Datapoint)> activePath)
     {
         var key = (type.Type, type.Datapoint);
-        if (!activePath.Add(key))
+        if (!TryEnterTypeNamePath(activePath, type))
         {
             if (context.TryMarkRecursiveTypeWarning(key))
                 LibLogger.WarnNewline(
