@@ -110,10 +110,9 @@ public static class LocalVariables
                     thisLocal.IsThis = true;
                     paramLocals.Add(thisLocal);
                 }
-                else
-                {
-                    method.AddWarning($"'this' local not found (operand: {thisOperand})");
-                }
+                // An unused receiver has no register/local in the lifted body.
+                // Optimized native methods may legitimately omit every read of the
+                // receiver, so do not report a missing local as semantic failure.
             }
             else
             {
