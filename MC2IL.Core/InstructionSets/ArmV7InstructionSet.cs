@@ -705,11 +705,12 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
             Func<int, Register?> destination)
         {
             var id = instruction.Id;
-            var dst = destination(0);
+            if (destination(0) is not { } dst)
+                return false;
 
             if (id is ArmInstructionId.ARM_INS_MLA or ArmInstructionId.ARM_INS_MLS)
             {
-                if (dst == null || readOperand(1) is not { } left
+                if (readOperand(1) is not { } left
                     || readOperand(2) is not { } right || readOperand(3) is not { } accumulator)
                     return false;
 
@@ -721,9 +722,6 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
                     LogicalFlags(dst);
                 return true;
             }
-
-            if (dst == null)
-                return false;
 
             var source = readOperand(1);
             if (source == null)
