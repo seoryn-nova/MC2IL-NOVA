@@ -497,6 +497,12 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
             if (TryLiftNeonImmediate(instruction) || TryLiftNeonStructureTransfer(instruction, Read))
                 return;
 
+            // Common ARMv7 data-processing instructions that are missing from the
+            // original scalar switch. Lower them to ordinary 32-bit ISIL so later
+            // stack/SSA/CIL passes can process them without architecture-specific hacks.
+            if (TryLiftBitManipulation(instruction, Read, Dest))
+                return;
+
             switch (id)
             {
                 case ArmInstructionId.ARM_INS_NOP:
@@ -813,6 +819,215 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
                 return;
             }
             Unsupported(instruction);
+        }
+
+        private bool TryLiftBitManipulation(
+            ArmInstruction instruction,
+            Func<int, IOperand?> readOperand,
+            Func<int, Register?> destination)
+        {
+            var id = instruction.Id;
+            if (destination(0) is not { } dst)
+                return false;
+
+            var source = readOperand(1);
+            if (source == null)
+                return false;
+
+            switch (id)
+            {
+                case ArmInstructionId.ARM_INS_CLZ:
+                {
+                    // Spread the highest set bit down, count the resulting ones with a
+                    // SWAR population count, then subtract from 32. CLZ(0) is exactly 32.
+                    var value = Reg("armClzSpread" + _result.Count);
+                    Move(value, source);
+                    foreach (var shift in new[] { 1, 2, 4, 8, 16 })
+                    {
+                        var shifted = Reg("armClzShift" + _result.Count);
+                        Integer(OpCode.ShiftRightUnsigned, shifted, value, new Immediate(shift));
+                        Integer(OpCode.Or, value, value, shifted);
+                    }
+
+                    var shiftedOne = Reg("armClzShiftOne" + _result.Count);
+                    Integer(OpCode.ShiftRightUnsigned, shiftedOne, value, new Immediate(1));
+                    Integer(OpCode.And, shiftedOne, shiftedOne, new Immediate(0x55555555));
+                    Integer(OpCode.Subtract, value, value, shiftedOne);
+
+                    var lowPairs = Reg("armClzLowPairs" + _result.Count);
+                    var highPairs = Reg("armClzHighPairs" + _result.Count);
+                    Integer(OpCode.And, lowPairs, value, new Immediate(0x33333333));
+                    Integer(OpCode.ShiftRightUnsigned, highPairs, value, new Immediate(2));
+                    Integer(OpCode.And, highPairs, highPairs, new Immediate(0x33333333));
+                    Integer(OpCode.Add, value, lowPairs, highPairs);
+
+                    var shiftFour = Reg("armClzShiftFour" + _result.Count);
+                    Integer(OpCode.ShiftRightUnsigned, shiftFour, value, new Immediate(4));
+                    Integer(OpCode.Add, value, value, shiftFour);
+                    Integer(OpCode.And, value, value, new Immediate(0x0F0F0F0F));
+
+                    var shiftEight = Reg("armClzShiftEight" + _result.Count);
+                    Integer(OpCode.ShiftRightUnsigned, shiftEight, value, new Immediate(8));
+                    Integer(OpCode.Add, value, value, shiftEight);
+
+                    var shiftSixteen = Reg("armClzShiftSixteen" + _result.Count);
+                    Integer(OpCode.ShiftRightUnsigned, shiftSixteen, value, new Immediate(16));
+                    Integer(OpCode.Add, value, value, shiftSixteen);
+                    Integer(OpCode.And, value, value, new Immediate(0x3F));
+                    Integer(OpCode.Subtract, dst, new Immediate(32), value);
+                    return true;
+                }
+
+                case ArmInstructionId.ARM_INS_REV:
+                {
+                    var byte0 = Reg("armRevByte0" + _result.Count);
+                    var byte1 = Reg("armRevByte1" + _result.Count);
+                    var byte2 = Reg("armRevByte2" + _result.Count);
+                    var byte3 = Reg("armRevByte3" + _result.Count);
+                    Integer(OpCode.And, byte0, source, new Immediate(0x000000FF));
+                    Integer(OpCode.And, byte1, source, new Immediate(0x0000FF00));
+                    Integer(OpCode.And, byte2, source, new Immediate(0x00FF0000));
+                    Integer(OpCode.And, byte3, source, new Immediate(unchecked((int)0xFF000000)));
+                    Integer(OpCode.ShiftLeft, byte0, byte0, new Immediate(24));
+                    Integer(OpCode.ShiftLeft, byte1, byte1, new Immediate(8));
+                    Integer(OpCode.ShiftRightUnsigned, byte2, byte2, new Immediate(8));
+                    Integer(OpCode.ShiftRightUnsigned, byte3, byte3, new Immediate(24));
+                    var low = Reg("armRevLow" + _result.Count);
+                    Integer(OpCode.Or, low, byte0, byte1);
+                    var high = Reg("armRevHigh" + _result.Count);
+                    Integer(OpCode.Or, high, byte2, byte3);
+                    Integer(OpCode.Or, dst, low, high);
+                    return true;
+                }
+
+                case ArmInstructionId.ARM_INS_REV16:
+                {
+                    var lowBytes = Reg("armRev16Low" + _result.Count);
+                    var highBytes = Reg("armRev16High" + _result.Count);
+                    Integer(OpCode.And, lowBytes, source, new Immediate(0x00FF00FF));
+                    Integer(OpCode.And, highBytes, source, new Immediate(unchecked((int)0xFF00FF00)));
+                    Integer(OpCode.ShiftLeft, lowBytes, lowBytes, new Immediate(8));
+                    Integer(OpCode.ShiftRightUnsigned, highBytes, highBytes, new Immediate(8));
+                    Integer(OpCode.Or, dst, lowBytes, highBytes);
+                    return true;
+                }
+
+                case ArmInstructionId.ARM_INS_REVSH:
+                {
+                    var lowByte = Reg("armRevshLow" + _result.Count);
+                    var highByte = Reg("armRevshHigh" + _result.Count);
+                    var swapped = Reg("armRevshSwap" + _result.Count);
+                    var signExtended = Reg("armRevshSign" + _result.Count);
+                    Integer(OpCode.And, lowByte, source, new Immediate(0xFF));
+                    Integer(OpCode.ShiftRightUnsigned, highByte, source, new Immediate(8));
+                    Integer(OpCode.And, highByte, highByte, new Immediate(0xFF));
+                    Integer(OpCode.ShiftLeft, lowByte, lowByte, new Immediate(8));
+                    Integer(OpCode.Or, swapped, lowByte, highByte);
+                    Integer(OpCode.ShiftLeft, signExtended, swapped, new Immediate(16));
+                    Integer(OpCode.ShiftRight, dst, signExtended, new Immediate(16));
+                    return true;
+                }
+
+                case ArmInstructionId.ARM_INS_RBIT:
+                {
+                    IOperand current = source;
+                    var stages = new[]
+                    {
+                        (Shift: 1, Mask: 0x55555555),
+                        (Shift: 2, Mask: 0x33333333),
+                        (Shift: 4, Mask: 0x0F0F0F0F),
+                        (Shift: 8, Mask: 0x00FF00FF),
+                    };
+
+                    foreach (var stage in stages)
+                    {
+                        var right = Reg("armRbitRight" + _result.Count);
+                        var left = Reg("armRbitLeft" + _result.Count);
+                        Integer(OpCode.ShiftRightUnsigned, right, current, new Immediate(stage.Shift));
+                        Integer(OpCode.And, right, right, new Immediate(stage.Mask));
+                        Integer(OpCode.And, left, current, new Immediate(stage.Mask));
+                        Integer(OpCode.ShiftLeft, left, left, new Immediate(stage.Shift));
+                        var combined = Reg("armRbitStage" + _result.Count);
+                        Integer(OpCode.Or, combined, right, left);
+                        current = combined;
+                    }
+
+                    var upper = Reg("armRbitUpper" + _result.Count);
+                    var lower = Reg("armRbitLower" + _result.Count);
+                    Integer(OpCode.ShiftRightUnsigned, upper, current, new Immediate(16));
+                    Integer(OpCode.ShiftLeft, lower, current, new Immediate(16));
+                    Integer(OpCode.Or, dst, upper, lower);
+                    return true;
+                }
+
+                case ArmInstructionId.ARM_INS_SBFX:
+                {
+                    if (readOperand(2) is not Immediate leastSignificantBit
+                        || readOperand(3) is not Immediate width
+                        || !TryGetBitFieldMask(leastSignificantBit.Value, width.Value, out _))
+                        return false;
+
+                    var leftShift = 32 - (int)(leastSignificantBit.Value + width.Value);
+                    var rightShift = 32 - (int)width.Value;
+                    IOperand shifted = source;
+                    if (leftShift != 0)
+                    {
+                        var left = Reg("armSbfxLeft" + _result.Count);
+                        Integer(OpCode.ShiftLeft, left, source, new Immediate(leftShift));
+                        shifted = left;
+                    }
+
+                    if (rightShift == 0)
+                        Move(dst, shifted);
+                    else
+                        Integer(OpCode.ShiftRight, dst, shifted, new Immediate(rightShift));
+                    return true;
+                }
+
+                case ArmInstructionId.ARM_INS_BFI:
+                case ArmInstructionId.ARM_INS_BFC:
+                {
+                    var bitOffsetOperand = id == ArmInstructionId.ARM_INS_BFI ? readOperand(2) : source;
+                    var widthOperand = id == ArmInstructionId.ARM_INS_BFI ? readOperand(3) : readOperand(2);
+                    var inserted = id == ArmInstructionId.ARM_INS_BFI ? readOperand(1) : null;
+                    if (bitOffsetOperand is not Immediate bitOffset || widthOperand is not Immediate width
+                        || !TryGetBitFieldMask(bitOffset.Value, width.Value, out var mask)
+                        || id == ArmInstructionId.ARM_INS_BFI && inserted == null)
+                        return false;
+
+                    var preserved = Reg("armBitfieldPreserved" + _result.Count);
+                    Integer(OpCode.And, preserved, dst, new Immediate(unchecked((int)~mask)));
+                    if (inserted is { } insertion)
+                    {
+                        var shiftedInsertion = Reg("armBitfieldShifted" + _result.Count);
+                        var selectedBits = Reg("armBitfieldSelected" + _result.Count);
+                        if (bitOffset.Value == 0)
+                            Move(shiftedInsertion, insertion);
+                        else
+                            Integer(OpCode.ShiftLeft, shiftedInsertion, insertion, new Immediate(bitOffset.Value));
+                        Integer(OpCode.And, selectedBits, shiftedInsertion, new Immediate(unchecked((int)mask)));
+                        Integer(OpCode.Or, dst, preserved, selectedBits);
+                    }
+                    else
+                    {
+                        Move(dst, preserved);
+                    }
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private static bool TryGetBitFieldMask(long lsb, long width, out uint mask)
+        {
+            mask = 0;
+            if (lsb < 0 || lsb >= 32 || width <= 0 || width > 32 || lsb + width > 32)
+                return false;
+
+            var lowMask = width == 32 ? uint.MaxValue : (1u << (int)width) - 1u;
+            mask = lowMask << (int)lsb;
+            return true;
         }
 
         private bool TryLiftNeonImmediate(ArmInstruction instruction)
