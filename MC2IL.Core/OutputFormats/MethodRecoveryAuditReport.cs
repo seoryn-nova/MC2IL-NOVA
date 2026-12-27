@@ -122,7 +122,9 @@ public static class MethodRecoveryAuditReport
         return new MethodRecoveryAuditEntry
         {
             Assembly = method.DeclaringType?.DeclaringAssembly.Name ?? string.Empty,
-            Type = method.DeclaringType?.DefaultFullName ?? string.Empty,
+            Type = method.Definition?.DeclaringType?.FullName
+                ?? method.DeclaringType?.Definition?.FullName
+                ?? string.Empty,
             Method = method.FullNameWithSignature,
             Status = status,
             IsMetadataDefinition = method.Definition is not null,
@@ -175,7 +177,7 @@ public static class MethodRecoveryAuditReport
 
         var expectedByType = context.AllTypes
             .Where(type => type.Definition is not null && !AsmResolverAssemblyPopulator.IsTypeContextModule(type))
-            .GroupBy(type => (Assembly: type.DeclaringAssembly.Name, Type: type.DefaultFullName))
+            .GroupBy(type => (Assembly: type.DeclaringAssembly.Name, Type: type.Definition!.FullName!))
             .ToDictionary(
                 group => group.Key,
                 group => group.Sum(type => type.Methods.Count(method => method.Definition is not null)));
