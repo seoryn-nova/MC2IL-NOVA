@@ -430,11 +430,13 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // single-assignment and a type, once known, is stable for that value.
         MetadataResolver.ResolveAll(this);
         TraceFfnovaSemantic("METADATA_RESOLVED");
+        TraceFfnovaCallTargets("METADATA_RESOLVED");
         FloatAggregateRecovery.RecoverAggregateStackReceivers(this);
         DeadCodeEliminator.Run(this);
 
         // Resolve KeyFunctionAddress calls, then collect what removing the write barriers left dead.
         KeyFunctionRecovery.Run(this);
+        TraceFfnovaCallTargets("KEY_FUNCTION_RECOVERY");
         DeadCodeEliminator.Run(this);
 
         // Delete any il2cpp_codegen_initialize_runtime_metadata/il2cpp_codegen_initialize_method
@@ -449,8 +451,10 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         WriteBarrierRecovery.Run(this);
 
         InterfaceDispatchRecovery.Run(this);
+        TraceFfnovaCallTargets("INTERFACE_DISPATCH_RECOVERY");
 
         LocalVariables.ResolveTypesAndFields(this);
+        TraceFfnovaCallTargets("LOCAL_TYPES_FIELDS");
         ValueTypeReceiverRecovery.ResolveStaticFieldAddresses(this);
         MetadataInitGuardRemover.RunClassReloads(this);
         MetadataResolver.RecoverDelegateTargets(this);
@@ -460,12 +464,15 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // buffer pointer. Once field offsets are known, collapse the safe straight-line shape back
         // to the single managed field return.
         MetadataResolver.ResolveSimpleStructGetter(this);
+        TraceFfnovaCallTargets("SIMPLE_STRUCT_GETTER");
 
         // Needs the MethodInfo* receivers typed, so runs after resolution unlike the class-init guards
         MetadataInitGuardRemover.RunRgctx(this);
+        TraceFfnovaCallTargets("RGCTX_GUARD_REMOVAL");
 
         // Needs type resolved for delegate locals
         DelegateInvokeRecovery.Run(this);
+        TraceFfnovaCallTargets("DELEGATE_INVOKE_RECOVERY");
         BooleanFlagSimplifier.Run(this);
         DeadCodeEliminator.Run(this);
 
@@ -475,11 +482,13 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // Copy/constant propagation belongs in SSA, where one definition dominates all uses and phis
         // make joins explicit, so forwarding a value is an unconditional global substitution.
         SsaSimplifier.Run(this);
+        TraceFfnovaCallTargets("SSA_SIMPLIFICATION");
         // Resolve native memory accesses against the recovered IL2CPP field offsets
         // for both supported ARM ABIs. The resolver itself guards ARM64-only address
         // folding and uses the target pointer size for ARMv7/ARM64 field layouts.
         MetadataResolver.ResolveFieldOffsets(this);
         TraceFfnovaSemantic("FIELD_OFFSETS_RESOLVED");
+        TraceFfnovaCallTargets("FIELD_OFFSETS_RESOLVED");
         FloatLiteralRecovery.RecoverTypedBitCopies(this);
         Arm64FloatFieldAddressRecovery.Run(this);
         ValueTypeReceiverRecovery.ResolveRefArgumentFieldAddresses(this);
@@ -498,15 +507,20 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         Arm64RemainderRecovery.Run(this);
 
         InternalCallGuardRemover.Run(this);
+        TraceFfnovaCallTargets("INTERNAL_CALL_RECOVERY");
         KeyFunctionRecovery.Run(this);
+        TraceFfnovaCallTargets("LATE_KEY_FUNCTION_RECOVERY");
         TrivialConstructorRecovery.Run(this);
+        TraceFfnovaCallTargets("TRIVIAL_CONSTRUCTOR_RECOVERY");
         PackedByteAggregateRecovery.RecoverReturns(this);
 
         ArrayRecovery.RecoverSplitElementAccesses(this);
+        TraceFfnovaCallTargets("SPLIT_ARRAY_RECOVERY");
         // Array and call recovery can finish typing boolean flag expressions only after the
         // earlier cleanup pass. Simplify them while locals are still in SSA form, so the
         // definition chain stays unambiguous and dead numeric mask operations can be removed.
         BooleanFlagSimplifier.Run(this);
+        TraceFfnovaCallTargets("FINAL_BOOLEAN_FLAGS");
         SsaForm.Remove(this);
 
         // Phi removal leaves a copy per merged version, most of which can share one local
@@ -530,10 +544,15 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
 
         // The resolved signature tells which register values are actually used by a call.
         CallArgumentTrimmer.Run(this);
+        TraceFfnovaCallTargets("CALL_ARGUMENT_TRIMMING");
         UnusedReceiverRecovery.Run(this);
+        TraceFfnovaCallTargets("UNUSED_RECEIVER_RECOVERY");
         ValueTypeReceiverRecovery.Run(this);
+        TraceFfnovaCallTargets("VALUE_TYPE_RECEIVER_RECOVERY");
         IteratorFactoryRecovery.Run(this);
+        TraceFfnovaCallTargets("ITERATOR_FACTORY_RECOVERY");
         InlinedListAddRecovery.Run(this);
+        TraceFfnovaCallTargets("INLINED_LIST_ADD_RECOVERY");
 
         // Only remove guards once the managed operations that replace their checks are known.
         InlinedFieldGetterRecovery.Run(this);
@@ -559,6 +578,7 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
             discardUnusedCallResults: true);
 
         LocalVariables.RemoveUnused(this);
+        TraceFfnovaCallTargets("FINAL_ANALYSIS");
         TraceFfnovaSemantic("FINAL_ANALYSIS");
     }
 
@@ -566,6 +586,30 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         => string.Equals(Environment.GetEnvironmentVariable("MC2IL_FFNOVA_SEMANTIC_TRACE"), "1", StringComparison.Ordinal)
             && (DeclaringType?.FullName is "COW.UISutoritoMainController" or "COW.UIWeaponSkinLobbyMainController")
             && (Name is "SetSpineView" or "OnUIInit" or "RefreshEquipBtn");
+
+    private void TraceFfnovaCallTargets(string stage)
+    {
+        if (!ShouldTraceFfnovaSemantic || ControlFlowGraph == null)
+            return;
+
+        foreach (var instruction in ControlFlowGraph.Instructions.Where(candidate => candidate.IsCall))
+        {
+            var targetDescription = instruction.Operands.Count == 0 ? "<no-target>" : instruction.Operands[0] switch
+            {
+                Immediate immediate when AppContext.MethodsByAddress.TryGetValue(immediate.UnsignedValue, out var candidates)
+                    => $"native:0x{immediate.UnsignedValue:X8}; candidates={string.Join(" || ", candidates.Select(candidate => candidate.FullNameWithSignature))}",
+                Immediate immediate => $"native:0x{immediate.UnsignedValue:X8}; candidates=0",
+                MethodAnalysisContext target => $"managed:{target.FullNameWithSignature}; native=0x{target.UnderlyingPointer:X8}",
+                StringLiteral literal => $"key:{literal.Value}",
+                var other => other.ToString() ?? "<unknown>"
+            };
+            Logger.InfoNewline(
+                $"FFNOVA_CALL_TRACE Stage={stage} Method={FullNameWithSignature} "
+                + $"InstructionIndex={instruction.Index} OpCode={instruction.OpCode} "
+                + $"Target={targetDescription} Operands=[{string.Join(", ", instruction.Operands.Skip(1))}]",
+                "FFNOVA_TRACE");
+        }
+    }
 
     private void TraceFfnovaSemantic(string stage, IEnumerable<Instruction>? instructions = null)
     {
