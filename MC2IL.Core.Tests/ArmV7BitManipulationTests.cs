@@ -48,14 +48,26 @@ public class ArmV7BitManipulationTests
 
     // Execute the integer-only ISIL subset emitted by these ARMv7 lowerings.
     // This checks the actual transformations rather than only checking opcode names.
+    private static string CanonicalRegisterName(string name) => name switch
+    {
+        "sb" => "r9",
+        "sl" => "r10",
+        "fp" => "r11",
+        "ip" => "r12",
+        "sp" => "r13",
+        "lr" => "r14",
+        "pc" => "r15",
+        _ => name
+    };
+
     private static uint ExecuteTo(Instruction[] code, string destination, params (string Name, uint Value)[] initial)
     {
-        var registers = initial.ToDictionary(item => item.Name, item => item.Value, StringComparer.Ordinal);
+        var registers = initial.ToDictionary(item => CanonicalRegisterName(item.Name), item => item.Value, StringComparer.Ordinal);
 
         uint Read(IOperand operand) => operand switch
         {
             Immediate immediate => unchecked((uint)immediate.Value),
-            Register register when registers.TryGetValue(register.Name, out var value) => value,
+            Register register when registers.TryGetValue(CanonicalRegisterName(register.Name), out var value) => value,
             Register register => throw new InvalidOperationException("Uninitialized register: " + register.Name),
             _ => throw new InvalidOperationException("Unsupported test operand: " + operand)
         };
@@ -83,11 +95,12 @@ public class ArmV7BitManipulationTests
                 OpCode.ShiftRight => unchecked((uint)(unchecked((int)left) >> shift)),
                 _ => throw new InvalidOperationException("Unexpected ISIL opcode: " + instruction.OpCode)
             };
-            registers[target.Name] = value;
+            registers[CanonicalRegisterName(target.Name)] = value;
         }
 
-        Assert.That(registers.ContainsKey(destination), Is.True);
-        return registers[destination];
+        var canonicalDestination = CanonicalRegisterName(destination);
+        Assert.That(registers.ContainsKey(canonicalDestination), Is.True);
+        return registers[canonicalDestination];
     }
 
     [TestCase(0x00000000u, 32u)]
