@@ -103,10 +103,39 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
 }
 
     public override List<Instruction> GetIsilFromMethod(MethodAnalysisContext context)
-        => new Lifter(context, ArmV7Utils.Decode(context.AppContext, context.UnderlyingPointer, context.RawBytes)).Lift();
+    {
+        var instructions = new Lifter(
+            context,
+            ArmV7Utils.Decode(context.AppContext, context.UnderlyingPointer, context.RawBytes)).Lift();
+        BindIncomingAggregateLanes(context, instructions);
+        return instructions;
+    }
 
     public override List<IOperand> GetParameterOperandsFromMethod(MethodAnalysisContext context)
-        => Convention.ResolveForManaged(context).ToList();
+        => Convention.ResolveForManagedEntry(context).ToList();
+
+    private static void BindIncomingAggregateLanes(MethodAnalysisContext context, List<Instruction> instructions)
+    {
+        if (context.Parameters.Count == 0)
+            return;
+
+        List<Instruction>? entry = null;
+        Convention.ResolveForManagedEntry(context, (argument, fields, lanes) =>
+        {
+            entry ??= [];
+            for (var i = 0; i < fields.Length; i++)
+                entry.Add(new Instruction(entry.Count, OpCode.Move, lanes[i],
+                    new MemoryOperand(argument, addend: fields[i].Offset)));
+        });
+
+        if (entry == null)
+            return;
+
+        // Existing branch targets remain attached to the original machine instructions.
+        foreach (var instruction in instructions)
+            instruction.Index += entry.Count;
+        instructions.InsertRange(0, entry);
+    }
 
     public override BaseKeyFunctionAddresses CreateKeyFunctionAddressesInstance() => new ArmV7KeyFunctionAddresses();
 
