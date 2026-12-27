@@ -2072,14 +2072,46 @@ public static class MetadataResolver
                 continue;
 
             var firstArg = instruction.OpCode == OpCode.CallVoid ? 1 : 2;
-            var hiddenParamIndex = firstArg
-                + (representedMethod.AppContext.InstructionSet.CallingConventionResolver?.ReturnsViaHiddenBuffer(representedMethod) == true ? 1 : 0)
+            var returnsViaHiddenBuffer =
+                representedMethod.AppContext.InstructionSet.CallingConventionResolver?.ReturnsViaHiddenBuffer(representedMethod) == true;
+            var receiverIndex = firstArg + (returnsViaHiddenBuffer ? 1 : 0);
+            var hiddenParamIndex = receiverIndex
                 + (representedMethod.IsStatic ? 0 : 1) + representedMethod.Parameters.Count;
 
             if (hiddenParamIndex >= instruction.Operands.Count
                 || ResolveMethodInfo(instruction.Operands[hiddenParamIndex], definitions, []) is not { RepresentedMethod: { } hiddenMethod }
                 || !(isIndirect ? IsSameMethodInstantiation(representedMethod, hiddenMethod) : ReferenceEquals(hiddenMethod, representedMethod)))
                 continue;
+
+            // A MethodInfo* in the expected slot is necessary but not sufficient to identify
+            // a shared native body. ARMv7 uses r0-r3 for several unrelated runtime helpers,
+            // and an r3 value can still carry a live MethodInfo from an earlier expression.
+            // Never relabel such a helper as an instance method unless its actual receiver
+            // has a proven compatible managed type. Unknown receivers remain unresolved.
+            if (!representedMethod.IsStatic)
+            {
+                var receiver = receiverIndex < instruction.Operands.Count
+                    ? instruction.Operands[receiverIndex] switch
+                    {
+                        LocalVariable local => local,
+                        AddressOf { Target: LocalVariable addressed } => addressed,
+                        _ => null
+                    }
+                    : null;
+
+                if (receiver?.Type is not { } receiverType
+                    || representedMethod.DeclaringType is not { } declaringType
+                    || !IsReceiverTypeCompatible(receiverType, declaringType))
+                {
+                    var actualType = receiver?.Type?.FullName ?? "<unknown/non-local>";
+                    var expectedType = representedMethod.DeclaringType?.FullName ?? "<no declaring type>";
+                    method.AddWarning(
+                        $"CALL_METHODINFO_REJECTED_RECEIVER Target={(callTarget is Immediate address ? $"0x{address.UnsignedValue:X8}" : callTarget.ToString())} "
+                        + $"Method={representedMethod.FullNameWithSignature}; Receiver={actualType}; Expected={expectedType}. "
+                        + "The raw call target was retained because receiver compatibility was not proven.");
+                    continue;
+                }
+            }
 
             if (entryLoad != null)
             {
@@ -2096,6 +2128,35 @@ public static class MetadataResolver
             DeadCodeEliminator.Run(method.ControlFlowGraph!, discardedEntryLoads);
 
         return changed;
+    }
+
+    private static bool IsReceiverTypeCompatible(TypeAnalysisContext actualType, TypeAnalysisContext expectedType)
+    {
+        if (actualType is ByRefTypeAnalysisContext byReference)
+            actualType = byReference.ElementType;
+
+        var pending = new Stack<TypeAnalysisContext>();
+        var visited = new HashSet<TypeAnalysisContext>();
+        pending.Push(actualType);
+
+        while (pending.Count != 0)
+        {
+            var current = pending.Pop();
+            if (!visited.Add(current))
+                continue;
+
+            if (IsSameType(current, expectedType))
+                return true;
+
+            if (current.BaseType is { } baseType)
+                pending.Push(baseType);
+
+            foreach (var interfaceType in current.InterfaceContexts)
+                if (interfaceType != null)
+                    pending.Push(interfaceType);
+        }
+
+        return false;
     }
 
     private static int GetVTableOffset(ApplicationAnalysisContext app) =>
