@@ -70,6 +70,41 @@ public class ArmV7StackArgumentRecoveryTests
     }
 
     [Test]
+    public void StackCaptureIncludesForwardedIncomingHiddenMethodInfo()
+    {
+        var app = CreateAppContext();
+        var types = app.SystemTypes;
+        var forwardedMethod = new InjectedMethodAnalysisContext(
+            types.SystemObjectType, "ForwardHiddenMethodInfo", types.SystemVoidType,
+            MethodAttributes.Public,
+            [types.SystemInt32Type, types.SystemInt32Type, types.SystemInt32Type,
+             types.SystemInt32Type, types.SystemInt32Type]);
+        forwardedMethod.ParameterOperands = app.InstructionSet.GetParameterOperandsFromMethod(forwardedMethod);
+
+        Assert.That(forwardedMethod.ParameterOperands, Has.Count.EqualTo(7));
+        Assert.That(((Register)forwardedMethod.ParameterOperands[5]).Name, Is.EqualTo("stack_4"));
+        Assert.That(((Register)forwardedMethod.ParameterOperands[6]).Name, Is.EqualTo("stack_8"),
+            "The hidden MethodInfo* follows this and five managed word parameters on the stack.");
+
+        var call = new Instruction(0, OpCode.CallVoid, new Immediate(0x4000),
+            R("r0"), R("r1"), R("r2"), R("r3"));
+        forwardedMethod.ControlFlowGraph = new ISILControlFlowGraph([
+            call,
+            new Instruction(1, OpCode.Return)
+        ]);
+
+        StackAnalyzer.Analyze(forwardedMethod);
+
+        Assert.That(call.CapturedStackArgumentOperandIndices.ContainsKey(0), Is.True);
+        Assert.That(call.CapturedStackArgumentOperandIndices.ContainsKey(4), Is.True);
+        Assert.That(call.CapturedStackArgumentOperandIndices.ContainsKey(8), Is.True,
+            "Incoming stack-passed MethodInfo* must be captured even when the method does not store it again.");
+        var methodInfoOperandIndex = call.CapturedStackArgumentOperandIndices[8];
+        Assert.That(call.Operands[methodInfoOperandIndex], Is.TypeOf<StackOffset>());
+        Assert.That(((StackOffset)call.Operands[methodInfoOperandIndex]).Offset, Is.EqualTo(8));
+    }
+
+    [Test]
     public void MethodInfoSlotUsesPhysicalAapcs32LayoutForRegisterAndStackArguments()
     {
         var app = CreateAppContext();
