@@ -851,16 +851,28 @@ internal static class Program
                 : null;
 
             var types = MC2ILApi.CurrentAppContext.AllTypes
-                .Where(type => selectedAssemblies == null || selectedAssemblies.Contains(type.DeclaringAssembly))
-                .OrderBy(type => type.FullName, StringComparer.Ordinal)
+                .Where(type => type.Definition is not null
+                    && (selectedAssemblies == null || selectedAssemblies.Contains(type.DeclaringAssembly)))
+                .OrderBy(type => type.DefaultFullName, StringComparer.Ordinal)
                 .ToList();
 
-            Logger.InfoNewline($"Found {types.Count} IL2CPP type definitions.");
+            Logger.InfoNewline($"Found {types.Count} metadata-defined IL2CPP types.");
             foreach (var type in types)
             {
-                Console.WriteLine($"TYPE_SELECTOR: {type.FullName}");
-                Console.WriteLine(
-                    $"TYPE_DIAGNOSTIC: {type.FullName}|{type.DeclaringAssembly.Name}|0x{type.Definition?.Token ?? 0:X8}");
+                var root = type;
+                while (root.DeclaringType is { } declaringType)
+                    root = declaringType;
+
+                Console.WriteLine($"TYPE_SELECTOR: {type.DefaultFullName}");
+                var diagnostic = new
+                {
+                    FullName = type.DefaultFullName,
+                    DisplayFullName = type.FullName,
+                    RootFullName = root.DefaultFullName,
+                    Assembly = type.DeclaringAssembly.Name,
+                    MetadataToken = type.Definition!.token
+                };
+                Console.WriteLine("TYPE_DIAGNOSTIC_JSON: " + System.Text.Json.JsonSerializer.Serialize(diagnostic));
             }
 
             CleanupExtractedFiles();
