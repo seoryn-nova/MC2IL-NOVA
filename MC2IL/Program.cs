@@ -853,7 +853,7 @@ internal static class Program
             var types = MC2ILApi.CurrentAppContext.AllTypes
                 .Where(type => type.Definition is not null
                     && (selectedAssemblies == null || selectedAssemblies.Contains(type.DeclaringAssembly)))
-                .OrderBy(type => type.DefaultFullName, StringComparer.Ordinal)
+                .OrderBy(type => type.Definition!.FullName, StringComparer.Ordinal)
                 .ToList();
 
             Logger.InfoNewline($"Found {types.Count} metadata-defined IL2CPP types.");
@@ -863,12 +863,14 @@ internal static class Program
                 while (root.DeclaringType is { } declaringType)
                     root = declaringType;
 
-                Console.WriteLine($"TYPE_SELECTOR: {type.DefaultFullName}");
+                var metadataFullName = type.Definition!.FullName!;
+                var metadataRootFullName = root.Definition!.FullName!;
+                Console.WriteLine($"TYPE_SELECTOR: {metadataFullName}");
                 var diagnostic = new
                 {
-                    FullName = type.DefaultFullName,
+                    FullName = metadataFullName,
                     DisplayFullName = type.FullName,
-                    RootFullName = root.DefaultFullName,
+                    RootFullName = metadataRootFullName,
                     Assembly = type.DeclaringAssembly.Name,
                     MetadataToken = type.Definition!.token
                 };
