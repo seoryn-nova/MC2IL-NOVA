@@ -83,19 +83,19 @@ public sealed class RecoveryScope
             if (selectedAssemblies is not null && !selectedAssemblies.Contains(type.DeclaringAssembly))
                 continue;
 
-            if (AsmResolverAssemblyPopulator.IsTypeContextModule(type))
+            if (type.Definition is null || AsmResolverAssemblyPopulator.IsTypeContextModule(type))
                 continue;
 
-            var typeName = type.FullName;
+            var typeName = type.DefaultFullName;
             var includedType = false;
             var root = type;
             for (var owner = type; owner != null; owner = owner.DeclaringType)
             {
                 root = owner;
-                if (wholeTypes.Contains(owner.FullName))
+                if (wholeTypes.Contains(owner.DefaultFullName))
                 {
                     includedType = true;
-                    missing.Remove((owner.FullName, null));
+                    missing.Remove((owner.DefaultFullName, null));
                 }
             }
 
@@ -122,7 +122,7 @@ public sealed class RecoveryScope
                 var fileName = root.DeclaringAssembly.CleanAssemblyName + ".dll";
                 if (!result._topLevelTypes.TryGetValue(fileName, out var types))
                     result._topLevelTypes[fileName] = types = new HashSet<string>(StringComparer.Ordinal);
-                types.Add(root.FullName);
+                types.Add(root.DefaultFullName);
             }
         }
 
