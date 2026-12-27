@@ -302,6 +302,35 @@ public class ArmV7StackArgumentRecoveryTests
     }
 
     [Test]
+    public void Vector3ReturnUsesR0AsHiddenBufferAndConsumesTheFirstCoreArgumentSlot()
+    {
+        var app = CreateAppContext();
+        var vector3 = app.AllTypes.SingleOrDefault(type => type.FullName == "UnityEngine.Vector3");
+        Assert.That(vector3, Is.Not.Null, "Simple2019Game fixture must include UnityEngine.Vector3 metadata.");
+
+        var target = new InjectedMethodAnalysisContext(
+            app.SystemTypes.SystemObjectType,
+            "TransformVector",
+            vector3!,
+            MethodAttributes.Public | MethodAttributes.Static,
+            [vector3!]);
+
+        var convention = app.InstructionSet.CallingConventionResolver!;
+        Assert.That(convention.ReturnsViaHiddenBuffer(target), Is.True);
+        Assert.That(convention.HiddenReturnBufferRegister(target)?.Name, Is.EqualTo("r0"));
+        Assert.That(convention.ReturnValueSourceRegister(target).Name, Is.EqualTo("r0"));
+
+        // r0 is the hidden structure-result pointer. The Vector3 parameter occupies r1-r3,
+        // leaving the native MethodInfo pointer on the stack rather than reusing r0.
+        var operands = app.InstructionSet.GetParameterOperandsFromMethod(target);
+        Assert.That(operands, Has.Count.EqualTo(2));
+        Assert.That(operands[0], Is.TypeOf<Register>());
+        Assert.That(((Register)operands[0]).Name, Is.EqualTo("ARG_FLOAT_AGGREGATE0"));
+        Assert.That(operands[1], Is.TypeOf<Register>());
+        Assert.That(((Register)operands[1]).Name, Is.EqualTo("stack_0"));
+    }
+
+    [Test]
     public void Int64PassedInRegisterPairIsNotMisreadAsOneRegister()
     {
         var app = CreateAppContext();
