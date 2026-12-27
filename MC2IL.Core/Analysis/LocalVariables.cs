@@ -10,6 +10,14 @@ namespace MC2IL.Core.Analysis;
 
 public static class LocalVariables
 {
+    internal static LocalVariable? GetReturnLocalForNaming(Instruction instruction)
+    {
+        if (instruction.OpCode != OpCode.Return || instruction.Operands.Count != 1)
+            return null;
+
+        return instruction.Operands[0] as LocalVariable;
+    }
+
     // A high optional ceiling protects against a non-monotonic resolver bug. Hitting it
     // now preserves the partially resolved method instead of aborting the whole method body.
     public static int MaxTypePropagationLoopCount = 20000;
@@ -70,13 +78,14 @@ public static class LocalVariables
 
         method.Locals = locals.Select(kv => kv.Value).ToList();
 
-        // Return local names
+        // Return local names. Sources deliberately omits constants, so a native
+        // return of an immediate value has one operand but no Sources[0]. Only a
+        // materialized local needs a generated local name.
         var retValIndex = 0;
         foreach (var instruction in instructions)
         {
-            if (instruction.OpCode != OpCode.Return || instruction.Operands.Count != 1) continue;
-
-            var returnLocal = (LocalVariable)instruction.Sources[0];
+            if (GetReturnLocalForNaming(instruction) is not { } returnLocal)
+                continue;
 
             returnLocal.Name = $"returnVal{retValIndex + 1}";
             returnLocal.IsReturn = true;
