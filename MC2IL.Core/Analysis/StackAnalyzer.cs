@@ -417,9 +417,10 @@ public class StackAnalyzer
         }
 
         // Incoming stack parameters and the trailing MethodInfo* can also be forwarded
-        // without a new store in this method.
-        var managedParameterOperandCount = (method.IsStatic ? 0 : 1) + method.Parameters.Count;
-        for (var i = 0; i < Math.Min(managedParameterOperandCount, method.ParameterOperands.Count); i++)
+        // without a new store in this method. Include the hidden runtime argument: generic
+        // shared bodies frequently forward it directly to another managed call, and it may
+        // itself be stack-passed after the declared managed parameters.
+        for (var i = 0; i < method.ParameterOperands.Count; i++)
         {
             if (method.ParameterOperands[i] is Register { Name: { } name }
                 && TryParseStackSlotName(name, out var frameOffset))
