@@ -1382,14 +1382,24 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
                 ? (long)operands[3].Immediate * (operands[3].IsSubtracted ? -1 : 1)
                 : displacement;
             var accessOffset = postIndexed ? 0L : displacement;
+            var baseIndex = GetArmRegisterIndex(baseName);
+            if (writeBack && baseName != "sp"
+                && (baseIndex == firstRegisterIndex || baseIndex == secondRegisterIndex))
+                return false;
 
             Register? baseRegister = null;
             IOperand baseAddress;
             if (baseName == "sp")
             {
                 if (writeBack && !postIndexed)
+                {
                     Add(OpCode.ShiftStack, new Immediate(writeBackDelta));
-                baseAddress = new StackOffset(accessOffset);
+                    baseAddress = new StackOffset(0);
+                }
+                else
+                {
+                    baseAddress = new StackOffset(accessOffset);
+                }
             }
             else
             {
@@ -1437,13 +1447,9 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
                 }
                 else
                 {
-                    if (baseRegister == null || firstRegisterIndex == GetArmRegisterIndex(baseName)
-                        || secondRegisterIndex == GetArmRegisterIndex(baseName))
-                        return false;
-
                     var baseSnapshot = (Register)((MemoryOperand)baseAddress).Base!;
                     Integer(writeBackDelta < 0 ? OpCode.Subtract : OpCode.Add,
-                        baseRegister, baseSnapshot, new Immediate(Math.Abs(writeBackDelta)));
+                        baseRegister!, baseSnapshot, new Immediate(Math.Abs(writeBackDelta)));
                 }
             }
 
