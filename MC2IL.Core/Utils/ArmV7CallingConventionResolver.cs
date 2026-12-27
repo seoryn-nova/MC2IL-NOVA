@@ -10,32 +10,32 @@ namespace MC2IL.Core.Utils;
 internal sealed class ArmV7CallingConventionResolver : BaseCallingConventionResolver
 {
     private static readonly string[] CoreRegisters = ["r0", "r1", "r2", "r3"];
+    private sealed record AggregateCallArgument(
+        TypeAnalysisContext Type,
+        FieldAnalysisContext[] Fields,
+        IOperand[] Lanes) : IOperand;
+
     public override Register ReturnRegister(MethodAnalysisContext ctx) => new(null, "r0");
-    public override Register? HiddenReturnBufferRegister(MethodAnalysisContext ctx) => ReturnsViaHiddenBuffer(ctx) ? ReturnRegister(ctx) : null;
+    public override Register? HiddenReturnBufferRegister(MethodAnalysisContext ctx)
+        => ReturnsViaHiddenBuffer(ctx) ? ReturnRegister(ctx) : null;
+
     public override bool ReturnsViaHiddenBuffer(MethodAnalysisContext ctx) =>
         !ctx.IsVoid && ctx.ReturnType is { IsValueType: true, IsEnumType: false } type
         && !IsFloatingPoint(type) && type.FullName is not ("System.Int64" or "System.UInt64")
         && ArgumentSizeBytes(type) > 4;
 
     protected override (string[] Integer, string[] Float) RawRegisters(ApplicationAnalysisContext app) => (CoreRegisters, []);
-    public override IOperand[] ResolveForManaged(MethodAnalysisContext ctx) => Resolve(ctx, incoming: true);
-    internal IOperand[] ResolveForCall(MethodAnalysisContext ctx)
-    {
-        var arguments = Resolve(ctx, incoming: false);
-        var managedTypes = new List<TypeAnalysisContext?>();
-        if (!ctx.IsStatic)
-            managedTypes.Add(ctx.DeclaringType);
-        managedTypes.AddRange(ctx.Parameters.Select(parameter => (TypeAnalysisContext?)parameter.ParameterType));
+    public override IOperand[] ResolveForManaged(MethodAnalysisContext ctx) => ResolveForManagedEntry(ctx);
 
-        for (var i = 0; i < managedTypes.Count && i < arguments.Length; i++)
+    internal IOperand[] ResolveForManagedEntry(
+        MethodAnalysisContext ctx,
+        Action<Register, FieldAnalysisContext[], IOperand[]>? bindAggregateLanes = null)
+        => ResolveParameters(ctx, incoming: true, (type, fields, lanes, index) =>
         {
-            var isValueTypeReceiver = !ctx.IsStatic && i == 0;
-            if (!isValueTypeReceiver && !IsSingleWordArgument(managedTypes[i]))
-                arguments[i] = new UnrecoveredCallArgument(managedTypes[i]!);
-        }
-
-        return arguments;
-    }
+            var argument = new Register(null, $"{Arm64CallingConventionResolver.AggregateParameterPrefix}{index}");
+            bindAggregateLanes?.Invoke(argument, fields, lanes);
+            return argument;
+        });
 
     // The caller-aware path is used both before StackAnalyzer (known direct calls)
     // and after SSA (calls resolved through MethodInfo or virtual dispatch).
@@ -52,32 +52,76 @@ internal sealed class ArmV7CallingConventionResolver : BaseCallingConventionReso
         for (var i = 0; i < CoreRegisters.Length; i++)
             if (call.Operands[argBase + i] is not Register)
                 beforeStackAnalysis = false;
+
+        var raw = call.Operands.ToArray();
+        var packs = new List<Instruction>();
+        var arguments = ResolveParameters(resolved, incoming: false, (type, fields, lanes, index) =>
+            new AggregateCallArgument(type, fields, lanes));
+
         var managedArgumentCount = (resolved.IsStatic ? 0 : 1) + resolved.Parameters.Count;
-        var nativeArguments = ResolveForCall(resolved);
-        if (nativeArguments.Length != managedArgumentCount + 1)
-            return; // ResolveForCall's final entry is the hidden MethodInfo*.
+        if (arguments.Length != managedArgumentCount + 1)
+            return; // ResolveParameters' final entry is the hidden MethodInfo*.
 
         var managedTypes = new List<TypeAnalysisContext?>(managedArgumentCount);
         if (!resolved.IsStatic)
             managedTypes.Add(resolved.DeclaringType);
         managedTypes.AddRange(resolved.Parameters.Select(parameter => (TypeAnalysisContext?)parameter.ParameterType));
 
-        var originalOperands = new IOperand[call.Operands.Count];
-        for (var i = 0; i < originalOperands.Length; i++)
-            originalOperands[i] = call.Operands[i];
-        var operands = new List<IOperand>(argBase + managedArgumentCount);
-        for (var i = 0; i < argBase; i++)
-            operands.Add(originalOperands[i]);
-
+        var operands = raw.Take(argBase).ToList();
         for (var i = 0; i < managedArgumentCount; i++)
         {
             var expectedType = managedTypes[i];
-            switch (nativeArguments[i])
+            switch (arguments[i])
             {
+                case AggregateCallArgument aggregate:
+                {
+                    var mappedLanes = new IOperand[aggregate.Lanes.Length];
+                    var resolvedAllLanes = true;
+                    for (var lane = 0; lane < mappedLanes.Length; lane++)
+                    {
+                        if (!MapAggregateLane(aggregate.Lanes[lane], aggregate.Fields[lane].FieldType, out mappedLanes[lane]!))
+                        {
+                            resolvedAllLanes = false;
+                            break;
+                        }
+
+                        if (mappedLanes[lane] is LocalVariable local)
+                            local.Type ??= aggregate.Fields[lane].FieldType;
+                    }
+
+                    if (!resolvedAllLanes)
+                    {
+                        operands.Add(new UnrecoveredCallArgument(aggregate.Type));
+                        break;
+                    }
+
+                    var resultName = $"TEMP_ARMV7_AGGREGATE_{call.Index}_{i}";
+                    IOperand result;
+                    if (beforeStackAnalysis)
+                    {
+                        result = new Register(null, resultName);
+                    }
+                    else
+                    {
+                        var local = new LocalVariable($"callAggregate_{call.Index}_{i}",
+                            new Register(null, resultName), aggregate.Type);
+                        caller.Locals.Add(local);
+                        result = local;
+                    }
+
+                    var pack = new Instruction(-1, OpCode.PackFloatAggregate, result, aggregate.Type);
+                    pack.AddOperands(mappedLanes);
+                    packs.Add(pack);
+                    operands.Add(result);
+                    break;
+                }
+                case UnrecoveredCallArgument missingArgument:
+                    operands.Add(missingArgument);
+                    break;
                 case Register register:
                 {
-                    // A value-type receiver is passed by address; ordinary parameters,
-                    // however, must fit in one word until pair/aggregate reconstruction exists.
+                    // A value-type receiver is passed by address; ordinary parameters
+                    // must be a scalar or a supported float aggregate.
                     var isValueTypeReceiver = !resolved.IsStatic && i == 0;
                     if (!isValueTypeReceiver && !IsSingleWordArgument(expectedType))
                     {
@@ -88,12 +132,9 @@ internal sealed class ArmV7CallingConventionResolver : BaseCallingConventionReso
                     var registerIndex = Array.IndexOf(CoreRegisters, register.Name);
                     if (registerIndex < 0)
                         return;
-                    operands.Add(originalOperands[argBase + registerIndex]);
+                    operands.Add(raw[argBase + registerIndex]);
                     break;
                 }
-                case UnrecoveredCallArgument missingArgument:
-                    operands.Add(missingArgument);
-                    break;
                 case StackOffset stackOffset:
                 {
                     if (!IsSingleWordArgument(expectedType))
@@ -109,10 +150,10 @@ internal sealed class ArmV7CallingConventionResolver : BaseCallingConventionReso
                     }
 
                     if (call.CapturedStackArgumentOperandIndices.TryGetValue(stackOffset.Offset, out var operandIndex)
-                        && operandIndex >= 0 && operandIndex < originalOperands.Length
-                        && IsDefinitelyInitialized(originalOperands[operandIndex], caller, []))
+                        && operandIndex >= 0 && operandIndex < raw.Length
+                        && IsDefinitelyInitialized(raw[operandIndex], caller, []))
                     {
-                        operands.Add(originalOperands[operandIndex]);
+                        operands.Add(raw[operandIndex]);
                     }
                     else
                     {
@@ -125,8 +166,172 @@ internal sealed class ArmV7CallingConventionResolver : BaseCallingConventionReso
             }
         }
 
+        var methodInfo = arguments[managedArgumentCount];
+        if (methodInfo is not StackOffset && methodInfo is not UnrecoveredCallArgument)
+            operands.Add(MapScalar(methodInfo, null));
+        else if (methodInfo is UnrecoveredCallArgument missingMethodInfo)
+            operands.Add(missingMethodInfo);
+
         call.SetOperands(operands);
-        call.CapturedStackArgumentOperandIndices.Clear();
+        if (packs.Count != 0)
+        {
+            var block = caller.ControlFlowGraph?.Blocks.FirstOrDefault(candidate => candidate.Instructions.Contains(call));
+            if (block == null)
+                throw new InvalidOperationException("Resolved ARMv7 call is not attached to a caller basic block.");
+            block.Instructions.InsertRange(block.Instructions.IndexOf(call), packs);
+        }
+
+        bool MapAggregateLane(IOperand location, TypeAnalysisContext laneType, out IOperand mapped)
+        {
+            if (location is Register register)
+            {
+                var registerIndex = Array.IndexOf(CoreRegisters, register.Name);
+                if (registerIndex >= 0)
+                {
+                    mapped = raw[argBase + registerIndex];
+                    return true;
+                }
+
+                mapped = null!;
+                return false;
+            }
+
+            if (location is StackOffset stackOffset)
+            {
+                if (beforeStackAnalysis)
+                {
+                    mapped = stackOffset;
+                    return true;
+                }
+
+                if (call.CapturedStackArgumentOperandIndices.TryGetValue(stackOffset.Offset, out var operandIndex)
+                    && operandIndex >= 0 && operandIndex < raw.Length
+                    && IsDefinitelyInitialized(raw[operandIndex], caller, []))
+                {
+                    mapped = raw[operandIndex];
+                    return true;
+                }
+            }
+
+            mapped = new UnrecoveredCallArgument(laneType);
+            return false;
+        }
+
+        IOperand MapScalar(IOperand location, TypeAnalysisContext? expectedType)
+        {
+            if (location is Register register)
+            {
+                var registerIndex = Array.IndexOf(CoreRegisters, register.Name);
+                if (registerIndex >= 0)
+                    return raw[argBase + registerIndex];
+            }
+
+            if (location is StackOffset stackOffset)
+            {
+                if (beforeStackAnalysis)
+                    return stackOffset;
+                if (call.CapturedStackArgumentOperandIndices.TryGetValue(stackOffset.Offset, out var operandIndex)
+                    && operandIndex >= 0 && operandIndex < raw.Length
+                    && IsDefinitelyInitialized(raw[operandIndex], caller, []))
+                    return raw[operandIndex];
+                return new UnrecoveredCallArgument(expectedType!);
+            }
+
+            return location;
+        }
+    }
+
+    private static IOperand[] ResolveParameters(
+        MethodAnalysisContext ctx,
+        bool incoming,
+        Func<TypeAnalysisContext, FieldAnalysisContext[], IOperand[], int, IOperand>? bindAggregate)
+    {
+        var result = new List<IOperand>();
+        var nextCoreSlot = ctx.AppContext.InstructionSet.CallingConventionResolver?.HiddenReturnBufferRegister(ctx) != null ? 1 : 0;
+        var stackOffset = 0;
+        var aggregateIndex = 0;
+
+        if (!ctx.IsStatic)
+            Append(null); // 'this' is always a single pointer-sized slot.
+
+        foreach (var parameter in ctx.Parameters)
+            Append(parameter.ParameterType);
+
+        Append(null); // MethodInfo*
+
+        return result.ToArray();
+
+        void Append(TypeAnalysisContext? type)
+        {
+            if (type != null && GetFloatAggregateFields(type) is { } fields)
+            {
+                var lanes = new IOperand[fields.Length];
+                if (nextCoreSlot <= CoreRegisters.Length - fields.Length)
+                {
+                    for (var lane = 0; lane < fields.Length; lane++)
+                        lanes[lane] = new Register(null, CoreRegisters[nextCoreSlot++]);
+                }
+                else
+                {
+                    // AAPCS assigns a composite argument to the stack as a unit if it
+                    // cannot fit in the remaining core argument registers. It is never split.
+                    nextCoreSlot = CoreRegisters.Length;
+                    stackOffset = Align(stackOffset, 4);
+                    for (var lane = 0; lane < fields.Length; lane++)
+                        lanes[lane] = incoming
+                            ? new Register(null, StackSlotName(stackOffset + lane * 4))
+                            : new StackOffset(stackOffset + lane * 4);
+                    stackOffset += fields.Length * 4;
+                }
+
+                var aggregate = bindAggregate?.Invoke(type, fields, lanes, aggregateIndex)
+                    ?? new Register(null, $"{Arm64CallingConventionResolver.AggregateParameterPrefix}{aggregateIndex}");
+                result.Add(aggregate);
+                aggregateIndex++;
+                return;
+            }
+
+            var bytes = ArgumentSizeBytes(type);
+            var paired = type?.FullName is "System.Double" or "System.Int64" or "System.UInt64";
+            var slots = Math.Max(1, (bytes + 3) / 4);
+            if (paired)
+                nextCoreSlot = Align(nextCoreSlot, 2);
+
+            if (nextCoreSlot < CoreRegisters.Length)
+            {
+                result.Add(new Register(null, CoreRegisters[nextCoreSlot]));
+                nextCoreSlot += slots;
+                if (nextCoreSlot > CoreRegisters.Length)
+                {
+                    // AAPCS does not split a doubleword between the last core register
+                    // and the stack. Keep the argument unavailable until pair recovery exists.
+                    nextCoreSlot = CoreRegisters.Length;
+                    if (paired)
+                        result[^1] = new UnrecoveredCallArgument(type!);
+                }
+                return;
+            }
+
+            if (paired)
+                stackOffset = Align(stackOffset, 8);
+            var stack = stackOffset;
+            stackOffset += slots * 4;
+            result.Add(incoming
+                ? new Register(null, StackSlotName(stack))
+                : new StackOffset(stack));
+        }
+    }
+
+    private static string StackSlotName(int offset) => $"stack_{offset:X}";
+
+    private static int Align(int value, int alignment) => (value + alignment - 1) & ~(alignment - 1);
+
+    private static FieldAnalysisContext[]? GetFloatAggregateFields(TypeAnalysisContext type)
+    {
+        var fields = Arm64CallingConventionResolver.GetFloatAggregateFields(type, pointerSize: 4);
+        if (fields == null || fields.Any(field => field.FieldType.FullName != "System.Single"))
+            return null;
+        return fields;
     }
 
     private static bool IsSingleWordArgument(TypeAnalysisContext? type)
@@ -194,33 +399,5 @@ internal sealed class ArmV7CallingConventionResolver : BaseCallingConventionReso
 
         visiting.Remove(local);
         return initialized;
-    }
-
-    private IOperand[] Resolve(MethodAnalysisContext ctx, bool incoming)
-    {
-        var result = new List<IOperand>();
-        var next = ReturnsViaHiddenBuffer(ctx) ? 1 : 0;
-        if (!ctx.IsStatic)
-            Append(null);
-        foreach (var parameter in ctx.Parameters)
-            Append(parameter.ParameterType);
-        Append(null); // MethodInfo*
-        return result.ToArray();
-
-        void Append(TypeAnalysisContext? type)
-        {
-            var paired = type?.FullName is "System.Double" or "System.Int64" or "System.UInt64";
-            var bytes = paired ? 8 : ArgumentSizeBytes(type);
-            if (paired)
-                next = (next + 1) & ~1;
-            var slot = next;
-            next += (int)Math.Max(1, (bytes + 3) / 4);
-            if (slot < CoreRegisters.Length)
-                result.Add(new Register(null, CoreRegisters[slot]));
-            else if (incoming)
-                result.Add(new Register(null, $"stack_{(slot - CoreRegisters.Length) * 4:X}"));
-            else
-                result.Add(new StackOffset((slot - CoreRegisters.Length) * 4));
-        }
     }
 }
