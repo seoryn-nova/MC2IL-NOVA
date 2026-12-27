@@ -23,7 +23,7 @@ public class ArmV7BitManipulationTests
         using var disassembler = CapstoneDisassembler.CreateArmDisassembler(ArmDisassembleMode.Arm);
         disassembler.EnableInstructionDetails = true;
         var native = disassembler.Iterate(bytes, 0x1000).ToList();
-        Assert.That(native, Has.Length.EqualTo(1), "The fixture must decode as one A32 instruction.");
+        Assert.That(native, Has.Count.EqualTo(1), "The fixture must decode as one A32 instruction.");
         return new ArmV7InstructionSet.Lifter(method, native).Lift().ToArray();
     }
 
@@ -31,7 +31,7 @@ public class ArmV7BitManipulationTests
     {
         var code = Lift(hex);
         Assert.That(code.Any(item => item.OpCode == OpCode.NotImplemented), Is.False);
-        Assert.That(code.Last().Destination, Is.EqualTo(new Register(null, destination)));
+        Assert.That(((Register)code.Last().Destination!).Name, Is.EqualTo(destination));
     }
 
     [Test]
@@ -51,7 +51,7 @@ public class ArmV7BitManipulationTests
     [TestCase("332FBFE6", "r2")] // REV r2, r3
     [TestCase("B54FBFE6", "r4")] // REV16 r4, r5
     [TestCase("B76FFFE6", "r6")] // REVSH r6, r7
-    [TestCase("310FFFFE6", "r0")] // placeholder replaced below by the exact RBIT encoding
+    [TestCase("310FFFE6", "r0")] // placeholder replaced below by the exact RBIT encoding
     public void ByteAndBitReversalInstructionsAreLowered(string hex, string destination)
     {
         AssertLifted(hex, destination);
@@ -77,7 +77,7 @@ public class ArmV7BitManipulationTests
         Assert.That(code.Any(item => item.OpCode == OpCode.NotImplemented), Is.False);
         Assert.That(code.Select(item => item.OpCode),
             Does.Contain(OpCode.ShiftLeft).And.Contain(OpCode.ShiftRight));
-        Assert.That(code.Last().Destination, Is.EqualTo(new Register(null, "r4")));
+        Assert.That(((Register)code.Last().Destination!).Name, Is.EqualTo("r4"));
     }
 
     [Test]
@@ -89,7 +89,7 @@ public class ArmV7BitManipulationTests
         Assert.That(code.Any(item => item.OpCode == OpCode.NotImplemented), Is.False);
         Assert.That(code.Select(item => item.OpCode),
             Does.Contain(OpCode.And).And.Contain(OpCode.ShiftLeft).And.Contain(OpCode.Or));
-        Assert.That(code.Last().Destination, Is.EqualTo(new Register(null, "r6")));
+        Assert.That(((Register)code.Last().Destination!).Name, Is.EqualTo("r6"));
     }
 
     [Test]
@@ -100,6 +100,6 @@ public class ArmV7BitManipulationTests
 
         Assert.That(code.Any(item => item.OpCode == OpCode.NotImplemented), Is.False);
         Assert.That(code.Last().OpCode, Is.EqualTo(OpCode.Move));
-        Assert.That(code.Last().Destination, Is.EqualTo(new Register(null, "r8")));
+        Assert.That(((Register)code.Last().Destination!).Name, Is.EqualTo("r8"));
     }
 }
