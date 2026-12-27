@@ -345,6 +345,38 @@ public class ArmV7StackArgumentRecoveryTests
     }
 
     [Test]
+    public void IncomingScalarStackArgumentsAreMaterializedBeforeTheNativePrologue()
+    {
+        var app = CreateAppContext();
+        var types = app.SystemTypes;
+        var target = new InjectedMethodAnalysisContext(
+            types.SystemObjectType, "FiveIntegerArguments", types.SystemVoidType,
+            MethodAttributes.Public | MethodAttributes.Static,
+            [types.SystemInt32Type, types.SystemInt32Type, types.SystemInt32Type,
+             types.SystemInt32Type, types.SystemInt32Type]);
+
+        var instructions = app.InstructionSet.GetIsilFromMethod(target);
+        var operands = app.InstructionSet.GetParameterOperandsFromMethod(target);
+        Assert.That(operands.Count, Is.EqualTo(6)); // five managed args plus MethodInfo*
+        Assert.That(((Register)operands[4]).Name, Is.EqualTo("stack_0"));
+        Assert.That(((Register)operands[5]).Name, Is.EqualTo("stack_4"));
+
+        Assert.That(instructions.Select(instruction => instruction.OpCode),
+            Is.EqualTo(new[] { OpCode.Move, OpCode.Move }));
+        Assert.That(((Register)instructions[0].Operands[0]).Name, Is.EqualTo("stack_0"));
+        Assert.That(((StackOffset)instructions[0].Operands[1]).Offset, Is.Zero);
+        Assert.That(((Register)instructions[1].Operands[0]).Name, Is.EqualTo("stack_4"));
+        Assert.That(((StackOffset)instructions[1].Operands[1]).Offset, Is.EqualTo(4));
+
+        target.ParameterOperands = operands;
+        target.ControlFlowGraph = new ISILControlFlowGraph(instructions);
+        LocalVariables.CreateAll(target);
+
+        Assert.That(target.ParameterLocals.Any(local => local.Register.Name == "stack_0"), Is.True);
+        Assert.That(target.ParameterLocals.Any(local => local.Register.Name == "stack_4" && local.IsMethodInfo), Is.True);
+    }
+
+    [Test]
     public void Vector3ReturnUsesR0AsHiddenBufferAndConsumesTheFirstCoreArgumentSlot()
     {
         var app = CreateAppContext();
