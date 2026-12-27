@@ -153,6 +153,8 @@ public enum OpCode
 
     /// <summary>Constructs a value type from the floating-point ABI registers carrying its fields.</summary>
     PackFloatAggregate,
+    /// <summary>Combines the low and high 32-bit ARMv7 ABI lanes into a 64-bit integer or bit-preserving Double.</summary>
+    PackInt64,
 
     /// <summary>Tests op 2 against the reference type op 3, storing the typed reference or null in op 1.</summary>
     IsInstance,
