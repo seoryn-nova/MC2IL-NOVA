@@ -131,17 +131,27 @@ public static class LocalVariables
             paramLocals.Add(local);
         }
 
-        // Add MethodInfo*
+        // Add MethodInfo*. The ABI resolver can deliberately leave this slot unresolved
+        // after an unsupported aggregate whose size/alignment makes following locations unknown.
+        // Do not cast an explicit UnrecoveredCallArgument to Register or abort every method body.
         if (hasMethodInfo)
         {
-            var methodInfoOperand = (Register)method.ParameterOperands[methodInfoIndex];
-            var methodInfoLocal = method.Locals.FirstOrDefault(l => l.Register.Number == methodInfoOperand.Number && l.Register.Version == -1);
-
-            if (methodInfoLocal != null)
+            if (method.ParameterOperands[methodInfoIndex] is Register methodInfoOperand)
             {
-                methodInfoLocal.Name = "methodInfo";
-                methodInfoLocal.IsMethodInfo = true;
-                paramLocals.Add(methodInfoLocal);
+                var methodInfoLocal = method.Locals.FirstOrDefault(l =>
+                    l.Register.Number == methodInfoOperand.Number && l.Register.Version == -1);
+
+                if (methodInfoLocal != null)
+                {
+                    methodInfoLocal.Name = "methodInfo";
+                    methodInfoLocal.IsMethodInfo = true;
+                    paramLocals.Add(methodInfoLocal);
+                }
+            }
+            else
+            {
+                method.AddWarning(
+                    $"Native MethodInfo* argument location is unresolved ({method.ParameterOperands[methodInfoIndex]}); runtime metadata-dependent operations cannot be fully reconstructed.");
             }
         }
 
