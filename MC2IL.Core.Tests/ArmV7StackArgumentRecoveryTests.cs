@@ -62,6 +62,21 @@ public class ArmV7StackArgumentRecoveryTests
     }
 
     [Test]
+    public void ConstantReturnDoesNotRequireASourceLocalDuringLocalCreation()
+    {
+        var app = CreateAppContext();
+        var method = new InjectedMethodAnalysisContext(
+            app.SystemTypes.SystemObjectType, "ConstantGetter", app.SystemTypes.SystemInt32Type,
+            MethodAttributes.Public | MethodAttributes.Static, []);
+        method.ControlFlowGraph = new ISILControlFlowGraph([
+            new Instruction(0, OpCode.Return, new Immediate(0))
+        ]);
+
+        Assert.DoesNotThrow(() => LocalVariables.CreateAll(method));
+        Assert.That(method.Locals, Is.Empty);
+    }
+
+    [Test]
     public void UniqueDirectCallCapturesStackArgumentsBeforeStackAnalysisAndSsa()
     {
         var app = CreateAppContext();
