@@ -116,7 +116,7 @@ public class IlGeneratorTests
 
         var constructorDefinition = new MethodDefinition(
             ".ctor",
-            MethodAttributes.Public | MethodAttributes.SpecialName | MethodAttributes.RTSpecialName,
+            MethodAttributes.Public | MethodAttributes.SpecialName,
             MethodSignature.CreateInstance(module.CorLibTypeFactory.Void));
         typeDefinition.Methods.Add(constructorDefinition);
         constructor.PutExtraData("AsmResolverMethod", constructorDefinition);
