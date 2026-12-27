@@ -331,6 +331,24 @@ public static class IlGenerator
                 AuditCilOptimizationStage(body, context, "REMOVE_DEAD_LOCAL_ASSIGNMENTS");
         }
 
+        if (context.ShouldTraceFfnovaSemantic)
+        {
+            Logger.InfoNewline(
+                $"FFNOVA_CIL_TRACE_BEGIN Method={context.FullNameWithSignature} "
+                + $"Native=0x{context.UnderlyingPointer:X8} Instructions={body.Instructions.Count} "
+                + $"Locals={body.LocalVariables.Count} OptimizationsDisabled={disableCilOptimizations}",
+                "FFNOVA_TRACE");
+            for (var i = 0; i < body.Instructions.Count; i++)
+                Logger.InfoNewline(
+                    $"FFNOVA_CIL_TRACE #{i:D4} {body.Instructions[i]}",
+                    "FFNOVA_TRACE");
+            foreach (var local in body.LocalVariables)
+                Logger.InfoNewline(
+                    $"FFNOVA_CIL_LOCAL {local.Index} {local.VariableType}",
+                    "FFNOVA_TRACE");
+            Logger.InfoNewline($"FFNOVA_CIL_TRACE_END Method={context.FullNameWithSignature}", "FFNOVA_TRACE");
+        }
+
         SetRecoveredMaxStack(body, context, disableCilOptimizations, validatedMaxStack);
     }
 
