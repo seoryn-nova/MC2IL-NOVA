@@ -34,6 +34,42 @@ public class ArmV7StackArgumentRecoveryTests
     }
 
     [Test]
+    public void PointerArithmeticFromAByRefStructParameterResolvesToItsFieldOnArmV7()
+    {
+        var app = CreateAppContext();
+        var vector3 = app.AllTypes.SingleOrDefault(type => type.FullName == "UnityEngine.Vector3");
+        Assert.That(vector3, Is.Not.Null, "Simple2019Game fixture must include UnityEngine.Vector3 metadata.");
+        var byRefVector3 = new ByRefTypeAnalysisContext(vector3!);
+
+        var method = new InjectedMethodAnalysisContext(
+            app.SystemTypes.SystemObjectType,
+            "ReadVector3Y",
+            app.SystemTypes.SystemSingleType,
+            MethodAttributes.Public | MethodAttributes.Static,
+            [byRefVector3]);
+        var receiver = new LocalVariable("vector", R("r0"), byRefVector3);
+        var address = new LocalVariable("fieldAddress", R("r4"), app.SystemTypes.SystemIntPtrType);
+        var value = new LocalVariable("y", R("r5"), app.SystemTypes.SystemSingleType);
+
+        method.ControlFlowGraph = new ISILControlFlowGraph([
+            new Instruction(0, OpCode.Add, address, receiver, new Immediate(4))
+                { OperandWidth = app.Binary.PointerSizeBytes * 8 },
+            new Instruction(1, OpCode.Move, value, new MemoryOperand(address))
+                { MemoryAccessSize = 4, OperandWidth = app.Binary.PointerSizeBytes * 8 },
+            new Instruction(2, OpCode.Return, value)
+        ]);
+
+        var changed = MetadataResolver.ResolveFieldOffsets(method);
+        Assert.That(changed, Is.True);
+        Assert.That(method.ControlFlowGraph!.Instructions[1].Operands[1], Is.TypeOf<FieldReference>());
+        var field = (FieldReference)method.ControlFlowGraph.Instructions[1].Operands[1];
+        Assert.That(field.Field.Name, Is.EqualTo("y"));
+        Assert.That(field.Field.FieldType.FullName, Is.EqualTo("System.Single"));
+        Assert.That(field.Offset, Is.EqualTo(4));
+        Assert.That(field.Local, Is.SameAs(receiver));
+    }
+
+    [Test]
     public void UniqueDirectCallCapturesStackArgumentsBeforeStackAnalysisAndSsa()
     {
         var app = CreateAppContext();
