@@ -37,6 +37,9 @@ public class ArmV7StackArgumentRecoveryTests
     public void ArmV7ResolvesKnownInstanceFieldOffsetsIntoManagedFieldReferences()
     {
         var app = CreateAppContext();
+        // Reuse the compact metadata fixture while configuring its native pointer width
+        // to the 32-bit ARM target exercised by this resolver test.
+        app.Binary.is32Bit = true;
         Assert.That(app.Binary.PointerSizeBytes, Is.EqualTo(4));
 
         var field = app.Assemblies.SelectMany(assembly => assembly.Types)
