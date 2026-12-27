@@ -23,20 +23,6 @@ public class ArmV7StackArgumentRecoveryTests
 
     private static Register R(string name) => new(null, name);
 
-    private static string DescribeVector3(TypeAnalysisContext type)
-    {
-        var pointerSize = type.AppContext.Binary.PointerSizeBytes;
-        var fields = type.Fields.Where(field => !field.IsStatic).OrderBy(field => field.Offset).ToArray();
-        var fieldSummary = string.Join("; ", fields.Select(field =>
-            $"{field.Name}@{field.Offset}:{field.FieldType.FullName}"));
-        var boxed = type.Definition?.RawSizes.instance_size;
-        var native = type.Definition?.RawSizes.native_size;
-        return $"Vector3 metadata: name={type.FullName}; valueType={type.IsValueType}; enum={type.IsEnumType}; "
-            + $"metadataDefinition={type.Definition != null}; pointerSize={pointerSize}; "
-            + $"boxedInstanceSize={boxed}; nativeSize={native}; unboxedSize={TypeSizes.UnboxedSize(type, pointerSize)}; "
-            + $"fieldCount={fields.Length}; fields=[{fieldSummary}]";
-    }
-
     private static void AssertSameSsaValue(IOperand actual, IOperand expected)
     {
         Assert.That(actual, Is.TypeOf<LocalVariable>());
@@ -199,7 +185,7 @@ public class ArmV7StackArgumentRecoveryTests
             .TakeWhile(instruction => instruction != call)
             .Where(instruction => instruction.OpCode == OpCode.PackFloatAggregate)
             .ToArray();
-        Assert.That(packs, Has.Length.EqualTo(2), DescribeVector3(vector3!));
+        Assert.That(packs, Has.Length.EqualTo(2));
         Assert.That(packs[0].Operands[1], Is.SameAs(vector3));
         Assert.That(packs[0].Operands.Skip(2).ToArray(), Is.EqualTo(new IOperand[] { R("r0"), R("r1"), R("r2") }));
         Assert.That(packs[1].Operands.Skip(2).ToArray(), Is.EqualTo(new IOperand[]
@@ -277,7 +263,7 @@ public class ArmV7StackArgumentRecoveryTests
             .TakeWhile(instruction => instruction != call)
             .Where(instruction => instruction.OpCode == OpCode.PackFloatAggregate)
             .ToArray();
-        Assert.That(packs, Has.Length.EqualTo(2), DescribeVector3(vector3!));
+        Assert.That(packs, Has.Length.EqualTo(2));
         Assert.That(packs[0].Operands.Skip(2).All(operand => operand is LocalVariable), Is.True);
         Assert.That(packs[1].Operands.Skip(2).All(operand => operand is LocalVariable), Is.True);
         Assert.That(call.Operands.Count, Is.EqualTo(3)); // two managed Vector3 values; native MethodInfo is omitted
@@ -292,12 +278,6 @@ public class ArmV7StackArgumentRecoveryTests
         var app = CreateAppContext();
         var vector3 = app.AllTypes.SingleOrDefault(type => type.FullName == "UnityEngine.Vector3");
         Assert.That(vector3, Is.Not.Null, "Simple2019Game fixture must include UnityEngine.Vector3 metadata.");
-        TestContext.Progress.WriteLine(
-            $"Vector3 diagnostics: valueType={vector3!.IsValueType}, enum={vector3.IsEnumType}, definition={(vector3.Definition != null)}, unboxed4={TypeSizes.UnboxedSize(vector3, 4)}, boxedSize={vector3.Definition?.RawSizes.instance_size}");
-        foreach (var field in vector3.Fields.Where(field => !field.IsStatic).OrderBy(field => field.Offset))
-            TestContext.Progress.WriteLine(
-                $"Vector3 field: {field.Name}; offset={field.Offset}; type={field.FieldType.FullName}; singleTypeRef={ReferenceEquals(field.FieldType, app.SystemTypes.SystemSingleType)}");
-
         var target = new InjectedMethodAnalysisContext(
             app.SystemTypes.SystemObjectType,
             "UseVector3",
@@ -307,7 +287,7 @@ public class ArmV7StackArgumentRecoveryTests
 
         var operands = app.InstructionSet.GetParameterOperandsFromMethod(target);
         Assert.That(operands, Has.Count.EqualTo(2));
-        Assert.That(operands[0], Is.TypeOf<Register>(), DescribeVector3(vector3!));
+        Assert.That(operands[0], Is.TypeOf<Register>());
         Assert.That(((Register)operands[0]).Name,
             Is.EqualTo("ARG_FLOAT_AGGREGATE0"));
         Assert.That(operands[1], Is.EqualTo(R("r3"))); // hidden MethodInfo*
