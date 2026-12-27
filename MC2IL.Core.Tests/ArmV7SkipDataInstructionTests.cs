@@ -59,11 +59,21 @@ public class ArmV7SkipDataInstructionTests
 
         var lifted = new ArmV7InstructionSet.Lifter(method, body).Lift();
 
-        var unsupported = lifted.Single(instruction => instruction.OpCode == OpCode.NotImplemented);
-        Assert.That(unsupported.Operands[0], Is.TypeOf<StringLiteral>());
-        var diagnostic = ((StringLiteral)unsupported.Operands[0]).Value;
-        Assert.That(diagnostic, Does.Contain("ARMv7[ARM_INS_INVALID]"));
-        Assert.That(diagnostic, Does.Contain("bytes="));
-        Assert.That(diagnostic, Does.Contain("address=0x"));
+        var skippedRecords = body.Where(instruction => instruction.IsSkippedData).ToList();
+        var unsupportedDiagnostics = lifted
+            .Where(instruction => instruction.OpCode == OpCode.NotImplemented
+                && instruction.Operands.FirstOrDefault() is StringLiteral literal
+                && literal.Value.Contains("ARMv7[ARM_INS_INVALID]", StringComparison.Ordinal))
+            .Select(instruction => (StringLiteral)instruction.Operands[0])
+            .ToList();
+
+        Assert.That(unsupportedDiagnostics, Has.Count.EqualTo(skippedRecords.Count),
+            "Every Capstone skip-data record must become one explicit diagnostic instruction; do not assume there is only one embedded data region.");
+
+        foreach (var diagnostic in unsupportedDiagnostics)
+        {
+            Assert.That(diagnostic.Value, Does.Contain("bytes="));
+            Assert.That(diagnostic.Value, Does.Contain("address=0x"));
+        }
     }
 }
