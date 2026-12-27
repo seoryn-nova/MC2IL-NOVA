@@ -16,6 +16,12 @@ public class ArmV7BitManipulationTests
         public override ulong UnderlyingPointer => 0x1000UL;
     }
 
+    private sealed class SyntheticThumbMethod() : MethodAnalysisContext(null!)
+    {
+        public override ulong UnderlyingPointer => 0x1001UL;
+    }
+
+
     private static Instruction[] Lift(string hex)
     {
         var bytes = Convert.FromHexString(hex);
@@ -25,6 +31,18 @@ public class ArmV7BitManipulationTests
         disassembler.EnableInstructionDetails = true;
         var native = disassembler.Iterate(bytes, 0x1000).ToList();
         Assert.That(native, Has.Count.EqualTo(1), "The fixture must decode as one A32 instruction.");
+        return new ArmV7InstructionSet.Lifter(method, native).Lift().ToArray();
+    }
+
+    private static Instruction[] LiftThumb(string hex)
+    {
+        var bytes = Convert.FromHexString(hex);
+        var method = new SyntheticThumbMethod { RawBytes = new MC2IL.Core.BinarySlice(bytes) };
+
+        using var disassembler = CapstoneDisassembler.CreateArmDisassembler(ArmDisassembleMode.Thumb);
+        disassembler.EnableInstructionDetails = true;
+        var native = disassembler.Iterate(bytes, 0x1000).ToList();
+        Assert.That(native.Count, Is.GreaterThan(1), "Each Thumb fixture includes a BX LR return.");
         return new ArmV7InstructionSet.Lifter(method, native).Lift().ToArray();
     }
 
@@ -147,6 +165,73 @@ public class ArmV7BitManipulationTests
     {
         // BFC r8, #12, #4.
         var code = Lift("1F86CFE7");
+        Assert.That(ExecuteTo(code, "r8", ("r8", 0xFFFFFFFFu)), Is.EqualTo(0xFFFF0FFFu));
+    }
+
+    [Test]
+    public void Thumb2ClzMatchesTheArm32Result()
+    {
+        // CLZ r0, r1; BX LR, assembled in Thumb-2 state.
+        var code = LiftThumb("B1FA81F07047");
+        Assert.That(ExecuteTo(code, "r0", ("r1", 1u)), Is.EqualTo(31u));
+        Assert.That(ExecuteTo(code, "r0", ("r1", 0u)), Is.EqualTo(32u));
+    }
+
+    [Test]
+    public void ThumbRevReversesAllFourBytes()
+    {
+        // REV r2, r3; BX LR.
+        var code = LiftThumb("1ABA7047");
+        Assert.That(ExecuteTo(code, "r2", ("r3", 0x11223344u)), Is.EqualTo(0x44332211u));
+    }
+
+    [Test]
+    public void ThumbRev16ReversesBytesWithinEachHalfword()
+    {
+        // REV16 r4, r5; BX LR.
+        var code = LiftThumb("6CBA7047");
+        Assert.That(ExecuteTo(code, "r4", ("r5", 0x11223344u)), Is.EqualTo(0x22114433u));
+    }
+
+    [Test]
+    public void ThumbRevshSignExtendsAfterReversingTheLowHalfword()
+    {
+        // REVSH r6, r7; BX LR.
+        var code = LiftThumb("FEBA7047");
+        Assert.That(ExecuteTo(code, "r6", ("r7", 0x000080FFu)), Is.EqualTo(0xFFFFFF80u));
+    }
+
+    [Test]
+    public void ThumbRbitReversesAllThirtyTwoBitPositions()
+    {
+        // RBIT r0, r1; BX LR.
+        var code = LiftThumb("91FAA1F07047");
+        Assert.That(ExecuteTo(code, "r0", ("r1", 1u)), Is.EqualTo(0x80000000u));
+    }
+
+    [Test]
+    public void ThumbSbfxSignExtendsTheSelectedField()
+    {
+        // SBFX r4, r5, #8, #8; BX LR.
+        var code = LiftThumb("45F307247047");
+        Assert.That(ExecuteTo(code, "r4", ("r5", 0x00008000u)), Is.EqualTo(0xFFFFFF80u));
+    }
+
+    [Test]
+    public void ThumbBfiPreservesBitsOutsideTheInsertedField()
+    {
+        // BFI r6, r7, #4, #8; BX LR.
+        var code = LiftThumb("67F30B167047");
+        var initial = 0xAAAAAAAAu;
+        var expected = (initial & ~0x00000FF0u) | 0x00000FF0u;
+        Assert.That(ExecuteTo(code, "r6", ("r6", initial), ("r7", 0xFFu)), Is.EqualTo(expected));
+    }
+
+    [Test]
+    public void ThumbBfcClearsOnlyTheRequestedField()
+    {
+        // BFC r8, #12, #4; BX LR.
+        var code = LiftThumb("6FF30F387047");
         Assert.That(ExecuteTo(code, "r8", ("r8", 0xFFFFFFFFu)), Is.EqualTo(0xFFFF0FFFu));
     }
 
