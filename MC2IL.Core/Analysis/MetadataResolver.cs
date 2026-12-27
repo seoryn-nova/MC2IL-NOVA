@@ -1034,8 +1034,7 @@ public static class MetadataResolver
                 // several fields through it. Recover the original object and byte offset.
                 var pointerSizeBits = method.AppContext.Binary.PointerSizeBytes * 8;
                 var canRecoverNativeFieldAddresses =
-                    pointerSizeBits == 32 && method.AppContext.InstructionSet is ArmV7InstructionSet
-                    || pointerSizeBits == 64 && method.AppContext.InstructionSet is NewArmV8InstructionSet;
+                    method.AppContext.InstructionSet is ArmV7InstructionSet or NewArmV8InstructionSet;
 
                 if ((local.Type == null || local.Type.FullName is "System.IntPtr" or "System.UIntPtr"
                         or "System.Int32" or "System.UInt32" or "System.Int64" or "System.UInt64")
