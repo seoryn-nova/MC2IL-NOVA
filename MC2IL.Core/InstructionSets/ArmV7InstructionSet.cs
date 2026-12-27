@@ -1520,7 +1520,12 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
 
         private void Unsupported(ArmInstruction instruction)
         {
-            Add(OpCode.NotImplemented, new StringLiteral($"ARMv7: {instruction.Mnemonic} {instruction.Operand}"));
+            // Keep enough native evidence to build an instruction-coverage corpus. Mnemonics
+            // alone are insufficient: ARM and Thumb encodings can share a mnemonic while
+            // exposing different operand/flag/write-back semantics.
+            var bytes = BitConverter.ToString(instruction.Bytes).Replace("-", string.Empty);
+            Add(OpCode.NotImplemented, new StringLiteral(
+                $"ARMv7[{instruction.Id}]: {instruction.Mnemonic} {instruction.Operand}; bytes={bytes}; address=0x{instruction.Address:X}"));
             _constants.Clear();
         }
 
