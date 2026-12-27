@@ -406,7 +406,7 @@ public class ArmV7StackArgumentRecoveryTests
     }
 
     [Test]
-    public void Int64PassedInRegisterPairIsNotMisreadAsOneRegister()
+    public void Int64PassedInRegisterPairIsPackedFromBothCoreRegisters()
     {
         var app = CreateAppContext();
         var types = app.SystemTypes;
@@ -429,9 +429,10 @@ public class ArmV7StackArgumentRecoveryTests
 
         Assert.That(call.Operands.Count, Is.EqualTo(3));
         Assert.That(call.Operands[1], Is.EqualTo(R("r0")));
-        Assert.That(call.Operands[2], Is.TypeOf<UnrecoveredCallArgument>());
-        Assert.That(((UnrecoveredCallArgument)call.Operands[2]).ExpectedType.FullName,
-            Is.EqualTo("System.Int64"));
+        Assert.That(call.Operands[2], Is.TypeOf<Register>());
+        Assert.That(caller.ControlFlowGraph!.Instructions.Single(i => i.OpCode == OpCode.PackInt64).Operands.Skip(2),
+            Is.EqualTo(new IOperand[] { R("r2"), R("r3") }));
+        Assert.That(call.Operands.Any(operand => operand is UnrecoveredCallArgument), Is.False);
     }
 
     [Test]
@@ -459,11 +460,58 @@ public class ArmV7StackArgumentRecoveryTests
 
         Assert.That(call.Operands.Count, Is.EqualTo(4));
         Assert.That(call.Operands[1], Is.EqualTo(R("r0")));
-        Assert.That(call.Operands[2], Is.TypeOf<UnrecoveredCallArgument>());
-        Assert.That(((UnrecoveredCallArgument)call.Operands[2]).ExpectedType.FullName,
-            Is.EqualTo("System.Int64"));
+        Assert.That(call.Operands[2], Is.TypeOf<Register>());
+        Assert.That(caller.ControlFlowGraph!.Instructions.Single(i => i.OpCode == OpCode.PackInt64).Operands.Skip(2),
+            Is.EqualTo(new IOperand[] { R("r2"), R("r3") }));
         Assert.That(call.Operands[3], Is.TypeOf<StackOffset>());
         Assert.That(((StackOffset)call.Operands[3]).Offset, Is.Zero);
+    }
+
+    [Test]
+    public void Int64ArgumentOnStackUsesAlignedLowAndHighStackSlots()
+    {
+        var app = CreateAppContext();
+        var types = app.SystemTypes;
+        var target = new InjectedMethodAnalysisContext(
+            types.SystemObjectType, "ThreeIntsThenLong", types.SystemVoidType,
+            MethodAttributes.Public | MethodAttributes.Static,
+            [types.SystemInt32Type, types.SystemInt32Type, types.SystemInt32Type, types.SystemInt64Type]);
+        var caller = new InjectedMethodAnalysisContext(
+            types.SystemObjectType, "Caller", types.SystemVoidType,
+            MethodAttributes.Public | MethodAttributes.Static, []);
+        var call = new Instruction(5, OpCode.CallVoid, new Immediate(0x2000),
+            R("r0"), R("r1"), R("r2"), R("r3"));
+        app.MethodsByAddress[0x2000] = [target];
+        caller.ControlFlowGraph = new ISILControlFlowGraph([
+            new Instruction(0, OpCode.ShiftStack, new Immediate(-8)),
+            new Instruction(1, OpCode.Move, new StackOffset(0), R("r4")),
+            new Instruction(2, OpCode.Move, new StackOffset(4), R("r5")),
+            call,
+            new Instruction(6, OpCode.ShiftStack, new Immediate(8)),
+            new Instruction(7, OpCode.Return)
+        ]);
+
+        MetadataResolver.ResolveDirectCallsBeforeStackAnalysis(caller);
+        var pack = caller.ControlFlowGraph!.Instructions.Single(i => i.OpCode == OpCode.PackInt64);
+        Assert.That(pack.Operands.Skip(2).ToArray(), Is.EqualTo(new IOperand[] { new StackOffset(0), new StackOffset(4) }));
+        Assert.That(call.Operands.Count, Is.EqualTo(5));
+        Assert.That(call.Operands[4], Is.TypeOf<UnrecoveredCallArgument>() is false, Is.True);
+    }
+
+    [Test]
+    public void IncomingInt64ParameterUsesSyntheticManagedPairValue()
+    {
+        var app = CreateAppContext();
+        var types = app.SystemTypes;
+        var target = new InjectedMethodAnalysisContext(
+            types.SystemObjectType, "UseInt64", types.SystemVoidType,
+            MethodAttributes.Public | MethodAttributes.Static, [types.SystemInt64Type]);
+
+        var operands = app.InstructionSet.GetParameterOperandsFromMethod(target);
+        Assert.That(operands, Has.Count.EqualTo(2)); // Int64 and native MethodInfo*
+        Assert.That(operands[0], Is.TypeOf<Register>());
+        Assert.That(((Register)operands[0]).Name, Is.EqualTo("ARG_ARMV7_PAIR_0"));
+        Assert.That(operands[1], Is.EqualTo(R("r2")));
     }
 
     [Test]
