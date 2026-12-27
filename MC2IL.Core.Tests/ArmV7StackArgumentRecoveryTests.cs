@@ -495,7 +495,8 @@ public class ArmV7StackArgumentRecoveryTests
         var pack = caller.ControlFlowGraph!.Instructions.Single(i => i.OpCode == OpCode.PackInt64);
         Assert.That(pack.Operands.Skip(2).ToArray(), Is.EqualTo(new IOperand[] { new StackOffset(0), new StackOffset(4) }));
         Assert.That(call.Operands.Count, Is.EqualTo(5));
-        Assert.That(call.Operands[4], Is.TypeOf<UnrecoveredCallArgument>() is false, Is.True);
+        Assert.That(call.Operands[4], Is.TypeOf<Register>());
+        Assert.That(call.Operands.Any(operand => operand is UnrecoveredCallArgument), Is.False);
     }
 
     [Test]
