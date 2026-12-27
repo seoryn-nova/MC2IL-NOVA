@@ -1281,7 +1281,7 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
             var details = instruction.Details;
             var operands = details.Operands;
             var baseIndex = GetArmRegisterIndex(baseName);
-            if (baseIndex is null or >= 13 || operands.Length < 2 || details.IsUserMode)
+            if (baseIndex is null or >= 15 || operands.Length < 2 || details.IsUserMode)
                 return false;
 
             var registerNames = new List<(string Name, int Index)>(operands.Length - 1);
