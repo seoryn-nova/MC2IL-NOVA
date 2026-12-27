@@ -37,17 +37,17 @@ public class ArmV7StackArgumentRecoveryTests
     public void UnresolvedNativeMethodInfoArgumentDoesNotAbortLocalCreation()
     {
         var app = CreateAppContext();
-        var unsupportedType = app.SystemTypes.SystemDecimalType;
+        var parameterType = app.SystemTypes.SystemInt32Type;
         var method = new InjectedMethodAnalysisContext(
             app.SystemTypes.SystemObjectType,
             "UnsupportedAggregateParameter",
             app.SystemTypes.SystemVoidType,
             MethodAttributes.Public | MethodAttributes.Static,
-            [unsupportedType]);
+            [parameterType]);
 
         method.ParameterOperands =
         [
-            new UnrecoveredCallArgument(unsupportedType),
+            new UnrecoveredCallArgument(parameterType),
             new UnrecoveredCallArgument(app.SystemTypes.SystemIntPtrType)
         ];
         method.ControlFlowGraph = new ISILControlFlowGraph([
