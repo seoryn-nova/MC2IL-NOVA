@@ -34,6 +34,39 @@ public class ArmV7StackArgumentRecoveryTests
     }
 
     [Test]
+    public void ArmV7ResolvesKnownInstanceFieldOffsetsIntoManagedFieldReferences()
+    {
+        var app = CreateAppContext();
+        Assert.That(app.Binary.PointerSizeBytes, Is.EqualTo(4));
+
+        var field = app.Assemblies.SelectMany(assembly => assembly.Types)
+            .Where(type => !type.IsValueType)
+            .SelectMany(type => type.Fields)
+            .FirstOrDefault(candidate => !candidate.IsStatic
+                && candidate.BackingData?.FieldOffset is >= 8
+                && candidate.FieldType != null);
+        Assert.That(field, Is.Not.Null, "The 32-bit test fixture must expose a reference-type instance field.");
+
+        var owner = field!.DeclaringType;
+        var receiver = new LocalVariable("receiver", R("r0"), owner);
+        var result = new LocalVariable("fieldValue", R("r1"), field.FieldType);
+        var method = new InjectedMethodAnalysisContext(
+            owner, "ReadRecoveredField", app.SystemTypes.SystemVoidType,
+            MethodAttributes.Public | MethodAttributes.Static, []);
+        var load = new Instruction(0, OpCode.Move, result,
+            new MemoryOperand(receiver, addend: field.BackingData!.FieldOffset));
+        method.ControlFlowGraph = new ISILControlFlowGraph([
+            load,
+            new Instruction(1, OpCode.Return)
+        ]);
+
+        Assert.That(MetadataResolver.ResolveFieldOffsets(method), Is.True);
+        Assert.That(load.Operands[1], Is.TypeOf<FieldReference>());
+        Assert.That(((FieldReference)load.Operands[1]).Field, Is.SameAs(field));
+        Assert.That(((FieldReference)load.Operands[1]).Local, Is.SameAs(receiver));
+    }
+
+    [Test]
     public void UnrecoveredTrailingMethodInfoDoesNotCrashParameterLocalCreation()
     {
         var app = CreateAppContext();
