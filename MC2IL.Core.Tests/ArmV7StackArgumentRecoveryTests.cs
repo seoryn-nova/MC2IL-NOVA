@@ -244,6 +244,45 @@ public class ArmV7StackArgumentRecoveryTests
     }
 
     [Test]
+    public void MethodInfoInCoreRegisterSlotCanResolveSharedCallWithUnknownReceiverAndZeroMethodPointer()
+    {
+        var app = CreateAppContext();
+        var types = app.SystemTypes;
+        var owner = new InjectedTypeAnalysisContext(
+            types.SystemObjectType.DeclaringAssembly,
+            "Tests", "SharedInstanceOwner", types.SystemObjectType,
+            TypeAttributes.Public);
+        var representedMethod = new SyntheticNativeMethodAnalysisContext(
+            owner, "GetValue", types.SystemBooleanType,
+            MethodAttributes.Public, 0,
+            types.SystemInt32Type);
+        var methodInfo = new RuntimeMethodInfoAnalysisContext(representedMethod, owner.DeclaringAssembly);
+
+        var caller = new InjectedMethodAnalysisContext(
+            types.SystemObjectType, "CallerWithSharedInstanceCall", types.SystemVoidType,
+            MethodAttributes.Public | MethodAttributes.Static, []);
+        var receiver = new LocalVariable("unknownReceiver", R("r0"), null);
+        var result = new LocalVariable("result", R("ret"), types.SystemBooleanType);
+        var methodInfoLocal = new LocalVariable("methodInfo", R("r2"), methodInfo);
+        var call = new Instruction(1, OpCode.Call, new Immediate(0x2000),
+            result, receiver, R("r1"), methodInfoLocal, R("r3"));
+        caller.ControlFlowGraph = new ISILControlFlowGraph([
+            new Instruction(0, OpCode.Move, methodInfoLocal, methodInfo),
+            call,
+            new Instruction(2, OpCode.Return)
+        ]);
+
+        var changed = MetadataResolver.ResolveCallsViaMethodInfo(caller, caller.ControlFlowGraph.Instructions);
+
+        Assert.That(changed, Is.True,
+            "A MethodInfo* in the AAPCS32 hidden final-parameter register must resolve a shared body even when its native method pointer is zero and the receiver is not typed.");
+        Assert.That(call.Operands[0], Is.SameAs(representedMethod));
+        Assert.That(call.Operands, Has.Count.EqualTo(4),
+            "Successful resolution must consume the native hidden MethodInfo* argument before emitting the managed call.");
+        Assert.That(caller.AnalysisWarnings, Is.Empty);
+    }
+
+    [Test]
     public void MethodInfoInStackSlotCanResolveSharedCallWithUnknownReceiverAndZeroMethodPointer()
     {
         var app = CreateAppContext();
