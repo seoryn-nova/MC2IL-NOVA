@@ -100,8 +100,9 @@ public class ArmV7StackArgumentRecoveryTests
         Assert.That(call.CapturedStackArgumentOperandIndices.ContainsKey(8), Is.True,
             "Incoming stack-passed MethodInfo* must be captured even when the method does not store it again.");
         var methodInfoOperandIndex = call.CapturedStackArgumentOperandIndices[8];
-        Assert.That(call.Operands[methodInfoOperandIndex], Is.TypeOf<StackOffset>());
-        Assert.That(((StackOffset)call.Operands[methodInfoOperandIndex]).Offset, Is.EqualTo(8));
+        Assert.That(call.Operands[methodInfoOperandIndex], Is.TypeOf<Register>());
+        Assert.That(((Register)call.Operands[methodInfoOperandIndex]).Name, Is.EqualTo("stack_8"),
+            "StackAnalyzer normalizes the captured stack slot to its stable incoming-frame register.");
     }
 
     [Test]
