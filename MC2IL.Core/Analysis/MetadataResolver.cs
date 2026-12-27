@@ -2095,10 +2095,42 @@ public static class MetadataResolver
                     + (representedMethod.IsStatic ? 0 : 1) + representedMethod.Parameters.Count;
             }
 
-            if (hiddenParamIndex < 0 || hiddenParamIndex >= instruction.Operands.Count
-                || ResolveMethodInfo(instruction.Operands[hiddenParamIndex], definitions, []) is not { RepresentedMethod: { } hiddenMethod }
+            if (hiddenParamIndex < 0 || hiddenParamIndex >= instruction.Operands.Count)
+                continue;
+
+            var hiddenMethodInfo = ResolveMethodInfo(instruction.Operands[hiddenParamIndex], definitions, []);
+            if (hiddenMethodInfo is not { RepresentedMethod: { } hiddenMethod }
                 || !(isIndirect ? IsSameMethodInstantiation(representedMethod, hiddenMethod) : ReferenceEquals(hiddenMethod, representedMethod)))
                 continue;
+
+            // Keep the diagnostic tied to a real Free Fire 1.62.2 method. The scoped
+            // recovery audit showed TryGetValue emitted an impossible return/out signature
+            // (UIntPtr[] / Single instead of Boolean / UIWrapContentExtend). Record the
+            // exact MethodRef instantiation and AAPCS32 operand slots before remapping.
+            if (IsFfnovaFieldTraceTarget(method) && representedMethod.Name == "TryGetValue")
+            {
+                var concrete = representedMethod as ConcreteGenericMethodAnalysisContext;
+                var typeArguments = concrete == null ? "<not-concrete>"
+                    : string.Join(", ", concrete.TypeGenericParameters.Select(type => type.FullName));
+                var methodArguments = concrete == null ? "<not-concrete>"
+                    : string.Join(", ", concrete.MethodGenericParameters.Select(type => type.FullName));
+                var parameterTypes = string.Join(", ",
+                    representedMethod.Parameters.Select(parameter => parameter.ParameterType?.FullName ?? "<unknown>"));
+                var rawOperands = string.Join(" | ", instruction.Operands.Select((operand, index) =>
+                    $"{index}:{operand}<{(operand as LocalVariable)?.Type?.FullName ?? operand.GetType().Name}>"));
+                var receiverOperand = receiverIndex < instruction.Operands.Count
+                    ? instruction.Operands[receiverIndex]
+                    : null;
+                TraceFfnovaFieldResolution(method,
+                    $"METHODINFO_CALL index={instruction.Index}; target={callTarget}; method={representedMethod.FullNameWithSignature}; "
+                    + $"base={(concrete?.BaseMethodContext.FullNameWithSignature ?? "<none>")}; "
+                    + $"declaring={representedMethod.DeclaringType?.FullName}; return={representedMethod.ReturnType?.FullName}; "
+                    + $"parameters=[{parameterTypes}]; typeArgs=[{typeArguments}]; methodArgs=[{methodArguments}]; "
+                    + $"methodRef={(concrete?.MethodRef?.ToString() ?? "<none>")}; hiddenIndex={hiddenParamIndex}; "
+                    + $"hiddenMethod={hiddenMethod.FullNameWithSignature}; receiver={receiverOperand}; "
+                    + $"receiverType={(receiverOperand as LocalVariable)?.Type?.FullName ?? "<non-local-or-unknown>"}; "
+                    + $"operands=[{rawOperands}]");
+            }
 
             // A MethodInfo* in the expected slot is necessary but not sufficient to identify
             // a shared native body. ARMv7 uses r0-r3 for several unrelated runtime helpers,
