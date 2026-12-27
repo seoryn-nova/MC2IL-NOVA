@@ -34,6 +34,34 @@ public class ArmV7StackArgumentRecoveryTests
     }
 
     [Test]
+    public void UnrecoveredTrailingMethodInfoDoesNotCrashParameterLocalCreation()
+    {
+        var app = CreateAppContext();
+        var types = app.SystemTypes;
+
+        var staticMethod = new InjectedMethodAnalysisContext(
+            types.SystemObjectType, "StaticWithUnrecoveredMethodInfo", types.SystemVoidType,
+            MethodAttributes.Public | MethodAttributes.Static, [types.SystemInt32Type]);
+        staticMethod.ParameterOperands.Add(new Register(null, "r0"));
+        staticMethod.ParameterOperands.Add(new UnrecoveredCallArgument(types.SystemIntPtrType));
+        staticMethod.ControlFlowGraph = new ISILControlFlowGraph([new Instruction(0, OpCode.Return)]);
+
+        Assert.DoesNotThrow(() => LocalVariables.CreateAll(staticMethod));
+        Assert.That(staticMethod.ParameterLocals, Is.Empty);
+
+        var instanceMethod = new InjectedMethodAnalysisContext(
+            types.SystemObjectType, "InstanceWithUnrecoveredReceiver", types.SystemVoidType,
+            MethodAttributes.Public, [types.SystemInt32Type]);
+        instanceMethod.ParameterOperands.Add(new UnrecoveredCallArgument(types.SystemObjectType));
+        instanceMethod.ParameterOperands.Add(new Register(null, "r1"));
+        instanceMethod.ParameterOperands.Add(new UnrecoveredCallArgument(types.SystemIntPtrType));
+        instanceMethod.ControlFlowGraph = new ISILControlFlowGraph([new Instruction(0, OpCode.Return)]);
+
+        Assert.DoesNotThrow(() => LocalVariables.CreateAll(instanceMethod));
+        Assert.That(instanceMethod.ParameterLocals, Is.Empty);
+    }
+
+    [Test]
     public void UniqueDirectCallCapturesStackArgumentsBeforeStackAnalysisAndSsa()
     {
         var app = CreateAppContext();
