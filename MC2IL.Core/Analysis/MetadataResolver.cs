@@ -2081,11 +2081,13 @@ public static class MetadataResolver
             // r3 and the initial stack area, or be wholly stack-passed. Locate MethodInfo*
             // with the same AAPCS32 allocator used to remap managed call arguments.
             var hiddenParamIndex = -1;
+            var methodInfoSlotProvenByAapcs = false;
             if (representedMethod.AppContext.InstructionSet.CallingConventionResolver is ArmV7CallingConventionResolver armV7Resolver)
             {
                 if (!armV7Resolver.TryGetMethodInfoOperandIndex(
                         representedMethod, method, instruction, firstArg, out hiddenParamIndex))
                     continue;
+                methodInfoSlotProvenByAapcs = true;
             }
             else
             {
@@ -2121,13 +2123,14 @@ public static class MetadataResolver
                     method.AppContext, callTarget, representedMethod);
 
                 // A known incompatible receiver always wins over a metadata hint.
-                // When the receiver is not represented as a typed local (for example a
-                // direct field/memory operand), an exact native MethodInfo pointer match
-                // is an independent proof that the hidden MethodInfo belongs to this call.
-                // Never infer the call target from a MethodInfo found in a coincidental
-                // register/stack slot if neither proof is available.
+                // For ARMv7 the hidden MethodInfo operand has already been located using
+                // the complete AAPCS32 register/stack allocator, including 64-bit pairs
+                // and split/stack composites. That exact ABI slot is sufficient evidence
+                // when receiver typing is unavailable (common for shared generic bodies
+                // whose runtime MethodInfo has a zero native method pointer).
+                // On other architectures, retain the independent native-pointer proof.
                 if (receiverType != null && !receiverCompatible
-                    || receiverType == null && !nativeTargetCompatible)
+                    || receiverType == null && !nativeTargetCompatible && !methodInfoSlotProvenByAapcs)
                 {
                     var actualType = receiverType?.FullName ?? "<unknown/non-local>";
                     var expectedType = declaringType?.FullName ?? "<no declaring type>";
@@ -2136,7 +2139,7 @@ public static class MetadataResolver
                         : callTarget?.ToString() ?? "<unknown>";
                     var reason = receiverType != null
                         ? "known receiver type is incompatible"
-                        : "receiver type is unknown and the native target does not match the MethodInfo pointer";
+                        : "receiver type is unknown and neither the native target nor the ABI slot proves the MethodInfo";
                     method.AddWarning(
                         $"CALL_METHODINFO_REJECTED_RECEIVER Target={rawTarget} Method={representedMethod.FullNameWithSignature} "
                         + $"MethodPointer=0x{representedMethod.UnderlyingPointer:X8}; Receiver={actualType}; Expected={expectedType}; "
