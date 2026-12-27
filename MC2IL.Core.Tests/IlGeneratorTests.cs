@@ -91,6 +91,69 @@ public class IlGeneratorTests
     }
 
     [Test]
+    public void ConstructorCallThroughSsaMoveAliasIsFusedIntoNewobj()
+    {
+        var app = MC2ILApi.CurrentAppContext!;
+        var systemTypes = app.SystemTypes;
+        var type = new InjectedTypeAnalysisContext(
+            systemTypes.SystemObjectType.DeclaringAssembly,
+            "Tests", "AllocatedObject", systemTypes.SystemObjectType,
+            ReflectionTypeAttributes.Public);
+        var constructor = type.InjectMethodContext(
+            ".ctor", systemTypes.SystemVoidType,
+            ReflectionMethodAttributes.Public);
+        var caller = new InjectedMethodAnalysisContext(
+            type, "Create", systemTypes.SystemVoidType,
+            ReflectionMethodAttributes.Public | ReflectionMethodAttributes.Static, []);
+
+        var module = new ModuleDefinition("ConstructorAlias.dll",
+            new AssemblyReference("mscorlib", new Version(4, 0, 0, 0)));
+        var typeDefinition = new TypeDefinition("Tests", "AllocatedObject",
+            TypeAttributes.Public | TypeAttributes.Class,
+            module.CorLibTypeFactory.Object.ToTypeDefOrRef());
+        module.TopLevelTypes.Add(typeDefinition);
+        type.PutExtraData("AsmResolverType", typeDefinition);
+
+        var constructorDefinition = new MethodDefinition(
+            ".ctor",
+            MethodAttributes.Public | MethodAttributes.SpecialName | MethodAttributes.RTSpecialName,
+            MethodSignature.CreateInstance(module.CorLibTypeFactory.Void));
+        typeDefinition.Methods.Add(constructorDefinition);
+        constructor.PutExtraData("AsmResolverMethod", constructorDefinition);
+
+        var callerDefinition = new MethodDefinition(
+            "Create",
+            MethodAttributes.Public | MethodAttributes.Static,
+            MethodSignature.CreateStatic(module.CorLibTypeFactory.Void));
+        typeDefinition.Methods.Add(callerDefinition);
+
+        var allocated = new LocalVariable("allocated", new Register(null, "r0"), type);
+        var alias = new LocalVariable("alias", new Register(null, "r1"), type);
+        caller.ControlFlowGraph = new ISILControlFlowGraph([
+            new Instruction(0, OpCode.Newobj, allocated, type),
+            new Instruction(1, OpCode.Move, alias, allocated),
+            new Instruction(2, OpCode.CallVoid, constructor, alias),
+            new Instruction(3, OpCode.Return)
+        ]);
+        caller.Locals = [allocated, alias];
+        caller.ParameterLocals = [];
+        caller.AnalysisWarnings = [];
+
+        IlGenerator.GenerateIl(caller, callerDefinition);
+
+        var il = callerDefinition.CilMethodBody!.Instructions;
+        Assert.That(il.Any(instruction => instruction.OpCode == CilOpCodes.Newobj
+            && ReferenceEquals(instruction.Operand, constructorDefinition)), Is.True,
+            "the allocation and constructor must become one managed newobj");
+        Assert.That(il.Any(instruction => instruction.OpCode == CilOpCodes.Ldnull), Is.False,
+            "a proven allocation must never be replaced with null");
+        Assert.That(il.Any(instruction => instruction.OpCode == CilOpCodes.Call
+            && ReferenceEquals(instruction.Operand, constructorDefinition)), Is.False,
+            "the separate native constructor call must be suppressed after fusion");
+        Assert.That(caller.AnalysisWarnings, Is.Empty);
+    }
+
+    [Test]
     public void StaticCall_DoesNotLoadMethodInfoOperand()
     {
         var appContext = MC2ILApi.CurrentAppContext!;
