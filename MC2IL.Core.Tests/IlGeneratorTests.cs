@@ -61,6 +61,10 @@ public class IlGeneratorTests
             returnTypeName.Substring("System.".Length), TypeAttributes.Public | TypeAttributes.Sealed);
         module.TopLevelTypes.Add(pairTypeDefinition);
         resultType.PutExtraData("AsmResolverType", pairTypeDefinition);
+        var int32Definition = new TypeDefinition("System", "Int32",
+            TypeAttributes.Public | TypeAttributes.Sealed);
+        module.TopLevelTypes.Add(int32Definition);
+        appContext.SystemTypes.SystemInt32Type.PutExtraData("AsmResolverType", int32Definition);
 
         var typeDefinition = new TypeDefinition("Tests", "ArmV7Pair",
             TypeAttributes.Public | TypeAttributes.Class);
