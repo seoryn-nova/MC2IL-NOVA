@@ -122,7 +122,7 @@ public static class MethodRecoveryAuditReport
         return new MethodRecoveryAuditEntry
         {
             Assembly = method.DeclaringType?.DeclaringAssembly.Name ?? string.Empty,
-            Type = method.DeclaringType?.FullName ?? string.Empty,
+            Type = method.DeclaringType?.DefaultFullName ?? string.Empty,
             Method = method.FullNameWithSignature,
             Status = status,
             IsMetadataDefinition = method.Definition is not null,
