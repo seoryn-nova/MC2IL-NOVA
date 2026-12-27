@@ -54,6 +54,14 @@ public class IlGeneratorTests
 
         var module = new ModuleDefinition("ArmV7Pair.dll",
             new AssemblyReference("mscorlib", new Version(4, 0, 0, 0)));
+        // The minimal test-game metadata does not carry full AsmResolver definitions for
+        // every primitive numeric type. Supply the exact local type definition used by
+        // this isolated generated-IL test instead of relying on an absent assembly map.
+        var pairTypeDefinition = new TypeDefinition("System",
+            returnTypeName.Substring("System.".Length), TypeAttributes.Public | TypeAttributes.Sealed);
+        module.TopLevelTypes.Add(pairTypeDefinition);
+        resultType.PutExtraData("AsmResolverType", pairTypeDefinition);
+
         var typeDefinition = new TypeDefinition("Tests", "ArmV7Pair",
             TypeAttributes.Public | TypeAttributes.Class);
         module.TopLevelTypes.Add(typeDefinition);
