@@ -33,14 +33,14 @@ public class IlGeneratorTests
         var resultType = appContext.AllTypes.Single(type => type.FullName == returnTypeName);
         var systemObject = appContext.SystemTypes.SystemObjectType;
         var systemVoid = appContext.SystemTypes.SystemVoidType;
-        var systemUInt32 = appContext.SystemTypes.SystemUInt32Type;
+        var systemInt32 = appContext.SystemTypes.SystemInt32Type;
 
         var callerContext = new InjectedMethodAnalysisContext(
             systemObject, "PackArmV7Pair", systemVoid,
             ReflectionMethodAttributes.Public | ReflectionMethodAttributes.Static, []);
 
-        var low = new LocalVariable("low", new Register(null, "low"), systemUInt32);
-        var high = new LocalVariable("high", new Register(null, "high"), systemUInt32);
+        var low = new LocalVariable("low", new Register(null, "low"), systemInt32);
+        var high = new LocalVariable("high", new Register(null, "high"), systemInt32);
         var result = new LocalVariable("result", new Register(null, "result"), resultType);
         callerContext.ControlFlowGraph = new ISILControlFlowGraph([
             new Instruction(0, OpCode.Move, low, Imm(0x89ABCDEF)),
