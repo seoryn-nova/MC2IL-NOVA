@@ -1962,23 +1962,46 @@ public static class MetadataResolver
             : match;
     }
 
-    // Follow SSA copies from a local back to the Newobj that produced the value
-    private static TypeAnalysisContext? AllocatedType(LocalVariable local, Dictionary<LocalVariable, Instruction> definitions)
+    // Follow SSA copies and address wrappers back to the Newobj that produced a receiver.
+    // A Phi is accepted only when every incoming edge is proven to carry the same allocation;
+    // merging an allocation with null or another object is deliberately unresolved.
+    private static TypeAnalysisContext? AllocatedType(
+        LocalVariable local,
+        Dictionary<LocalVariable, Instruction> definitions)
+        => AllocatedType((IOperand)local, definitions, []);
+
+    private static TypeAnalysisContext? AllocatedType(
+        IOperand operand,
+        Dictionary<LocalVariable, Instruction> definitions,
+        HashSet<LocalVariable> visited)
     {
-        var visited = new HashSet<LocalVariable>();
+        if (operand is AddressOf { Target: var target })
+            return AllocatedType(target, definitions, visited);
 
-        while (visited.Add(local) && definitions.TryGetValue(local, out var definition))
+        if (operand is not LocalVariable local || !visited.Add(local)
+            || !definitions.TryGetValue(local, out var definition))
+            return null;
+
+        if (definition.OpCode == OpCode.Newobj)
+            return definition.Operands.Count > 1 ? definition.Operands[1] as TypeAnalysisContext : null;
+
+        if (definition.OpCode == OpCode.Move && definition.Operands.Count > 1)
+            return AllocatedType(definition.Operands[1], definitions, visited);
+
+        if (definition.OpCode == OpCode.Phi && definition.Operands.Count > 1)
         {
-            switch (definition.OpCode)
+            TypeAnalysisContext? merged = null;
+            foreach (var source in definition.Operands.Skip(1))
             {
-                case OpCode.Newobj:
-                    return (definition.Operands[0] as LocalVariable)?.Type;
-                case OpCode.Move when definition.Operands[1] is LocalVariable source:
-                    local = source;
-                    continue;
+                var incoming = AllocatedType(source, definitions, new HashSet<LocalVariable>(visited));
+                if (incoming == null)
+                    return null;
+                if (merged == null)
+                    merged = incoming;
+                else if (!IsSameType(merged, incoming))
+                    return null;
             }
-
-            break;
+            return merged;
         }
 
         return null;
