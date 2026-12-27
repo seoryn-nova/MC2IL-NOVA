@@ -145,6 +145,94 @@ public class ArmV7StackArgumentRecoveryTests
     }
 
     [Test]
+    public void TwoVector3ArgumentsUseWholeCoreRegisterAndStackAggregates()
+    {
+        var app = CreateAppContext();
+        var vector3 = app.AllTypes.SingleOrDefault(type => type.FullName == "UnityEngine.Vector3");
+        Assert.That(vector3, Is.Not.Null, "Simple2019Game fixture must include UnityEngine.Vector3 metadata.");
+
+        var target = new InjectedMethodAnalysisContext(
+            app.SystemTypes.SystemObjectType,
+            "Vector3Pair",
+            app.SystemTypes.SystemVoidType,
+            MethodAttributes.Public | MethodAttributes.Static,
+            [vector3!, vector3!]);
+        app.MethodsByAddress[0x2000] = [target];
+
+        var caller = new InjectedMethodAnalysisContext(
+            app.SystemTypes.SystemObjectType, "Caller", app.SystemTypes.SystemVoidType,
+            MethodAttributes.Public | MethodAttributes.Static, []);
+        var stores = new[]
+        {
+            new Instruction(1, OpCode.Move, new StackOffset(0), R("r4")),
+            new Instruction(2, OpCode.Move, new StackOffset(4), R("r5")),
+            new Instruction(3, OpCode.Move, new StackOffset(8), R("r6"))
+        };
+        var call = new Instruction(4, OpCode.CallVoid, new Immediate(0x2000),
+            R("r0"), R("r1"), R("r2"), R("r3"));
+        caller.ControlFlowGraph = new ISILControlFlowGraph([
+            new Instruction(0, OpCode.ShiftStack, new Immediate(-12)),
+            .. stores,
+            call,
+            new Instruction(5, OpCode.ShiftStack, new Immediate(12)),
+            new Instruction(6, OpCode.Return)
+        ]);
+
+        MetadataResolver.ResolveDirectCallsBeforeStackAnalysis(caller);
+
+        var packs = caller.ControlFlowGraph!.Instructions
+            .TakeWhile(instruction => instruction != call)
+            .Where(instruction => instruction.OpCode == OpCode.PackFloatAggregate)
+            .ToArray();
+        Assert.That(packs, Has.Length.EqualTo(2));
+        Assert.That(packs[0].Operands[1], Is.SameAs(vector3));
+        Assert.That(packs[0].Operands.Skip(2).ToArray(), Is.EqualTo(new IOperand[] { R("r0"), R("r1"), R("r2") }));
+        Assert.That(packs[1].Operands.Skip(2).ToArray(), Is.EqualTo(new IOperand[]
+        {
+            new StackOffset(0), new StackOffset(4), new StackOffset(8)
+        }));
+        Assert.That(call.Operands.Count, Is.EqualTo(3));
+        Assert.That(call.Operands.Skip(1).All(operand => operand is Register), Is.True);
+
+        StackAnalyzer.Analyze(caller);
+        caller.DominatorInfo = new DominatorInfo(caller.ControlFlowGraph!);
+        SsaForm.Build(caller);
+        LocalVariables.CreateAll(caller);
+
+        Assert.That(packs[1].Operands.Skip(2).All(operand => operand is LocalVariable), Is.True);
+        Assert.That(call.Operands.Skip(1).All(operand => operand is LocalVariable), Is.True);
+        Assert.That(call.Operands.Any(operand => operand is UnrecoveredCallArgument), Is.False);
+    }
+
+    [Test]
+    public void IncomingVector3ArgumentIsRepresentedByAParameterAggregateAndThreeCoreLanes()
+    {
+        var app = CreateAppContext();
+        var vector3 = app.AllTypes.SingleOrDefault(type => type.FullName == "UnityEngine.Vector3");
+        Assert.That(vector3, Is.Not.Null, "Simple2019Game fixture must include UnityEngine.Vector3 metadata.");
+
+        var target = new InjectedMethodAnalysisContext(
+            app.SystemTypes.SystemObjectType,
+            "UseVector3",
+            app.SystemTypes.SystemVoidType,
+            MethodAttributes.Public | MethodAttributes.Static,
+            [vector3!]);
+
+        var lanes = Array.Empty<IOperand>();
+        var operands = ((ArmV7CallingConventionResolver)app.InstructionSet.CallingConventionResolver!)
+            .ResolveForManagedEntry(target, (argument, fields, resolvedLanes) =>
+            {
+                Assert.That(argument.Name, Is.EqualTo("ARG_FLOAT_AGGREGATE0"));
+                Assert.That(fields.Select(field => field.Name), Is.EqualTo(new[] { "x", "y", "z" }));
+                lanes = resolvedLanes;
+            });
+
+        Assert.That(operands[0], Is.EqualTo(R("ARG_FLOAT_AGGREGATE0")));
+        Assert.That(lanes, Is.EqualTo(new IOperand[] { R("r0"), R("r1"), R("r2") }));
+        Assert.That(operands[1], Is.EqualTo(R("r3"))); // hidden MethodInfo*
+    }
+
+    [Test]
     public void Int64PassedInRegisterPairIsNotMisreadAsOneRegister()
     {
         var app = CreateAppContext();
