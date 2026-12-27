@@ -128,7 +128,7 @@ public class Instruction : IOperand
 
     internal int DestinationOperandIndex => OpCode switch
     {
-        OpCode.Move or OpCode.Convert or OpCode.PackFloatAggregate or OpCode.Phi
+        OpCode.Move or OpCode.Convert or OpCode.PackFloatAggregate or OpCode.PackInt64 or OpCode.Phi
             or OpCode.Add or OpCode.Subtract or OpCode.Multiply or OpCode.Divide or OpCode.DivideUnsigned
             or OpCode.Modulo or OpCode.ModuloUnsigned or OpCode.ShiftLeft or OpCode.ShiftRight
             or OpCode.ShiftRightUnsigned or OpCode.And or OpCode.Or or OpCode.Xor or OpCode.Not or OpCode.Negate
@@ -174,6 +174,7 @@ public class Instruction : IOperand
             OpCode.Select => [_operands[1], _operands[2], _operands[3]],
 
             OpCode.PackFloatAggregate => _operands.Skip(2).ToList(),
+            OpCode.PackInt64 => [_operands[2], _operands[3]],
 
             OpCode.Box => [_operands[2]],
 
