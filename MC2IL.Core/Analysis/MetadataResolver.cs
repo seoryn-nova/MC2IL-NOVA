@@ -1375,7 +1375,7 @@ public static class MetadataResolver
 
             (LocalVariable Base, long Offset)? address = null;
             if (definitions.TryGetValue(local, out var definition)
-                && definition.OperandWidth is null or var width && (width == 0 || width == pointerSizeBits))
+                && (definition.OperandWidth == null || definition.OperandWidth == pointerSizeBits))
             {
                 if (definition is { OpCode: OpCode.Add, Operands: [_, LocalVariable baseLocal, Immediate offset] }
                     && offset.Value >= 0 && Resolve(baseLocal) is { } parent
