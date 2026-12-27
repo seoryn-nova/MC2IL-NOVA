@@ -6,6 +6,7 @@ using MC2IL.Core.Graphs;
 using MC2IL.Core.InstructionSets;
 using MC2IL.Core.ISIL;
 using MC2IL.Core.Model.Contexts;
+using MC2IL.Core.Utils;
 using NUnit.Framework;
 
 namespace MC2IL.Core.Tests;
@@ -277,6 +278,11 @@ public class ArmV7StackArgumentRecoveryTests
         var app = CreateAppContext();
         var vector3 = app.AllTypes.SingleOrDefault(type => type.FullName == "UnityEngine.Vector3");
         Assert.That(vector3, Is.Not.Null, "Simple2019Game fixture must include UnityEngine.Vector3 metadata.");
+        TestContext.Progress.WriteLine(
+            $"Vector3 diagnostics: valueType={vector3!.IsValueType}, enum={vector3.IsEnumType}, definition={(vector3.Definition != null)}, unboxed4={TypeSizes.UnboxedSize(vector3, 4)}, boxedSize={vector3.Definition?.RawSizes.instance_size}");
+        foreach (var field in vector3.Fields.Where(field => !field.IsStatic).OrderBy(field => field.Offset))
+            TestContext.Progress.WriteLine(
+                $"Vector3 field: {field.Name}; offset={field.Offset}; type={field.FieldType.FullName}; singleTypeRef={ReferenceEquals(field.FieldType, app.SystemTypes.SystemSingleType)}");
 
         var target = new InjectedMethodAnalysisContext(
             app.SystemTypes.SystemObjectType,
