@@ -312,7 +312,8 @@ internal sealed class ArmV7CallingConventionResolver : BaseCallingConventionReso
         int firstArgumentOperandIndex,
         out int operandIndex)
     {
-        var logicalArguments = ResolveParameters(targetMethod, incoming: false, bindAggregate: null);
+        var logicalArguments = ResolveParameters(
+            targetMethod, incoming: false, bindAggregate: null, recordWarnings: false);
         if (logicalArguments.Length == 0)
         {
             operandIndex = -1;
@@ -353,7 +354,8 @@ internal sealed class ArmV7CallingConventionResolver : BaseCallingConventionReso
         MethodAnalysisContext ctx,
         bool incoming,
         Func<TypeAnalysisContext, FieldAnalysisContext[], IOperand[], int, IOperand>? bindAggregate,
-        Func<TypeAnalysisContext, IOperand, IOperand, int, IOperand>? bindPair = null)
+        Func<TypeAnalysisContext, IOperand, IOperand, int, IOperand>? bindPair = null,
+        bool recordWarnings = true)
     {
         var result = new List<IOperand>();
         var nextCoreSlot = ctx.AppContext.InstructionSet.CallingConventionResolver?.HiddenReturnBufferRegister(ctx) != null ? 1 : 0;
@@ -430,8 +432,9 @@ internal sealed class ArmV7CallingConventionResolver : BaseCallingConventionReso
             if (type is { IsValueType: true, IsEnumType: false }
                 && bytes > 4 && !paired)
             {
-                ctx.AddWarning(
-                    $"ARMv7 aggregate parameter {type.FullName} is not a supported field reconstruction; its value is left unresolved while its AAPCS32 argument slots are still consumed.");
+                if (recordWarnings)
+                    ctx.AddWarning(
+                        $"ARMv7 aggregate parameter {type.FullName} is not a supported field reconstruction; its value is left unresolved while its AAPCS32 argument slots are still consumed.");
                 result.Add(new UnrecoveredCallArgument(type));
 
                 if (bytes <= 0)
