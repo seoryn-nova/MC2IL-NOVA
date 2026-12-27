@@ -471,8 +471,10 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // Copy/constant propagation belongs in SSA, where one definition dominates all uses and phis
         // make joins explicit, so forwarding a value is an unconditional global substitution.
         SsaSimplifier.Run(this);
-        if (AppContext.InstructionSet is NewArmV8InstructionSet)
-            MetadataResolver.ResolveFieldOffsets(this);
+        // Resolve native memory accesses against the recovered IL2CPP field offsets
+        // for both supported ARM ABIs. The resolver itself guards ARM64-only address
+        // folding and uses the target pointer size for ARMv7/ARM64 field layouts.
+        MetadataResolver.ResolveFieldOffsets(this);
         FloatLiteralRecovery.RecoverTypedBitCopies(this);
         Arm64FloatFieldAddressRecovery.Run(this);
         ValueTypeReceiverRecovery.ResolveRefArgumentFieldAddresses(this);
