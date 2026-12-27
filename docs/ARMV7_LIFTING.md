@@ -51,7 +51,7 @@ The required subset must be measured against the target binary and its architect
 
 ## Regression tests
 
-`MC2IL.Core.Tests/ArmV7BitManipulationTests.cs` contains byte-level A32 fixtures assembled with Clang for `armv7a-linux-gnueabihf`. It executes the integer-only ISIL subset emitted by the new lowerings and checks their results for edge cases.
+`MC2IL.Core.Tests/ArmV7BitManipulationTests.cs` contains byte-level A32 and Thumb-2 fixtures assembled with Clang for `armv7a-linux-gnueabihf`. It executes the integer-only ISIL subset emitted by the new lowerings and checks their results for edge cases in both instruction states.
 
 Run the focused suite with:
 
