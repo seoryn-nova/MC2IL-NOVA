@@ -228,6 +228,52 @@ public class MethodRecoveryAuditReportTests
     }
 
     [Test]
+    public void AuditAggregatesUnsupportedArmV7InstructionIdsAndPreservesEncodingSamples()
+    {
+        var entries = new ConcurrentBag<MethodRecoveryAuditEntry>
+        {
+            new()
+            {
+                Assembly = "Assembly-CSharp",
+                Type = "COW.ArmAudit",
+                Method = "System.Void COW.ArmAudit::Run()",
+                Status = "GeneratedWithNotImplemented",
+                NativePointer = "0x00001000",
+                NotImplementedInstructionCount = 3,
+                UnsupportedInstructionSamples =
+                [
+                    "ARMv7[ARM_INS_SVC]: svc #0; bytes=000000EF; address=0x1000",
+                    "ARMv7[ARM_INS_SVC]: svc #1; bytes=010000EF; address=0x1004",
+                    "ARMv7[ARM_INS_CLZ]: clz r0, r1; bytes=110F6FE1; address=0x1008"
+                ]
+            }
+        };
+
+        var outputRoot = Path.Combine(Path.GetTempPath(), "mc2il-audit-armv7-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            MethodRecoveryAuditReport.Write(_context, entries, outputRoot);
+
+            using var report = JsonDocument.Parse(File.ReadAllText(Path.Combine(outputRoot, "recovery-audit.json")));
+            var totals = report.RootElement.GetProperty("Totals");
+            Assert.That(totals.GetProperty("TotalUnsupportedInstructionSamples").GetInt64(), Is.EqualTo(3));
+
+            var coverage = report.RootElement.GetProperty("UnsupportedInstructionCoverage").EnumerateArray().ToArray();
+            Assert.That(coverage.Select(item => item.GetProperty("InstructionId").GetString()),
+                Is.EquivalentTo(new[] { "ARM_INS_CLZ", "ARM_INS_SVC" }));
+            Assert.That(coverage.Single(item => item.GetProperty("InstructionId").GetString() == "ARM_INS_SVC")
+                .GetProperty("OccurrenceCount").GetInt32(), Is.EqualTo(2));
+            Assert.That(coverage.Single(item => item.GetProperty("InstructionId").GetString() == "ARM_INS_CLZ")
+                .GetProperty("Samples")[0].GetString(), Does.Contain("bytes=110F6FE1"));
+        }
+        finally
+        {
+            if (Directory.Exists(outputRoot))
+                Directory.Delete(outputRoot, recursive: true);
+        }
+    }
+
+    [Test]
     public void AuditTotalsSeparateMetadataDefinitionsFromSyntheticMethods()
     {
         var metadataMethods = _context.AllTypes
