@@ -257,6 +257,9 @@ public class MethodRecoveryAuditReportTests
             using var report = JsonDocument.Parse(File.ReadAllText(Path.Combine(outputRoot, "recovery-audit.json")));
             var totals = report.RootElement.GetProperty("Totals");
             Assert.That(totals.GetProperty("TotalUnsupportedInstructionSamples").GetInt64(), Is.EqualTo(3));
+            var method = report.RootElement.GetProperty("Methods").EnumerateArray().Single();
+            Assert.That(method.GetProperty("UnsupportedInstructionSamples").GetArrayLength(), Is.EqualTo(3));
+            Assert.That(method.GetProperty("UnsupportedInstructionSamples")[0].GetString(), Does.Contain("ARM_INS_SVC"));
 
             var coverage = report.RootElement.GetProperty("UnsupportedInstructionCoverage").EnumerateArray().ToArray();
             Assert.That(coverage.Select(item => item.GetProperty("InstructionId").GetString()),
