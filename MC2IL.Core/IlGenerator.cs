@@ -2053,7 +2053,7 @@ public static class IlGenerator
             case OpCode.PackFloatAggregate:
             {
                 var aggregateType = (TypeAnalysisContext)instruction.Operands[1];
-                var fields = Arm64CallingConventionResolver.GetFloatAggregateFields(aggregateType)!;
+                var fields = Arm64CallingConventionResolver.GetFloatAggregateFields(aggregateType, method.AppContext.Binary.PointerSizeBytes)!;
                 if (fields.Any(f => (f.Attributes & (FieldAttributes.FieldAccessMask | FieldAttributes.InitOnly)) != FieldAttributes.Public))
                 {
                     context.AddWarning($"Cannot reconstruct {aggregateType.FullName} argument from inaccessible fields.");
