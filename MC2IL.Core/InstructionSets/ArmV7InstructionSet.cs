@@ -117,14 +117,17 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
     private static void BindIncomingAggregateLanes(MethodAnalysisContext context, List<Instruction> instructions)
     {
         List<Instruction>? entry = null;
+        var aggregatePacks = new List<Instruction>();
         var pairPacks = new List<Instruction>();
         var parameterOperands = Convention.ResolveForManagedEntry(context,
-            (argument, fields, lanes) =>
+            (argument, type, fields, lanes) =>
             {
-                entry ??= [];
-                for (var i = 0; i < fields.Length; i++)
-                    entry.Add(new Instruction(entry.Count, OpCode.Move, lanes[i],
-                        new MemoryOperand(argument, addend: fields[i].Offset)));
+                // AAPCS32 passes these value types in core-register/stack word lanes.
+                // Reassemble the managed struct at method entry; reading fields through
+                // a synthetic pointer would incorrectly treat a register aggregate as by-ref.
+                var pack = new Instruction(-1, OpCode.PackFloatAggregate, argument, type);
+                pack.AddOperands(lanes);
+                aggregatePacks.Add(pack);
             },
             (argument, type, low, high) =>
             {
@@ -155,16 +158,13 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
             entry.Add(new Instruction(entry.Count, OpCode.Move, register, new StackOffset(offset)));
         }
 
-        // Pair packs follow the entry stack-slot loads so every stack-passed low/high lane
-        // is initialized from the original incoming SP before it is combined.
-        if (pairPacks.Count != 0)
+        // Reconstruct value types only after incoming stack slots have been copied into
+        // stable locals. This is required when C.5 splits a composite across r3 and SP.
+        foreach (var pack in aggregatePacks.Concat(pairPacks))
         {
             entry ??= [];
-            foreach (var pack in pairPacks)
-            {
-                pack.Index = entry.Count;
-                entry.Add(pack);
-            }
+            pack.Index = entry.Count;
+            entry.Add(pack);
         }
 
         if (entry == null)
