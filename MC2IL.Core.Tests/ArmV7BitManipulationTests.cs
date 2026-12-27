@@ -30,49 +30,6 @@ public class ArmV7BitManipulationTests
 
     // Execute the integer-only ISIL subset emitted by these ARMv7 lowerings.
     // This checks the actual transformations rather than only checking opcode names.
-    private static uint Execute(Instruction[] code, params (string Name, uint Value)[] initial)
-    {
-        var registers = initial.ToDictionary(item => item.Name, item => item.Value, StringComparer.Ordinal);
-
-        uint Read(IOperand operand) => operand switch
-        {
-            Immediate immediate => unchecked((uint)immediate.Value),
-            Register register when registers.TryGetValue(register.Name, out var value) => value,
-            Register register => throw new InvalidOperationException("Uninitialized register: " + register.Name),
-            _ => throw new InvalidOperationException("Unsupported test operand: " + operand)
-        };
-
-        foreach (var instruction in code)
-        {
-            if (instruction.Destination is not Register destination)
-                continue;
-
-            var operands = instruction.Operands;
-            var left = operands.Count > 1 ? Read(operands[1]) : 0u;
-            var right = operands.Count > 2 ? Read(operands[2]) : 0u;
-            var shift = (int)(right & 31);
-
-            var value = instruction.OpCode switch
-            {
-                OpCode.Move => Read(operands[1]),
-                OpCode.Add => unchecked(left + right),
-                OpCode.Subtract => unchecked(left - right),
-                OpCode.Multiply => unchecked(left * right),
-                OpCode.And => left & right,
-                OpCode.Or => left | right,
-                OpCode.Xor => left ^ right,
-                OpCode.ShiftLeft => unchecked(left << shift),
-                OpCode.ShiftRightUnsigned => left >> shift,
-                OpCode.ShiftRight => unchecked((uint)(unchecked((int)left) >> shift)),
-                _ => throw new InvalidOperationException("Unexpected ISIL opcode: " + instruction.OpCode)
-            };
-
-            registers[destination.Name] = value;
-        }
-
-        return registers.Values.LastOrDefault();
-    }
-
     private static uint ExecuteTo(Instruction[] code, string destination, params (string Name, uint Value)[] initial)
     {
         var registers = initial.ToDictionary(item => item.Name, item => item.Value, StringComparer.Ordinal);
@@ -148,7 +105,7 @@ public class ArmV7BitManipulationTests
     }
 
     [TestCase(0x000080FFu, 0xFFFFFF80u)]
-    [TestCase(0x000012ABu, 0x0000AB12u)]
+    [TestCase(0x00001234u, 0x00003412u)]
     public void RevshReversesLowHalfwordAndSignExtends(uint input, uint expected)
     {
         // REVSH r6, r7.
