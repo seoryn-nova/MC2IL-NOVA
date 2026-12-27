@@ -387,12 +387,41 @@ internal sealed class ArmV7CallingConventionResolver : BaseCallingConventionReso
                 && bytes > 4 && !paired)
             {
                 ctx.AddWarning(
-                    $"ARMv7 aggregate parameter {type.FullName} is not a supported contiguous float-field aggregate; its native argument and all following ABI argument locations are left unresolved.");
+                    $"ARMv7 aggregate parameter {type.FullName} is not a supported field reconstruction; its value is left unresolved while its AAPCS32 argument slots are still consumed.");
                 result.Add(new UnrecoveredCallArgument(type));
-                // Its exact ABI alignment/layout is not proven, so later register/stack
-                // positions cannot safely be inferred from the total byte size alone.
-                abiLayoutUnknown = true;
-                nextCoreSlot = CoreRegisters.Length;
+
+                if (bytes <= 0)
+                {
+                    // Unknown size means the next core/stack argument location cannot be
+                    // proved. Stop resolving later ABI positions rather than guessing.
+                    abiLayoutUnknown = true;
+                    nextCoreSlot = CoreRegisters.Length;
+                    return;
+                }
+
+                var aggregateSlots = Math.Max(1, (bytes + 3) / 4);
+                var alignment = ArgumentAlignmentBytes(type);
+                if (alignment >= 8)
+                    nextCoreSlot = Align(nextCoreSlot, 2);
+
+                var availableCoreSlots = CoreRegisters.Length - nextCoreSlot;
+                if (aggregateSlots <= availableCoreSlots)
+                {
+                    nextCoreSlot += aggregateSlots;
+                }
+                else if (nextCoreSlot < CoreRegisters.Length && stackOffset == 0)
+                {
+                    // AAPCS32 C.5: one composite can straddle the remaining core
+                    // registers and the initial stack area. Its tail starts at SP.
+                    stackOffset += (aggregateSlots - availableCoreSlots) * 4;
+                    nextCoreSlot = CoreRegisters.Length;
+                }
+                else
+                {
+                    nextCoreSlot = CoreRegisters.Length;
+                    stackOffset = Align(stackOffset, Math.Max(4, alignment));
+                    stackOffset += aggregateSlots * 4;
+                }
                 return;
             }
             var slots = Math.Max(1, (bytes + 3) / 4);
@@ -471,6 +500,48 @@ internal sealed class ArmV7CallingConventionResolver : BaseCallingConventionReso
 
     private static bool IsPairType(TypeAnalysisContext? type) =>
         type?.FullName is "System.Double" or "System.Int64" or "System.UInt64";
+
+    private static int ArgumentAlignmentBytes(TypeAnalysisContext? type)
+        => ArgumentAlignmentBytes(type, new HashSet<TypeAnalysisContext>());
+
+    private static int ArgumentAlignmentBytes(
+        TypeAnalysisContext? type,
+        HashSet<TypeAnalysisContext> visiting)
+    {
+        if (type == null || !type.IsValueType)
+            return 4;
+
+        var primitiveAlignment = type.FullName switch
+        {
+            "System.Boolean" or "System.Byte" or "System.SByte" => 1,
+            "System.Char" or "System.Int16" or "System.UInt16" => 2,
+            "System.Int32" or "System.UInt32" or "System.Single" => 4,
+            "System.Int64" or "System.UInt64" or "System.Double" => 8,
+            "System.IntPtr" or "System.UIntPtr" => 4,
+            _ => 0
+        };
+        if (primitiveAlignment != 0)
+            return primitiveAlignment;
+
+        if (type.IsEnumType)
+        {
+            var underlying = type.Fields.FirstOrDefault(field => !field.IsStatic)?.FieldType;
+            return underlying == null || ReferenceEquals(underlying, type)
+                ? 4
+                : ArgumentAlignmentBytes(underlying, visiting);
+        }
+
+        if (!visiting.Add(type))
+            return 4;
+
+        var alignment = 4;
+        foreach (var field in type.Fields.Where(field => !field.IsStatic))
+            alignment = Math.Max(alignment, ArgumentAlignmentBytes(field.FieldType, visiting));
+
+        visiting.Remove(type);
+        // AAPCS32 fundamental/composite object alignment is capped at a doubleword.
+        return Math.Min(alignment, 8);
+    }
 
     private static bool IsSingleWordArgument(TypeAnalysisContext? type)
     {
