@@ -1032,10 +1032,16 @@ public static class MetadataResolver
 
                 // ARM64 often computes the base of an inline struct once, then loads
                 // several fields through it. Recover the original object and byte offset.
-                if ((local.Type == null || local.Type.FullName is "System.IntPtr" or "System.UIntPtr" or "System.Int64" or "System.UInt64")
-                    && method.AppContext.InstructionSet is NewArmV8InstructionSet)
+                var pointerSizeBits = method.AppContext.Binary.PointerSizeBytes * 8;
+                var canRecoverNativeFieldAddresses =
+                    pointerSizeBits == 32 && method.AppContext.InstructionSet is ArmV7InstructionSet
+                    || pointerSizeBits == 64 && method.AppContext.InstructionSet is NewArmV8InstructionSet;
+
+                if ((local.Type == null || local.Type.FullName is "System.IntPtr" or "System.UIntPtr"
+                        or "System.Int32" or "System.UInt32" or "System.Int64" or "System.UInt64")
+                    && canRecoverNativeFieldAddresses)
                 {
-                    fieldAddresses ??= FindFieldAddresses(instructions);
+                    fieldAddresses ??= FindFieldAddresses(instructions, pointerSizeBits);
                     if (fieldAddresses.TryGetValue(local, out var fieldAddress))
                     {
                         local = fieldAddress.Base;
@@ -1336,7 +1342,9 @@ public static class MetadataResolver
         return match;
     }
 
-    private static Dictionary<LocalVariable, (LocalVariable Base, long Offset)> FindFieldAddresses(List<Instruction> instructions)
+    private static Dictionary<LocalVariable, (LocalVariable Base, long Offset)> FindFieldAddresses(
+        List<Instruction> instructions,
+        int pointerSizeBits)
     {
         var addresses = new Dictionary<LocalVariable, (LocalVariable, long)>();
         var definitions = new Dictionary<LocalVariable, Instruction>();
@@ -1366,7 +1374,8 @@ public static class MetadataResolver
                 return null;
 
             (LocalVariable Base, long Offset)? address = null;
-            if (definitions.TryGetValue(local, out var definition) && definition.OperandWidth != 32)
+            if (definitions.TryGetValue(local, out var definition)
+                && definition.OperandWidth is null or var width && (width == 0 || width == pointerSizeBits))
             {
                 if (definition is { OpCode: OpCode.Add, Operands: [_, LocalVariable baseLocal, Immediate offset] }
                     && offset.Value >= 0 && Resolve(baseLocal) is { } parent
