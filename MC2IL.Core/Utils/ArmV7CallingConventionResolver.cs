@@ -131,6 +131,8 @@ internal sealed class ArmV7CallingConventionResolver : BaseCallingConventionReso
                     break;
                 }
                 case UnrecoveredCallArgument missingArgument:
+                    caller.AddWarning(
+                        $"ARMv7 call argument {i} ({missingArgument.ExpectedType.FullName}) could not be reconstructed from the native AAPCS register/stack layout.");
                     operands.Add(missingArgument);
                     break;
                 case Register register:
@@ -309,14 +311,18 @@ internal sealed class ArmV7CallingConventionResolver : BaseCallingConventionReso
                 {
                     // The pair consumes both registers, but until paired scalar extraction is
                     // implemented do not model its low word as the complete managed value.
-                    result.Add(new UnrecoveredCallArgument(type!));
+                    ctx.AddWarning(
+                        $"ARMv7 {type!.FullName} argument occupies two core registers and is not reconstructed.");
+                    result.Add(new UnrecoveredCallArgument(type));
                     nextCoreSlot += 2;
                     return;
                 }
 
                 nextCoreSlot = CoreRegisters.Length;
                 stackOffset = Align(stackOffset, 8);
-                result.Add(new UnrecoveredCallArgument(type!));
+                ctx.AddWarning(
+                    $"ARMv7 {type!.FullName} argument occupies an aligned stack pair and is not reconstructed.");
+                result.Add(new UnrecoveredCallArgument(type));
                 stackOffset += 8;
                 return;
             }
