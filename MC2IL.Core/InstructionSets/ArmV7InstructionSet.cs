@@ -1235,7 +1235,7 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
         private void Return()
         {
             if (method.IsVoid) Add(OpCode.Return);
-            else Add(OpCode.Return, Reg("r0"));
+            else Add(OpCode.Return, Convention.ReturnValueOperand(method));
             _constants.Clear();
         }
 
