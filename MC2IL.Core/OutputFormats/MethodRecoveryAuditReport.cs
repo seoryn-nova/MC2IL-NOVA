@@ -141,7 +141,7 @@ public static class MethodRecoveryAuditReport
             RawMachineCodeBytes = method.RawBytes.Length,
             IsilInstructionCount = isil?.Count ?? 0,
             NotImplementedInstructionCount = unsupportedCount,
-            UnsupportedInstructionSamples = isil?
+            UnsupportedInstructionSamples = isil?.
                 .Where(instruction => instruction.OpCode == OpCode.NotImplemented)
                 .Select(instruction => instruction.Operands.FirstOrDefault() is StringLiteral detail
                     ? detail.Value
