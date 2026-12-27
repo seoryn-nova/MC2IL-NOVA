@@ -59,6 +59,11 @@ public class ArmV7SkipDataInstructionTests
 
         var lifted = new ArmV7InstructionSet.Lifter(method, body).Lift();
 
-        Assert.That(lifted.Any(instruction => instruction.OpCode == OpCode.NotImplemented), Is.True);
+        var unsupported = lifted.Single(instruction => instruction.OpCode == OpCode.NotImplemented);
+        Assert.That(unsupported.Operands[0], Is.TypeOf<StringLiteral>());
+        var diagnostic = ((StringLiteral)unsupported.Operands[0]).Value;
+        Assert.That(diagnostic, Does.Contain("ARMv7[ARM_INS_INVALID]"));
+        Assert.That(diagnostic, Does.Contain("bytes="));
+        Assert.That(diagnostic, Does.Contain("address=0x"));
     }
 }
