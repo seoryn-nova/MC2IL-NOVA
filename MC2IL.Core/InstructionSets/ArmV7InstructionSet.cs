@@ -561,6 +561,11 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
                         return;
                     }
                     break;
+                case ArmInstructionId.ARM_INS_LDRD:
+                case ArmInstructionId.ARM_INS_STRD:
+                    if (LiftDoublewordTransfer(instruction))
+                        return;
+                    break;
                 case ArmInstructionId.ARM_INS_LDR:
                 case ArmInstructionId.ARM_INS_LDRB:
                 case ArmInstructionId.ARM_INS_LDRH:
@@ -1186,10 +1191,8 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
             var id = instruction.Id;
             var load = id is ArmInstructionId.ARM_INS_LDM or ArmInstructionId.ARM_INS_LDMIB
                 or ArmInstructionId.ARM_INS_LDMDA or ArmInstructionId.ARM_INS_LDMDB;
-            // Register-based transfers of packed value types need field recovery as well.
-            // Direct stack transfers already have distinct ISIL slots.
             if (baseName != "sp")
-                return false;
+                return LiftRegisterBlockTransfer(instruction, baseName, load);
 
             // LDM sp!, {..., pc} is the common ARM return epilogue. The PC register is
             // the highest register in the ascending transfer list, so it occupies the
@@ -1252,6 +1255,197 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
 
             if (returns)
                 Return();
+
+            return true;
+        }
+
+        private static int? GetArmRegisterIndex(string name)
+        {
+            return name switch
+            {
+                "ip" => 12,
+                "sb" => 9,
+                "sl" => 10,
+                "fp" => 11,
+                "sp" => 13,
+                "lr" => 14,
+                "pc" => 15,
+                _ when name.Length > 1 && name[0] == 'r'
+                    && int.TryParse(name.AsSpan(1), out var index) && index is >= 0 and <= 15 => index,
+                _ => null
+            };
+        }
+
+        private bool LiftRegisterBlockTransfer(ArmInstruction instruction, string baseName, bool load)
+        {
+            var details = instruction.Details;
+            var operands = details.Operands;
+            var baseIndex = GetArmRegisterIndex(baseName);
+            if (baseIndex is null or >= 13 || operands.Length < 2 || details.IsUserMode)
+                return false;
+
+            var registerNames = new List<(string Name, int Index)>(operands.Length - 1);
+            var previousIndex = -1;
+            for (var i = 1; i < operands.Length; i++)
+            {
+                if (operands[i] is not { Type: ArmOperandType.Register, Register.Name: { } name }
+                    || GetArmRegisterIndex(name) is not { } registerIndex
+                    || registerIndex is 13 or 15
+                    || registerIndex <= previousIndex)
+                    return false;
+
+                registerNames.Add((name, registerIndex));
+                previousIndex = registerIndex;
+            }
+
+            if (registerNames.Count == 0)
+                return false;
+
+            var baseIsTransferred = registerNames.Any(entry => entry.Index == baseIndex.Value);
+            // AAPCS code observed in the Free Fire 1.62.2 recovery uses non-writeback
+            // LDM/STM with the base register also present in the list. Snapshotting the
+            // original base makes those forms well-defined. Writeback plus a transferred
+            // base is architecturally constrained/unpredictable, so leave it explicit.
+            if (details.WriteBack && baseIsTransferred)
+                return false;
+
+            var byteCount = checked(registerNames.Count * 4);
+            var firstOffset = instruction.Id switch
+            {
+                ArmInstructionId.ARM_INS_LDMIB or ArmInstructionId.ARM_INS_STMIB => 4,
+                ArmInstructionId.ARM_INS_LDMDA or ArmInstructionId.ARM_INS_STMDA => 4 - byteCount,
+                ArmInstructionId.ARM_INS_LDMDB or ArmInstructionId.ARM_INS_STMDB => -byteCount,
+                _ => 0
+            };
+
+            var baseRegister = Reg(baseName);
+            var baseSnapshot = Reg("armBlockTransferBase" + _result.Count);
+            Move(baseSnapshot, baseRegister);
+
+            for (var i = 0; i < registerNames.Count; i++)
+            {
+                var transferRegister = Reg(registerNames[i].Name);
+                var address = new MemoryOperand(baseSnapshot, addend: firstOffset + i * 4);
+                var transfer = load
+                    ? Move(transferRegister, address)
+                    : Add(OpCode.Move, address, transferRegister);
+                transfer.MemoryAccessSize = 4;
+                transfer.OperandWidth = 32;
+            }
+
+            if (details.WriteBack)
+            {
+                var decrement = instruction.Id is ArmInstructionId.ARM_INS_LDMDA or ArmInstructionId.ARM_INS_STMDA
+                    or ArmInstructionId.ARM_INS_LDMDB or ArmInstructionId.ARM_INS_STMDB;
+                Integer(decrement ? OpCode.Subtract : OpCode.Add,
+                    baseRegister, baseSnapshot, new Immediate(byteCount));
+            }
+
+            return true;
+        }
+
+        private bool LiftDoublewordTransfer(ArmInstruction instruction)
+        {
+            var operands = instruction.Details.Operands;
+            var load = instruction.Id == ArmInstructionId.ARM_INS_LDRD;
+            if (operands.Length < 3
+                || operands[0] is not { Type: ArmOperandType.Register, Register.Name: { } firstName }
+                || operands[1] is not { Type: ArmOperandType.Register, Register.Name: { } secondName }
+                || operands[2].Type != ArmOperandType.Memory)
+                return false;
+
+            var firstRegisterIndex = GetArmRegisterIndex(firstName);
+            var secondRegisterIndex = GetArmRegisterIndex(secondName);
+            if (firstRegisterIndex is null or < 0 or > 10
+                || secondRegisterIndex != firstRegisterIndex + 1
+                || firstRegisterIndex.Value % 2 != 0)
+                return false;
+
+            var memory = operands[2].Memory;
+            var baseName = memory.Base?.Name;
+            var indexName = memory.Index?.Name;
+            if (baseName is null or "" or "invalid" or "pc"
+                || indexName is not (null or "" or "invalid")
+                || memory.Scale != 0)
+                return false;
+
+            var writeBack = instruction.Details.WriteBack;
+            var postIndexed = writeBack && operands.Length > 3;
+            if (writeBack && (postIndexed
+                    ? operands.Length != 4 || operands[3].Type != ArmOperandType.Immediate
+                    : operands.Length != 3)
+                || !writeBack && operands.Length != 3)
+                return false;
+
+            var displacement = (long)memory.Displacement;
+            var writeBackDelta = postIndexed
+                ? (long)operands[3].Immediate * (operands[3].IsSubtracted ? -1 : 1)
+                : displacement;
+            var accessOffset = postIndexed ? 0L : displacement;
+
+            Register? baseRegister = null;
+            IOperand baseAddress;
+            if (baseName == "sp")
+            {
+                if (writeBack && !postIndexed)
+                    Add(OpCode.ShiftStack, new Immediate(writeBackDelta));
+                baseAddress = new StackOffset(accessOffset);
+            }
+            else
+            {
+                baseRegister = Reg(baseName);
+                var baseSnapshot = Reg("armDoublewordBase" + _result.Count);
+                Move(baseSnapshot, baseRegister);
+                baseAddress = new MemoryOperand(baseSnapshot, addend: accessOffset);
+            }
+
+            IOperand highAddress = baseAddress switch
+            {
+                StackOffset stack => new StackOffset(stack.Offset + 4),
+                MemoryOperand memoryAddress => new MemoryOperand(memoryAddress.Base,
+                    memoryAddress.Index, memoryAddress.Addend + 4, memoryAddress.Scale),
+                _ => new MemoryOperand(baseAddress, addend: 4)
+            };
+
+            var firstRegister = Reg(firstName);
+            var secondRegister = Reg(secondName);
+            if (load)
+            {
+                var low = Move(firstRegister, baseAddress);
+                low.MemoryAccessSize = 4;
+                low.OperandWidth = 32;
+                var high = Move(secondRegister, highAddress);
+                high.MemoryAccessSize = 4;
+                high.OperandWidth = 32;
+            }
+            else
+            {
+                var low = Add(OpCode.Move, baseAddress, firstRegister);
+                low.MemoryAccessSize = 4;
+                low.OperandWidth = 32;
+                var high = Add(OpCode.Move, highAddress, secondRegister);
+                high.MemoryAccessSize = 4;
+                high.OperandWidth = 32;
+            }
+
+            if (writeBack)
+            {
+                if (baseName == "sp")
+                {
+                    if (postIndexed)
+                        Add(OpCode.ShiftStack, new Immediate(writeBackDelta));
+                }
+                else
+                {
+                    if (baseRegister == null || firstRegisterIndex == GetArmRegisterIndex(baseName)
+                        || secondRegisterIndex == GetArmRegisterIndex(baseName))
+                        return false;
+
+                    var baseSnapshot = (Register)((MemoryOperand)baseAddress).Base!;
+                    Integer(writeBackDelta < 0 ? OpCode.Subtract : OpCode.Add,
+                        baseRegister, baseSnapshot, new Immediate(Math.Abs(writeBackDelta)));
+                }
+            }
 
             return true;
         }
