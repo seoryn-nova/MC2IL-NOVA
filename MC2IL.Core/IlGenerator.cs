@@ -2179,6 +2179,20 @@ public static class IlGenerator
                 }
                 else
                 {
+                    // Never silently classify an unresolved object allocation as a valid
+                    // null result. The retained placeholder body is explicitly marked so
+                    // source-quality gates can block integration until its constructor
+                    // target and receiver are recovered from native evidence.
+                    var allocatedName = instruction.Operands.Count > 1
+                        ? instruction.Operands[1] switch
+                        {
+                            TypeAnalysisContext type => type.FullName,
+                            _ => instruction.Operands[1].ToString()
+                        }
+                        : "<missing-type>";
+                    context.AddWarning(
+                        $"NEWOBJ_RECOVERY=UNRESOLVED Method={context.FullNameWithSignature} "
+                        + $"Allocation={allocatedName} Index={instruction.Index}. Emitted null placeholder is not semantically valid.");
                     instructions.Add(CilOpCodes.Ldnull);
                     StoreToOperand(instruction.Operands[0], method, locals, writeLine);
                 }
