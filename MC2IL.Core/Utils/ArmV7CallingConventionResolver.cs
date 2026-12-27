@@ -213,28 +213,6 @@ internal sealed class ArmV7CallingConventionResolver : BaseCallingConventionReso
             return false;
         }
 
-        IOperand MapScalar(IOperand location, TypeAnalysisContext? expectedType)
-        {
-            if (location is Register register)
-            {
-                var registerIndex = Array.IndexOf(CoreRegisters, register.Name);
-                if (registerIndex >= 0)
-                    return raw[argBase + registerIndex];
-            }
-
-            if (location is StackOffset stackOffset)
-            {
-                if (beforeStackAnalysis)
-                    return stackOffset;
-                if (call.CapturedStackArgumentOperandIndices.TryGetValue(stackOffset.Offset, out var operandIndex)
-                    && operandIndex >= 0 && operandIndex < raw.Length
-                    && IsDefinitelyInitialized(raw[operandIndex], caller, []))
-                    return raw[operandIndex];
-                return new UnrecoveredCallArgument(expectedType!);
-            }
-
-            return location;
-        }
     }
 
     private static IOperand[] ResolveParameters(
@@ -246,6 +224,7 @@ internal sealed class ArmV7CallingConventionResolver : BaseCallingConventionReso
         var nextCoreSlot = ctx.AppContext.InstructionSet.CallingConventionResolver?.HiddenReturnBufferRegister(ctx) != null ? 1 : 0;
         var stackOffset = 0;
         var aggregateIndex = 0;
+        var abiLayoutUnknown = false;
 
         if (!ctx.IsStatic)
             Append(null); // 'this' is always a single pointer-sized slot.
@@ -259,6 +238,12 @@ internal sealed class ArmV7CallingConventionResolver : BaseCallingConventionReso
 
         void Append(TypeAnalysisContext? type)
         {
+            if (abiLayoutUnknown)
+            {
+                result.Add(new UnrecoveredCallArgument(type ?? ctx.AppContext.SystemTypes.SystemIntPtrType));
+                return;
+            }
+
             if (type != null && GetFloatAggregateFields(type) is { } fields)
             {
                 var lanes = new IOperand[fields.Length];
@@ -293,8 +278,12 @@ internal sealed class ArmV7CallingConventionResolver : BaseCallingConventionReso
                 && bytes > 4 && !paired)
             {
                 ctx.AddWarning(
-                    $"ARMv7 aggregate parameter {type.FullName} is not a supported contiguous float-field aggregate; its native argument is not reconstructed.");
+                    $"ARMv7 aggregate parameter {type.FullName} is not a supported contiguous float-field aggregate; its native argument and all following ABI argument locations are left unresolved.");
                 result.Add(new UnrecoveredCallArgument(type));
+                // Its exact ABI alignment/layout is not proven, so later register/stack
+                // positions cannot safely be inferred from the total byte size alone.
+                abiLayoutUnknown = true;
+                nextCoreSlot = CoreRegisters.Length;
                 return;
             }
             var slots = Math.Max(1, (bytes + 3) / 4);
