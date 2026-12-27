@@ -535,6 +535,47 @@ public class ArmV7StackArgumentRecoveryTests
     }
 
     [Test]
+    public void UnsupportedDecimalAggregateConsumesAapcsSplitAndPreservesFollowingScalar()
+    {
+        var app = CreateAppContext();
+        var types = app.SystemTypes;
+        var decimalType = app.AllTypes.SingleOrDefault(type => type.FullName == "System.Decimal");
+        Assert.That(decimalType, Is.Not.Null, "Simple2019Game fixture must include System.Decimal metadata.");
+        Assert.That(TypeSizes.UnboxedSize(decimalType!, app.Binary.PointerSizeBytes), Is.GreaterThan(4));
+
+        var target = new InjectedMethodAnalysisContext(
+            types.SystemObjectType, "ScalarDecimalScalar", types.SystemVoidType,
+            MethodAttributes.Public | MethodAttributes.Static,
+            [types.SystemInt32Type, decimalType!, types.SystemInt32Type]);
+        app.MethodsByAddress[0x2000] = [target];
+
+        var caller = new InjectedMethodAnalysisContext(
+            types.SystemObjectType, "Caller", types.SystemVoidType,
+            MethodAttributes.Public | MethodAttributes.Static, []);
+        caller.ControlFlowGraph = new ISILControlFlowGraph([
+            new Instruction(0, OpCode.ShiftStack, new Immediate(-12)),
+            new Instruction(1, OpCode.Move, new StackOffset(0), R("r4")),
+            new Instruction(2, OpCode.Move, new StackOffset(4), R("r5")),
+            new Instruction(3, OpCode.Move, new StackOffset(8), R("r6")),
+            new Instruction(4, OpCode.CallVoid, new Immediate(0x2000),
+                R("r0"), R("r1"), R("r2"), R("r3")),
+            new Instruction(5, OpCode.ShiftStack, new Immediate(12)),
+            new Instruction(6, OpCode.Return)
+        ]);
+        var call = caller.ControlFlowGraph.Instructions.Single(instruction => instruction.OpCode == OpCode.CallVoid);
+
+        MetadataResolver.ResolveDirectCallsBeforeStackAnalysis(caller);
+
+        Assert.That(call.Operands.Count, Is.EqualTo(4));
+        Assert.That(call.Operands[1], Is.EqualTo(R("r0")));
+        Assert.That(call.Operands[2], Is.TypeOf<UnrecoveredCallArgument>());
+        Assert.That(((UnrecoveredCallArgument)call.Operands[2]).ExpectedType, Is.SameAs(decimalType));
+        Assert.That(call.Operands[3], Is.TypeOf<StackOffset>());
+        Assert.That(((StackOffset)call.Operands[3]).Offset, Is.EqualTo(4));
+        Assert.That(call.Operands.Skip(1).OfType<UnrecoveredCallArgument>(), Has.Count.EqualTo(1));
+    }
+
+    [Test]
     public void InstanceReceiverConsumesFirstCoreArgumentRegisterBeforeSpilling()
     {
         var app = CreateAppContext();
