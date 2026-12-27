@@ -342,6 +342,14 @@ public class ArmV7StackArgumentRecoveryTests
                 ("y", 4, "System.Single"),
                 ("z", 8, "System.Single")
             }));
+
+        var instructions = app.InstructionSet.GetIsilFromMethod(target);
+        var pack = instructions.Single(instruction => instruction.OpCode == OpCode.PackFloatAggregate);
+        Assert.That(pack.Operands[0], Is.EqualTo(operands[0]));
+        Assert.That(pack.Operands[1], Is.SameAs(vector3));
+        Assert.That(pack.Operands.Skip(2).ToArray(), Is.EqualTo(new IOperand[] { R("r0"), R("r1"), R("r2") }));
+        Assert.That(instructions.Any(instruction => instruction.Operands.Any(operand => operand is MemoryOperand)),
+            Is.False, "Register-passed structs must not be read through a fabricated pointer.");
     }
 
     [Test]
