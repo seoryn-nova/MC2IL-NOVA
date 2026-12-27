@@ -311,8 +311,11 @@ public static class LocalVariables
 
             changed = false;
             changed |= MetadataResolver.ResolveCallsViaMethodInfo(method, instructions);
+            method.TraceFfnovaCallTargets($"TYPE_FIXPOINT_{loopCount}_METHODINFO", focusedOnly: true);
             changed |= MetadataResolver.ResolveAmbiguousCalls(method, instructions);
+            method.TraceFfnovaCallTargets($"TYPE_FIXPOINT_{loopCount}_AMBIGUOUS", focusedOnly: true);
             changed |= MetadataResolver.ResolveVirtualCalls(method, instructions);
+            method.TraceFfnovaCallTargets($"TYPE_FIXPOINT_{loopCount}_VIRTUAL", focusedOnly: true);
             changed |= PropagateFromCallResults(method, instructions);
             changed |= MetadataResolver.ResolveFieldOffsets(method, instructions);
             changed |= RefineAbsoluteMemoryPlaceholderTypes(instructions);
