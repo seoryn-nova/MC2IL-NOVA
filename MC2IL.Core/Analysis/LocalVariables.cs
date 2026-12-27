@@ -152,8 +152,11 @@ public static class LocalVariables
             // MethodInfo* is an ABI-only trailing argument, not a managed parameter.
             // If an earlier unsupported aggregate made the remaining AAPCS layout
             // unknowable, ResolveParameters emits UnrecoveredCallArgument for it too.
-            // Preserve the diagnostic instead of aborting the entire method recovery.
-            if (method.ParameterOperands[methodInfoIndex] is Register methodInfoOperand)
+            // Guard the index as well: malformed or partially rebuilt signatures must
+            // never abort recovery of the rest of the assembly.
+            if (methodInfoIndex >= 0
+                && methodInfoIndex < method.ParameterOperands.Count
+                && method.ParameterOperands[methodInfoIndex] is Register methodInfoOperand)
             {
                 var methodInfoLocal = method.Locals.FirstOrDefault(l => l.Register.Number == methodInfoOperand.Number && l.Register.Version == -1);
 
@@ -166,7 +169,10 @@ public static class LocalVariables
             }
             else
             {
-                method.AddWarning($"Trailing MethodInfo* argument could not be reconstructed as a register (operand: {method.ParameterOperands[methodInfoIndex]})");
+                var trailingOperand = methodInfoIndex >= 0 && methodInfoIndex < method.ParameterOperands.Count
+                    ? method.ParameterOperands[methodInfoIndex].ToString()
+                    : "missing/out-of-range";
+                method.AddWarning($"Trailing MethodInfo* argument could not be reconstructed as a register (operand: {trailingOperand})");
             }
         }
 
