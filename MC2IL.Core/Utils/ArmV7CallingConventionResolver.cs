@@ -48,13 +48,13 @@ internal sealed class ArmV7CallingConventionResolver : BaseCallingConventionReso
 
     internal IOperand[] ResolveForManagedEntry(
         MethodAnalysisContext ctx,
-        Action<Register, FieldAnalysisContext[], IOperand[]>? bindAggregateLanes = null,
+        Action<Register, TypeAnalysisContext, FieldAnalysisContext[], IOperand[]>? bindAggregateLanes = null,
         Action<Register, TypeAnalysisContext, IOperand, IOperand>? bindPairLanes = null)
         => ResolveParameters(ctx, incoming: true,
             (type, fields, lanes, index) =>
             {
                 var argument = new Register(null, $"{Arm64CallingConventionResolver.AggregateParameterPrefix}{index}");
-                bindAggregateLanes?.Invoke(argument, fields, lanes);
+                bindAggregateLanes?.Invoke(argument, type, fields, lanes);
                 return argument;
             },
             (type, low, high, index) =>
