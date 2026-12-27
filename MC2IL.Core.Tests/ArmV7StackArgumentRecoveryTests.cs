@@ -525,8 +525,13 @@ public class ArmV7StackArgumentRecoveryTests
         target.ControlFlowGraph = new ISILControlFlowGraph(instructions);
         LocalVariables.CreateAll(target);
         LocalVariables.ResolveTypesAndFields(target);
+        var parameterLocalDiagnostics = string.Join(" | ", target.ParameterLocals.Select(local =>
+            $"{local.Name}:{local.Register.Name}:{local.Type?.FullName ?? "<null>"}"));
+        var allLocalDiagnostics = string.Join(" | ", target.Locals.Select(local =>
+            $"{local.Name}:{local.Register.Name}:{local.Type?.FullName ?? "<null>"}"));
         Assert.That(target.ParameterLocals.Any(local =>
-            local.Register.Name == "ARG_ARMV7_PAIR_0" && local.Type?.FullName == "System.Int64"), Is.True);
+            local.Register.Name == "ARG_ARMV7_PAIR_0" && local.Type?.FullName == "System.Int64"),
+            Is.True, $"Parameter locals: [{parameterLocalDiagnostics}]; all locals: [{allLocalDiagnostics}]");
     }
 
     [Test]
