@@ -524,6 +524,7 @@ public class ArmV7StackArgumentRecoveryTests
         target.ParameterOperands = operands;
         target.ControlFlowGraph = new ISILControlFlowGraph(instructions);
         LocalVariables.CreateAll(target);
+        LocalVariables.ResolveTypesAndFields(target);
         Assert.That(target.ParameterLocals.Any(local =>
             local.Register.Name == "ARG_ARMV7_PAIR_0" && local.Type == types.SystemInt64Type), Is.True);
     }
