@@ -872,7 +872,7 @@ internal static class Program
                     DisplayFullName = type.FullName,
                     RootFullName = metadataRootFullName,
                     Assembly = type.DeclaringAssembly.Name,
-                    MetadataToken = type.Definition!.token
+                    MetadataToken = type.Definition!.Token
                 };
                 Console.WriteLine("TYPE_DIAGNOSTIC_JSON: " + System.Text.Json.JsonSerializer.Serialize(diagnostic));
             }
