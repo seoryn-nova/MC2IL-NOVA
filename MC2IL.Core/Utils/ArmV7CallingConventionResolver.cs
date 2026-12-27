@@ -14,6 +14,10 @@ internal sealed class ArmV7CallingConventionResolver : BaseCallingConventionReso
         TypeAnalysisContext Type,
         FieldAnalysisContext[] Fields,
         IOperand[] Lanes) : IOperand;
+    private sealed record PairCallArgument(
+        TypeAnalysisContext Type,
+        IOperand Low,
+        IOperand High) : IOperand;
 
     public override Register ReturnRegister(MethodAnalysisContext ctx) => new(null, "r0");
     public override Register? HiddenReturnBufferRegister(MethodAnalysisContext ctx)
@@ -44,13 +48,21 @@ internal sealed class ArmV7CallingConventionResolver : BaseCallingConventionReso
 
     internal IOperand[] ResolveForManagedEntry(
         MethodAnalysisContext ctx,
-        Action<Register, FieldAnalysisContext[], IOperand[]>? bindAggregateLanes = null)
-        => ResolveParameters(ctx, incoming: true, (type, fields, lanes, index) =>
-        {
-            var argument = new Register(null, $"{Arm64CallingConventionResolver.AggregateParameterPrefix}{index}");
-            bindAggregateLanes?.Invoke(argument, fields, lanes);
-            return argument;
-        });
+        Action<Register, FieldAnalysisContext[], IOperand[]>? bindAggregateLanes = null,
+        Action<Register, TypeAnalysisContext, IOperand, IOperand>? bindPairLanes = null)
+        => ResolveParameters(ctx, incoming: true,
+            (type, fields, lanes, index) =>
+            {
+                var argument = new Register(null, $"{Arm64CallingConventionResolver.AggregateParameterPrefix}{index}");
+                bindAggregateLanes?.Invoke(argument, fields, lanes);
+                return argument;
+            },
+            (type, low, high, index) =>
+            {
+                var argument = new Register(null, $"ARG_ARMV7_PAIR_{index}");
+                bindPairLanes?.Invoke(argument, type, low, high);
+                return argument;
+            });
 
     // The caller-aware path is used both before StackAnalyzer (known direct calls)
     // and after SSA (calls resolved through MethodInfo or virtual dispatch).
@@ -70,8 +82,8 @@ internal sealed class ArmV7CallingConventionResolver : BaseCallingConventionReso
 
         var raw = call.Operands.ToArray();
         var packs = new List<Instruction>();
-        var arguments = ResolveParameters(resolved, incoming: false, (type, fields, lanes, index) =>
-            new AggregateCallArgument(type, fields, lanes));
+        var arguments = ResolveParameters(resolved, incoming: false,
+            (type, fields, lanes, index) => new AggregateCallArgument(type, fields, lanes));
 
         var managedArgumentCount = (resolved.IsStatic ? 0 : 1) + resolved.Parameters.Count;
         if (arguments.Length != managedArgumentCount + 1)
@@ -127,6 +139,35 @@ internal sealed class ArmV7CallingConventionResolver : BaseCallingConventionReso
                     var pack = new Instruction(-1, OpCode.PackFloatAggregate, result, aggregate.Type);
                     pack.AddOperands(mappedLanes);
                     packs.Add(pack);
+                    operands.Add(result);
+                    break;
+                }
+                case PairCallArgument pair:
+                {
+                    if (!MapPairLane(pair.Low, pair.Type, out var low)
+                        || !MapPairLane(pair.High, pair.Type, out var high))
+                    {
+                        caller.AddWarning(
+                            $"ARMv7 64-bit call argument {i} ({pair.Type.FullName}) could not be reconstructed from both AAPCS lanes.");
+                        operands.Add(new UnrecoveredCallArgument(pair.Type));
+                        break;
+                    }
+
+                    var resultName = $"TEMP_ARMV7_PAIR_{call.Index}_{i}";
+                    IOperand result;
+                    if (beforeStackAnalysis)
+                    {
+                        result = new Register(null, resultName);
+                    }
+                    else
+                    {
+                        var local = new LocalVariable($"callPair_{call.Index}_{i}",
+                            new Register(null, resultName), pair.Type);
+                        caller.Locals.Add(local);
+                        result = local;
+                    }
+
+                    packs.Add(new Instruction(-1, OpCode.PackInt64, result, pair.Type, low, high));
                     operands.Add(result);
                     break;
                 }
@@ -194,6 +235,38 @@ internal sealed class ArmV7CallingConventionResolver : BaseCallingConventionReso
             block.Instructions.InsertRange(block.Instructions.IndexOf(call), packs);
         }
 
+        bool MapPairLane(IOperand location, TypeAnalysisContext pairType, out IOperand mapped)
+        {
+            if (location is Register register)
+            {
+                var registerIndex = Array.IndexOf(CoreRegisters, register.Name);
+                if (registerIndex >= 0)
+                {
+                    mapped = raw[argBase + registerIndex];
+                    return true;
+                }
+            }
+            else if (location is StackOffset stackOffset)
+            {
+                if (beforeStackAnalysis)
+                {
+                    mapped = stackOffset;
+                    return true;
+                }
+
+                if (call.CapturedStackArgumentOperandIndices.TryGetValue(stackOffset.Offset, out var operandIndex)
+                    && operandIndex >= 0 && operandIndex < raw.Length
+                    && IsDefinitelyInitialized(raw[operandIndex], caller, []))
+                {
+                    mapped = raw[operandIndex];
+                    return true;
+                }
+            }
+
+            mapped = new UnrecoveredCallArgument(pairType);
+            return false;
+        }
+
         bool MapAggregateLane(IOperand location, TypeAnalysisContext laneType, out IOperand mapped)
         {
             if (location is Register register)
@@ -235,12 +308,14 @@ internal sealed class ArmV7CallingConventionResolver : BaseCallingConventionReso
     private static IOperand[] ResolveParameters(
         MethodAnalysisContext ctx,
         bool incoming,
-        Func<TypeAnalysisContext, FieldAnalysisContext[], IOperand[], int, IOperand>? bindAggregate)
+        Func<TypeAnalysisContext, FieldAnalysisContext[], IOperand[], int, IOperand>? bindAggregate,
+        Func<TypeAnalysisContext, IOperand, IOperand, int, IOperand>? bindPair = null)
     {
         var result = new List<IOperand>();
         var nextCoreSlot = ctx.AppContext.InstructionSet.CallingConventionResolver?.HiddenReturnBufferRegister(ctx) != null ? 1 : 0;
         var stackOffset = 0;
         var aggregateIndex = 0;
+        var pairIndex = 0;
         var abiLayoutUnknown = false;
 
         if (!ctx.IsStatic)
@@ -307,23 +382,33 @@ internal sealed class ArmV7CallingConventionResolver : BaseCallingConventionReso
             if (paired)
             {
                 nextCoreSlot = Align(nextCoreSlot, 2);
+                IOperand low;
+                IOperand high;
                 if (nextCoreSlot <= CoreRegisters.Length - 2)
                 {
-                    // The pair consumes both registers, but until paired scalar extraction is
-                    // implemented do not model its low word as the complete managed value.
-                    ctx.AddWarning(
-                        $"ARMv7 {type!.FullName} argument occupies two core registers and is not reconstructed.");
-                    result.Add(new UnrecoveredCallArgument(type));
+                    low = new Register(null, CoreRegisters[nextCoreSlot]);
+                    high = new Register(null, CoreRegisters[nextCoreSlot + 1]);
                     nextCoreSlot += 2;
-                    return;
+                }
+                else
+                {
+                    nextCoreSlot = CoreRegisters.Length;
+                    stackOffset = Align(stackOffset, 8);
+                    low = incoming
+                        ? new Register(null, StackSlotName(stackOffset))
+                        : new StackOffset(stackOffset);
+                    high = incoming
+                        ? new Register(null, StackSlotName(stackOffset + 4))
+                        : new StackOffset(stackOffset + 4);
+                    stackOffset += 8;
                 }
 
-                nextCoreSlot = CoreRegisters.Length;
-                stackOffset = Align(stackOffset, 8);
-                ctx.AddWarning(
-                    $"ARMv7 {type!.FullName} argument occupies an aligned stack pair and is not reconstructed.");
-                result.Add(new UnrecoveredCallArgument(type));
-                stackOffset += 8;
+                var pair = bindPair?.Invoke(type!, low, high, pairIndex)
+                    ?? (incoming
+                        ? new Register(null, $"ARG_ARMV7_PAIR_{pairIndex}")
+                        : new PairCallArgument(type!, low, high));
+                result.Add(pair);
+                pairIndex++;
                 return;
             }
 
