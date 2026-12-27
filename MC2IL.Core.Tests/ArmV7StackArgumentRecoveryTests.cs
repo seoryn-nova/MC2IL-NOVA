@@ -70,6 +70,44 @@ public class ArmV7StackArgumentRecoveryTests
     }
 
     [Test]
+    public void MethodInfoSharedCallResolutionRejectsIncompatibleInstanceReceiver()
+    {
+        var app = CreateAppContext();
+        var types = app.SystemTypes;
+        var dictionaryLike = new InjectedTypeAnalysisContext(
+            types.SystemObjectType.DeclaringAssembly,
+            "Tests", "DictionaryLike", types.SystemObjectType,
+            TypeAttributes.Public);
+        var representedMethod = dictionaryLike.InjectMethodContext(
+            "TryGetValue", types.SystemBooleanType, MethodAttributes.Public,
+            types.SystemUInt32Type, types.SystemUInt32Type);
+        var methodInfo = new RuntimeMethodInfoAnalysisContext(representedMethod, dictionaryLike.DeclaringAssembly);
+
+        var caller = new InjectedMethodAnalysisContext(
+            types.SystemObjectType, "Caller", types.SystemVoidType,
+            MethodAttributes.Public | MethodAttributes.Static, []);
+        var receiver = new LocalVariable("receiver", R("r0"), types.SystemObjectType);
+        var result = new LocalVariable("result", R("ret"), types.SystemBooleanType);
+        var methodInfoLocal = new LocalVariable("methodInfo", R("r3"), methodInfo);
+        var call = new Instruction(1, OpCode.Call, new Immediate(0x2000),
+            result, receiver, new Immediate(1), new Immediate(0), methodInfoLocal);
+        caller.ControlFlowGraph = new ISILControlFlowGraph([
+            new Instruction(0, OpCode.Move, methodInfoLocal, methodInfo),
+            call,
+            new Instruction(2, OpCode.Return)
+        ]);
+
+        var changed = MetadataResolver.ResolveCallsViaMethodInfo(caller, caller.ControlFlowGraph.Instructions);
+
+        Assert.That(changed, Is.False);
+        Assert.That(call.Operands[0], Is.TypeOf<Immediate>(),
+            "An unrelated MethodInfo in the ABI slot must not relabel a call whose receiver is System.Object.");
+        Assert.That(((Immediate)call.Operands[0]).UnsignedValue, Is.EqualTo(0x2000UL));
+        Assert.That(caller.AnalysisWarnings.Any(warning =>
+            warning.Contains("CALL_METHODINFO_REJECTED_RECEIVER", StringComparison.Ordinal)), Is.True);
+    }
+
+    [Test]
     public void UnrecoveredTrailingMethodInfoDoesNotCrashParameterLocalCreation()
     {
         var app = CreateAppContext();
