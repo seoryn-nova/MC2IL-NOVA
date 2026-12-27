@@ -1224,6 +1224,16 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
                     return new MemoryOperand(addend: unchecked(absolute + (uint)memory.Displacement));
                 if (_constants.TryGetValue(indexName, out var index))
                     return new MemoryOperand(addend: unchecked(absolute + index * (uint)scale + (uint)memory.Displacement));
+
+                // A PC-relative address with a runtime register index is a valid
+                // effective address. Preserve the statically known PC+displacement
+                // and retain the runtime index instead of rejecting the instruction.
+                // This pattern is emitted by the ARMv7 IL2CPP metadata/GOT accessors
+                // in Free Fire 1.62.2 (for example: ldr r0, [pc, r0]).
+                return new MemoryOperand(
+                    indexRegister: Reg(indexName),
+                    addend: unchecked(absolute + (uint)memory.Displacement),
+                    scale: scale);
             }
             if (baseName == "sp" && indexName == null) return new StackOffset(memory.Displacement);
             return baseName is null or "pc" or "invalid" ? null
