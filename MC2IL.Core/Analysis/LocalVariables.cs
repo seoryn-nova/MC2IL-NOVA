@@ -285,6 +285,7 @@ public static class LocalVariables
         SeedRuntimeClassTypes(method, instructions);
         SeedNewobjResults(method, instructions);
         SeedFloatAggregateTypes(instructions, method.AppContext.Binary.PointerSizeBytes);
+        SeedInt64PairTypes(instructions);
         SeedMethodInfoTypes(method, instructions);
         SeedComparisonResults(method, instructions);
         SeedLiteralTypes(method, instructions);
@@ -464,6 +465,18 @@ public static class LocalVariables
             for (var i = 0; i < fields.Length; i++)
                 if (instruction.Operands[i + 2] is LocalVariable lane)
                     lane.Type ??= fields[i].FieldType;
+        }
+    }
+
+    private static void SeedInt64PairTypes(List<Instruction> instructions)
+    {
+        foreach (var instruction in instructions)
+        {
+            if (instruction is not { OpCode: OpCode.PackInt64,
+                    Operands: [LocalVariable destination, TypeAnalysisContext type, ..] })
+                continue;
+
+            destination.Type = type;
         }
     }
 
