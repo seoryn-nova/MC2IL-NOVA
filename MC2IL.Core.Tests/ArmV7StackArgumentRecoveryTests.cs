@@ -23,6 +23,20 @@ public class ArmV7StackArgumentRecoveryTests
 
     private static Register R(string name) => new(null, name);
 
+    private static string DescribeVector3(TypeAnalysisContext type)
+    {
+        var pointerSize = type.AppContext.Binary.PointerSizeBytes;
+        var fields = type.Fields.Where(field => !field.IsStatic).OrderBy(field => field.Offset).ToArray();
+        var fieldSummary = string.Join("; ", fields.Select(field =>
+            $"{field.Name}@{field.Offset}:{field.FieldType.FullName}"));
+        var boxed = type.Definition?.RawSizes.instance_size;
+        var native = type.Definition?.RawSizes.native_size;
+        return $"Vector3 metadata: name={type.FullName}; valueType={type.IsValueType}; enum={type.IsEnumType}; "
+            + $"metadataDefinition={type.Definition != null}; pointerSize={pointerSize}; "
+            + $"boxedInstanceSize={boxed}; nativeSize={native}; unboxedSize={TypeSizes.UnboxedSize(type, pointerSize)}; "
+            + $"fieldCount={fields.Length}; fields=[{fieldSummary}]";
+    }
+
     private static void AssertSameSsaValue(IOperand actual, IOperand expected)
     {
         Assert.That(actual, Is.TypeOf<LocalVariable>());
@@ -185,7 +199,7 @@ public class ArmV7StackArgumentRecoveryTests
             .TakeWhile(instruction => instruction != call)
             .Where(instruction => instruction.OpCode == OpCode.PackFloatAggregate)
             .ToArray();
-        Assert.That(packs, Has.Length.EqualTo(2));
+        Assert.That(packs, Has.Length.EqualTo(2), DescribeVector3(vector3!));
         Assert.That(packs[0].Operands[1], Is.SameAs(vector3));
         Assert.That(packs[0].Operands.Skip(2).ToArray(), Is.EqualTo(new IOperand[] { R("r0"), R("r1"), R("r2") }));
         Assert.That(packs[1].Operands.Skip(2).ToArray(), Is.EqualTo(new IOperand[]
@@ -263,7 +277,7 @@ public class ArmV7StackArgumentRecoveryTests
             .TakeWhile(instruction => instruction != call)
             .Where(instruction => instruction.OpCode == OpCode.PackFloatAggregate)
             .ToArray();
-        Assert.That(packs, Has.Length.EqualTo(2));
+        Assert.That(packs, Has.Length.EqualTo(2), DescribeVector3(vector3!));
         Assert.That(packs[0].Operands.Skip(2).All(operand => operand is LocalVariable), Is.True);
         Assert.That(packs[1].Operands.Skip(2).All(operand => operand is LocalVariable), Is.True);
         Assert.That(call.Operands.Count, Is.EqualTo(3)); // two managed Vector3 values; native MethodInfo is omitted
@@ -293,7 +307,7 @@ public class ArmV7StackArgumentRecoveryTests
 
         var operands = app.InstructionSet.GetParameterOperandsFromMethod(target);
         Assert.That(operands, Has.Count.EqualTo(2));
-        Assert.That(operands[0], Is.TypeOf<Register>());
+        Assert.That(operands[0], Is.TypeOf<Register>(), DescribeVector3(vector3!));
         Assert.That(((Register)operands[0]).Name,
             Is.EqualTo("ARG_FLOAT_AGGREGATE0"));
         Assert.That(operands[1], Is.EqualTo(R("r3"))); // hidden MethodInfo*
