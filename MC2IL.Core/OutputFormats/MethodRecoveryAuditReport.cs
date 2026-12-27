@@ -370,6 +370,11 @@ public static class MethodRecoveryAuditReport
             writer.WriteNumber("RawMachineCodeBytes", entry.RawMachineCodeBytes);
             writer.WriteNumber("IsilInstructionCount", entry.IsilInstructionCount);
             writer.WriteNumber("NotImplementedInstructionCount", entry.NotImplementedInstructionCount);
+            writer.WritePropertyName("UnsupportedInstructionSamples");
+            writer.WriteStartArray();
+            foreach (var sample in entry.UnsupportedInstructionSamples)
+                writer.WriteStringValue(sample);
+            writer.WriteEndArray();
             writer.WriteNumber("CilInstructionCount", entry.FinalCilInstructionCount);
             writer.WriteNumber("CilInstructionCountBeforePostProcessing", entry.CilInstructionCount);
             writer.WriteString("Detail", entry.Detail);
