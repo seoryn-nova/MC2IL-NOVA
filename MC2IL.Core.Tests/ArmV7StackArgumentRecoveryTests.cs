@@ -205,6 +205,73 @@ public class ArmV7StackArgumentRecoveryTests
     }
 
     [Test]
+    public void LateResolvedVector3CallReconstructsStackAggregateAfterSsa()
+    {
+        var app = CreateAppContext();
+        var vector3 = app.AllTypes.SingleOrDefault(type => type.FullName == "UnityEngine.Vector3");
+        Assert.That(vector3, Is.Not.Null, "Simple2019Game fixture must include UnityEngine.Vector3 metadata.");
+
+        var target = new InjectedMethodAnalysisContext(
+            app.SystemTypes.SystemObjectType,
+            "Vector3Pair",
+            app.SystemTypes.SystemVoidType,
+            MethodAttributes.Public | MethodAttributes.Static,
+            [vector3!, vector3!]);
+        var otherCandidate = new InjectedMethodAnalysisContext(
+            app.SystemTypes.SystemObjectType,
+            "OtherSharedBodyCandidate",
+            app.SystemTypes.SystemVoidType,
+            MethodAttributes.Public | MethodAttributes.Static,
+            [app.SystemTypes.SystemInt32Type]);
+        app.MethodsByAddress[0x2000] = [target, otherCandidate];
+
+        var caller = new InjectedMethodAnalysisContext(
+            app.SystemTypes.SystemObjectType, "Caller", app.SystemTypes.SystemVoidType,
+            MethodAttributes.Public | MethodAttributes.Static, []);
+        var stores = new[]
+        {
+            new Instruction(1, OpCode.Move, new StackOffset(0), R("r4")),
+            new Instruction(2, OpCode.Move, new StackOffset(4), R("r5")),
+            new Instruction(3, OpCode.Move, new StackOffset(8), R("r6"))
+        };
+        var call = new Instruction(4, OpCode.CallVoid, new Immediate(0x2000),
+            R("r0"), R("r1"), R("r2"), R("r3"));
+        caller.ControlFlowGraph = new ISILControlFlowGraph([
+            new Instruction(0, OpCode.ShiftStack, new Immediate(-12)),
+            .. stores,
+            call,
+            new Instruction(5, OpCode.ShiftStack, new Immediate(12)),
+            new Instruction(6, OpCode.Return)
+        ]);
+
+        // A shared address is ambiguous before stack analysis, so preserve the raw register
+        // bank and capture the three outgoing stack lanes at their call-site values.
+        MetadataResolver.ResolveDirectCallsBeforeStackAnalysis(caller);
+        Assert.That(call.Operands[0], Is.TypeOf<Immediate>());
+        StackAnalyzer.Analyze(caller);
+        Assert.That(call.CapturedStackArgumentOperandIndices.Keys.OrderBy(value => value),
+            Is.EqualTo(new[] { 0, 4, 8 }));
+        caller.DominatorInfo = new DominatorInfo(caller.ControlFlowGraph!);
+        SsaForm.Build(caller);
+        LocalVariables.CreateAll(caller);
+
+        call.SetOperand(0, target);
+        app.InstructionSet.CallingConventionResolver!.RemapRawArguments(call, target, caller);
+
+        var packs = caller.ControlFlowGraph!.Instructions
+            .TakeWhile(instruction => instruction != call)
+            .Where(instruction => instruction.OpCode == OpCode.PackFloatAggregate)
+            .ToArray();
+        Assert.That(packs, Has.Length.EqualTo(2));
+        Assert.That(packs[0].Operands.Skip(2).All(operand => operand is LocalVariable), Is.True);
+        Assert.That(packs[1].Operands.Skip(2).All(operand => operand is LocalVariable), Is.True);
+        Assert.That(call.Operands.Count, Is.EqualTo(3)); // two managed Vector3 values; native MethodInfo is omitted
+        Assert.That(call.Operands.Skip(1).All(operand => operand is LocalVariable), Is.True);
+        Assert.That(call.Operands.Any(operand => operand is UnrecoveredCallArgument), Is.False);
+        Assert.That(call.CapturedStackArgumentOperandIndices, Is.Empty);
+    }
+
+    [Test]
     public void IncomingVector3ArgumentIsRepresentedByAParameterAggregateAndThreeCoreLanes()
     {
         var app = CreateAppContext();
