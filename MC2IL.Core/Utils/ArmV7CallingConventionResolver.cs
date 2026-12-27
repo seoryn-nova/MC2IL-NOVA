@@ -293,6 +293,14 @@ internal sealed class ArmV7CallingConventionResolver : BaseCallingConventionReso
 
             var bytes = ArgumentSizeBytes(type);
             var paired = type?.FullName is "System.Double" or "System.Int64" or "System.UInt64";
+            if (type is { IsValueType: true, IsEnumType: false }
+                && bytes > 4 && !paired)
+            {
+                ctx.AddWarning(
+                    $"ARMv7 aggregate parameter {type.FullName} is not a supported contiguous float-field aggregate; its native argument is not reconstructed.");
+                result.Add(new UnrecoveredCallArgument(type));
+                return;
+            }
             var slots = Math.Max(1, (bytes + 3) / 4);
             if (paired)
                 nextCoreSlot = Align(nextCoreSlot, 2);
