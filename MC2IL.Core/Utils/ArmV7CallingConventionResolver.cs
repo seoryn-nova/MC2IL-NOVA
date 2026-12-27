@@ -358,7 +358,10 @@ internal sealed class ArmV7CallingConventionResolver : BaseCallingConventionReso
 
     private static FieldAnalysisContext[]? GetFloatAggregateFields(TypeAnalysisContext type)
     {
-        var fields = Arm64CallingConventionResolver.GetFloatAggregateFields(type, pointerSize: 4);
+        // The metadata fixture may be 32- or 64-bit. Use the metadata's own object-header
+        // size to measure the unboxed struct; AAPCS slot width remains fixed at 32 bits below.
+        var pointerSize = type.AppContext.Binary.PointerSizeBytes;
+        var fields = Arm64CallingConventionResolver.GetFloatAggregateFields(type, pointerSize);
         if (fields == null || fields.Any(field => field.FieldType.FullName != "System.Single"))
             return null;
         return fields;
@@ -403,7 +406,7 @@ internal sealed class ArmV7CallingConventionResolver : BaseCallingConventionReso
         if (!type.IsValueType)
             return 4;
 
-        var size = TypeSizes.UnboxedSize(type, 4);
+        var size = TypeSizes.UnboxedSize(type, type.AppContext.Binary.PointerSizeBytes);
         return size is > 0 and <= int.MaxValue ? (int)size : 0;
     }
 
