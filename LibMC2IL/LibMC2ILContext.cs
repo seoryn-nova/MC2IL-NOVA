@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using LibMC2IL.BinaryStructures;
@@ -21,6 +22,21 @@ public sealed class LibMC2ILContext
     public Dictionary<ulong, List<Il2CppMethodDefinition>> MethodsByPtr { get; } = new();
 
     public LibMC2ILReflectionCache ReflectionCache { get; } = new();
+
+    // Keep repeated fallback diagnostics from flooding long game-model builds.
+    // These sets are scoped to this input context and do not alter type resolution.
+    private readonly ConcurrentDictionary<Il2CppTypeEnum, byte> _missingPrimitiveTypeWarnings = new();
+    private readonly ConcurrentDictionary<ulong, byte> _functionPointerWarnings = new();
+    private readonly ConcurrentDictionary<(Il2CppTypeEnum Type, ulong Datapoint), byte> _recursiveTypeWarnings = new();
+
+    internal bool TryMarkMissingPrimitiveTypeWarning(Il2CppTypeEnum type)
+        => _missingPrimitiveTypeWarnings.TryAdd(type, 0);
+
+    internal bool TryMarkFunctionPointerWarning(ulong datapoint)
+        => _functionPointerWarnings.TryAdd(datapoint, 0);
+
+    internal bool TryMarkRecursiveTypeWarning((Il2CppTypeEnum Type, ulong Datapoint) key)
+        => _recursiveTypeWarnings.TryAdd(key, 0);
 
     // Global mapper state
     internal List<MetadataUsage> TypeRefs = [];
