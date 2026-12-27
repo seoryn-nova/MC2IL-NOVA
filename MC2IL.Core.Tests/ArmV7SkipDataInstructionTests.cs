@@ -63,7 +63,9 @@ public class ArmV7SkipDataInstructionTests
         var unsupportedDiagnostics = lifted
             .Where(instruction => instruction.OpCode == OpCode.NotImplemented
                 && instruction.Operands.FirstOrDefault() is StringLiteral literal
-                && literal.Value.Contains("ARMv7[ARM_INS_INVALID]", StringComparison.Ordinal))
+                && literal.Value.StartsWith("ARMv7[", StringComparison.Ordinal)
+                && literal.Value.Contains("bytes=", StringComparison.Ordinal)
+                && literal.Value.Contains("address=0x", StringComparison.Ordinal))
             .Select(instruction => (StringLiteral)instruction.Operands[0])
             .ToList();
 
