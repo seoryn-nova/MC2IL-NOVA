@@ -2726,12 +2726,20 @@ public static class IlGenerator
             && FindConstructorOnSuccessorPath(graph, newobj, allocatedType) is { } pathConstructor)
             return pathConstructor;
 
-        // The allocation and the constructor call routinely end up in different blocks
+        // The allocation and the constructor call routinely end up in different blocks.
+        // SSA can also insert one or more Move/Phi aliases between them, and value-type
+        // receivers can be wrapped in AddressOf. Match only when the receiver is proven
+        // to originate from this exact allocation on every incoming Phi edge.
         var instructions = graph.Instructions;
         var index = instructions.IndexOf(newobj);
 
-        if (index < 0)
+        if (index < 0 || newObject is not LocalVariable allocatedLocal)
             return null;
+
+        var definitions = new Dictionary<LocalVariable, Instruction>();
+        foreach (var candidate in instructions)
+            if (candidate.Destination is LocalVariable destination)
+                definitions[destination] = candidate;
 
         for (var i = index + 1; i < instructions.Count; i++)
         {
@@ -2742,11 +2750,42 @@ public static class IlGenerator
 
             var receiver = ConstructorReceiverIndex(candidate);
 
-            if (candidate.Operands.Count > receiver && ReferenceEquals(candidate.Operands[receiver], newObject))
+            if (candidate.Operands.Count > receiver
+                && IsAllocationAlias(candidate.Operands[receiver], allocatedLocal, definitions, []))
                 return candidate;
         }
 
         return null;
+
+        static bool IsAllocationAlias(
+            IOperand operand,
+            LocalVariable allocation,
+            Dictionary<LocalVariable, Instruction> definitions,
+            HashSet<LocalVariable> visited)
+        {
+            if (ReferenceEquals(operand, allocation))
+                return true;
+
+            if (operand is AddressOf { Target: var addressed })
+                return IsAllocationAlias(addressed, allocation, definitions, visited);
+
+            if (operand is not LocalVariable local || !visited.Add(local)
+                || !definitions.TryGetValue(local, out var definition))
+                return false;
+
+            if (definition.OpCode == OpCode.Move && definition.Operands.Count > 1)
+                return IsAllocationAlias(definition.Operands[1], allocation, definitions, visited);
+
+            if (definition.OpCode == OpCode.Phi && definition.Operands.Count > 1)
+            {
+                // A Phi is a safe alias only when every incoming value is the same
+                // allocation. A null or unrelated path must never be fused into newobj.
+                return definition.Operands.Skip(1)
+                    .All(source => IsAllocationAlias(source, allocation, definitions, new HashSet<LocalVariable>(visited)));
+            }
+
+            return false;
+        }
     }
 
     private static Instruction? FindConstructorOnSuccessorPath(ISILControlFlowGraph graph, Instruction allocation,
