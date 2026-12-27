@@ -852,6 +852,7 @@ internal static class Program
 
             var types = MC2ILApi.CurrentAppContext.AllTypes
                 .Where(type => type.Definition is not null
+                    && !string.Equals(type.Definition.FullName, "<Module>", StringComparison.Ordinal)
                     && (selectedAssemblies == null || selectedAssemblies.Contains(type.DeclaringAssembly)))
                 .OrderBy(type => type.Definition!.FullName, StringComparer.Ordinal)
                 .ToList();
