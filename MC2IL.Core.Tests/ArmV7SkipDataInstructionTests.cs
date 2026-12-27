@@ -60,22 +60,22 @@ public class ArmV7SkipDataInstructionTests
         var lifted = new ArmV7InstructionSet.Lifter(method, body).Lift();
 
         var skippedRecords = body.Where(instruction => instruction.IsSkippedData).ToList();
+        var skippedFingerprints = skippedRecords
+            .Select(instruction => $"bytes={Convert.ToHexString(instruction.Bytes)}; address=0x{instruction.Address:X}")
+            .ToHashSet(StringComparer.Ordinal);
         var unsupportedDiagnostics = lifted
             .Where(instruction => instruction.OpCode == OpCode.NotImplemented
-                && instruction.Operands.FirstOrDefault() is StringLiteral literal
-                && literal.Value.StartsWith("ARMv7[", StringComparison.Ordinal)
-                && literal.Value.Contains("bytes=", StringComparison.Ordinal)
-                && literal.Value.Contains("address=0x", StringComparison.Ordinal))
+                && instruction.Operands.FirstOrDefault() is StringLiteral)
             .Select(instruction => (StringLiteral)instruction.Operands[0])
+            .Where(diagnostic => skippedFingerprints.Any(fingerprint =>
+                diagnostic.Value.Contains(fingerprint, StringComparison.Ordinal)))
             .ToList();
 
         Assert.That(unsupportedDiagnostics, Has.Count.EqualTo(skippedRecords.Count),
-            "Every Capstone skip-data record must become one explicit diagnostic instruction; do not assume there is only one embedded data region.");
+            "Every Capstone skip-data record must become one explicit diagnostic instruction, tied to its exact bytes and native address.");
 
-        foreach (var diagnostic in unsupportedDiagnostics)
-        {
-            Assert.That(diagnostic.Value, Does.Contain("bytes="));
-            Assert.That(diagnostic.Value, Does.Contain("address=0x"));
-        }
+        foreach (var fingerprint in skippedFingerprints)
+            Assert.That(unsupportedDiagnostics.Any(diagnostic => diagnostic.Value.Contains(fingerprint, StringComparison.Ordinal)), Is.True,
+                "The diagnostic must preserve the exact skipped byte sequence and native address.");
     }
 }
