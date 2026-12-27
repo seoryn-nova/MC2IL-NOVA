@@ -261,7 +261,9 @@ public static class MethodRecoveryAuditReport
         writer.WriteStartObject();
         foreach (var pair in expectedByAssembly.OrderBy(pair => pair.Key, StringComparer.Ordinal))
         {
-            var audited = auditedByAssembly.GetValueOrDefault(pair.Key);
+            var audited = auditedByAssembly.TryGetValue(pair.Key, out var assemblyAudited)
+                ? assemblyAudited
+                : 0;
             writer.WritePropertyName(pair.Key);
             writer.WriteStartObject();
             writer.WriteNumber("ExpectedMetadataMethodCount", pair.Value);
@@ -277,7 +279,9 @@ public static class MethodRecoveryAuditReport
         foreach (var pair in expectedByType.OrderBy(pair => pair.Key.Assembly, StringComparer.Ordinal)
                      .ThenBy(pair => pair.Key.Type, StringComparer.Ordinal))
         {
-            var audited = auditedByType.GetValueOrDefault(pair.Key);
+            var audited = auditedByType.TryGetValue(pair.Key, out var typeAudited)
+                ? typeAudited
+                : 0;
             writer.WriteStartObject();
             writer.WriteString("Assembly", pair.Key.Assembly);
             writer.WriteString("Type", pair.Key.Type);
