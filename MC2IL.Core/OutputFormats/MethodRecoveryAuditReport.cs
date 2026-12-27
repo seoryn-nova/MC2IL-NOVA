@@ -217,6 +217,18 @@ public static class MethodRecoveryAuditReport
         writer.WriteString("InstructionSet", context.InstructionSet.GetType().FullName);
         writer.WriteEndObject();
 
+        writer.WritePropertyName("ResolutionDiagnostics");
+        writer.WriteStartObject();
+        writer.WriteNumber("MissingPrimitiveTypeWarningCount", context.LibMC2ILContext.MissingPrimitiveTypeWarningCount);
+        writer.WriteNumber("FunctionPointerWarningCount", context.LibMC2ILContext.FunctionPointerWarningCount);
+        writer.WriteNumber("RecursiveTypeNameWarningCount", context.LibMC2ILContext.RecursiveTypeNameWarningCount);
+        writer.WritePropertyName("RecursiveTypeNameWarningKeys");
+        writer.WriteStartArray();
+        foreach (var warning in context.LibMC2ILContext.RecursiveTypeNameWarningKeys)
+            writer.WriteStringValue(warning);
+        writer.WriteEndArray();
+        writer.WriteEndObject();
+
         writer.WritePropertyName("Totals");
         writer.WriteStartObject();
         writer.WriteNumber("MethodDefinitionsExpected", expectedMethodDefinitions);
