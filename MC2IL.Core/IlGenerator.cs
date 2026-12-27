@@ -2045,7 +2045,22 @@ public static class IlGenerator
                     instructions.Add(CilOpCodes.Newarr, newArrayElement.ToTypeSignature().ToTypeDefOrRef());
                 }
                 else
+                {
+                    var arrayType = instruction.Operands.Count > 1
+                        ? instruction.Operands[1] switch
+                        {
+                            TypeAnalysisContext type => type.FullName,
+                            _ => instruction.Operands[1].ToString()
+                        }
+                        : "<missing-type>";
+                    var lengthOperand = instruction.Operands.Count > 2
+                        ? instruction.Operands[2].ToString()
+                        : "<missing-length>";
+                    context.AddWarning(
+                        $"NEWARR_RECOVERY=UNRESOLVED Method={context.FullNameWithSignature} "
+                        + $"ArrayType={arrayType} Length={lengthOperand} Index={instruction.Index}. Emitted null placeholder is not semantically valid.");
                     instructions.Add(CilOpCodes.Ldnull);
+                }
 
                 StoreToOperand(instruction.Operands[0], method, locals, writeLine);
                 break;
