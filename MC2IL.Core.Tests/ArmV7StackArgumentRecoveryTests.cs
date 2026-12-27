@@ -90,7 +90,11 @@ public class ArmV7StackArgumentRecoveryTests
         Assert.That(changed, Is.True);
         Assert.That(method.ControlFlowGraph!.Instructions[1].Operands[1], Is.TypeOf<FieldReference>());
         var field = (FieldReference)method.ControlFlowGraph.Instructions[1].Operands[1];
-        Assert.That(field.Field.Name, Is.EqualTo("y"));
+        var layout = string.Join("; ", vector3.Fields.Select(candidate =>
+            $"{candidate.Name}@{candidate.BackingData?.FieldOffset}:{candidate.FieldType.FullName}"));
+        Assert.That(field.Field.Name, Is.EqualTo("y"),
+            $"Resolved {field.Field.DeclaringType.FullName}::{field.Field.Name} at {field.Offset}; "
+            + $"owner={field.Local.Type?.FullName}; Vector3 fields=[{layout}]");
         Assert.That(field.Field.FieldType.FullName, Is.EqualTo("System.Single"));
         Assert.That(field.Offset, Is.EqualTo(4));
         Assert.That(field.Local, Is.SameAs(receiver));
