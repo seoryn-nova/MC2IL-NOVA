@@ -166,12 +166,8 @@ internal sealed class ArmV7CallingConventionResolver : BaseCallingConventionReso
             }
         }
 
-        var methodInfo = arguments[managedArgumentCount];
-        if (methodInfo is not StackOffset && methodInfo is not UnrecoveredCallArgument)
-            operands.Add(MapScalar(methodInfo, null));
-        else if (methodInfo is UnrecoveredCallArgument missingMethodInfo)
-            operands.Add(missingMethodInfo);
-
+        // MethodInfo* is a native IL2CPP ABI argument, not a managed C# method parameter.
+        // It is deliberately consumed by the native method body context and omitted from emitted CIL calls.
         call.SetOperands(operands);
         if (packs.Count != 0)
         {
