@@ -38,6 +38,18 @@ public sealed class LibMC2ILContext
     internal bool TryMarkRecursiveTypeWarning((Il2CppTypeEnum Type, ulong Datapoint) key)
         => _recursiveTypeWarnings.TryAdd(key, 0);
 
+    public int MissingPrimitiveTypeWarningCount => _missingPrimitiveTypeWarnings.Count;
+
+    public int FunctionPointerWarningCount => _functionPointerWarnings.Count;
+
+    public int RecursiveTypeNameWarningCount => _recursiveTypeWarnings.Count;
+
+    public string[] RecursiveTypeNameWarningKeys => _recursiveTypeWarnings.Keys
+        .OrderBy(key => key.Type)
+        .ThenBy(key => key.Datapoint)
+        .Select(key => key.Type + "@0x" + key.Datapoint.ToString("X"))
+        .ToArray();
+
     // Global mapper state
     internal List<MetadataUsage> TypeRefs = [];
     internal List<MetadataUsage> MethodRefs = [];
