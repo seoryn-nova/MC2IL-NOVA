@@ -173,6 +173,29 @@ public static class MethodRecoveryAuditReport
             .OrderBy(group => group.Key, StringComparer.Ordinal)
             .ToDictionary(group => group.Key, group => group.Count(), StringComparer.Ordinal);
 
+        var expectedByType = context.AllTypes
+            .Where(type => type.Definition is not null && !AsmResolverAssemblyPopulator.IsTypeContextModule(type))
+            .GroupBy(type => (Assembly: type.DeclaringAssembly.Name, Type: type.DefaultFullName))
+            .ToDictionary(
+                group => group.Key,
+                group => group.Sum(type => type.Methods.Count(method => method.Definition is not null)));
+
+        var auditedByType = metadataMethods
+            .GroupBy(entry => (Assembly: entry.Assembly, Type: entry.Type))
+            .ToDictionary(group => group.Key, group => group.Count());
+
+        var expectedByAssembly = context.AllTypes
+            .Where(type => type.Definition is not null && !AsmResolverAssemblyPopulator.IsTypeContextModule(type))
+            .GroupBy(type => type.DeclaringAssembly.Name, StringComparer.Ordinal)
+            .ToDictionary(
+                group => group.Key,
+                group => group.Sum(type => type.Methods.Count(method => method.Definition is not null)),
+                StringComparer.Ordinal);
+
+        var auditedByAssembly = metadataMethods
+            .GroupBy(entry => entry.Assembly, StringComparer.Ordinal)
+            .ToDictionary(group => group.Key, group => group.Count(), StringComparer.Ordinal);
+
         var path = Path.Combine(outputRoot, "recovery-audit.json");
         using var stream = File.Create(path);
         using var writer = new Utf8JsonWriter(stream, new JsonWriterOptions
@@ -231,6 +254,38 @@ public static class MethodRecoveryAuditReport
         foreach (var pair in statusCounts)
             writer.WriteNumber(pair.Key, pair.Value);
         writer.WriteEndObject();
+
+        writer.WritePropertyName("AssemblyCoverage");
+        writer.WriteStartObject();
+        foreach (var pair in expectedByAssembly.OrderBy(pair => pair.Key, StringComparer.Ordinal))
+        {
+            var audited = auditedByAssembly.GetValueOrDefault(pair.Key);
+            writer.WritePropertyName(pair.Key);
+            writer.WriteStartObject();
+            writer.WriteNumber("ExpectedMetadataMethodCount", pair.Value);
+            writer.WriteNumber("AuditedMetadataMethodCount", audited);
+            writer.WriteNumber("MissingMetadataMethodCount", Math.Max(0, pair.Value - audited));
+            writer.WriteNumber("UnexpectedMetadataMethodCount", Math.Max(0, audited - pair.Value));
+            writer.WriteEndObject();
+        }
+        writer.WriteEndObject();
+
+        writer.WritePropertyName("TypeCoverage");
+        writer.WriteStartArray();
+        foreach (var pair in expectedByType.OrderBy(pair => pair.Key.Assembly, StringComparer.Ordinal)
+                     .ThenBy(pair => pair.Key.Type, StringComparer.Ordinal))
+        {
+            var audited = auditedByType.GetValueOrDefault(pair.Key);
+            writer.WriteStartObject();
+            writer.WriteString("Assembly", pair.Key.Assembly);
+            writer.WriteString("Type", pair.Key.Type);
+            writer.WriteNumber("ExpectedMetadataMethodCount", pair.Value);
+            writer.WriteNumber("AuditedMetadataMethodCount", audited);
+            writer.WriteNumber("MissingMetadataMethodCount", Math.Max(0, pair.Value - audited));
+            writer.WriteNumber("UnexpectedMetadataMethodCount", Math.Max(0, audited - pair.Value));
+            writer.WriteEndObject();
+        }
+        writer.WriteEndArray();
 
         writer.WritePropertyName("Methods");
         writer.WriteStartArray();
