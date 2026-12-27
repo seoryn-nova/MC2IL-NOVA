@@ -116,17 +116,38 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
 
     private static void BindIncomingAggregateLanes(MethodAnalysisContext context, List<Instruction> instructions)
     {
-        if (context.Parameters.Count == 0)
-            return;
-
         List<Instruction>? entry = null;
-        Convention.ResolveForManagedEntry(context, (argument, fields, lanes) =>
+        var parameterOperands = Convention.ResolveForManagedEntry(context, (argument, fields, lanes) =>
         {
             entry ??= [];
             for (var i = 0; i < fields.Length; i++)
                 entry.Add(new Instruction(entry.Count, OpCode.Move, lanes[i],
                     new MemoryOperand(argument, addend: fields[i].Offset)));
         });
+
+        // ResolveParameters uses stable synthetic Register names (stack_<hex-offset>)
+        // for incoming AAPCS arguments that live on the stack. Without an entry transfer,
+        // those arguments never become locals: the body only sees an untyped StackOffset
+        // load after its prologue has moved SP. Materialize each stack-passed managed
+        // argument and the trailing MethodInfo* into a synthetic entry local before the
+        // original prologue. This also keeps the correct incoming-SP-relative offset.
+        foreach (var operand in parameterOperands)
+        {
+            if (operand is not Register register
+                || !register.Name.StartsWith("stack_", StringComparison.Ordinal))
+                continue;
+
+            if (!int.TryParse(register.Name.Substring("stack_".Length),
+                System.Globalization.NumberStyles.HexNumber,
+                System.Globalization.CultureInfo.InvariantCulture, out var offset))
+            {
+                context.AddWarning($"Invalid ARMv7 incoming stack argument slot '{register.Name}'.");
+                continue;
+            }
+
+            entry ??= [];
+            entry.Add(new Instruction(entry.Count, OpCode.Move, register, new StackOffset(offset)));
+        }
 
         if (entry == null)
             return;
