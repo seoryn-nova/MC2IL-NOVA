@@ -1271,7 +1271,7 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
                 "lr" => 14,
                 "pc" => 15,
                 _ when name.Length > 1 && name[0] == 'r'
-                    && int.TryParse(name.AsSpan(1), out var index) && index is >= 0 and <= 15 => index,
+                    && int.TryParse(name.Substring(1), out var index) && index is >= 0 and <= 15 => index,
                 _ => null
             };
         }
@@ -1398,7 +1398,7 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
                 }
                 else
                 {
-                    baseAddress = new StackOffset(accessOffset);
+                    baseAddress = new StackOffset(checked((int)accessOffset));
                 }
             }
             else
@@ -1449,7 +1449,7 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
                 {
                     var baseSnapshot = (Register)((MemoryOperand)baseAddress).Base!;
                     Integer(writeBackDelta < 0 ? OpCode.Subtract : OpCode.Add,
-                        baseRegister!, baseSnapshot, new Immediate(Math.Abs(writeBackDelta)));
+                        baseRegister.Value, baseSnapshot, new Immediate(checked((int)Math.Abs(writeBackDelta))));
                 }
             }
 
