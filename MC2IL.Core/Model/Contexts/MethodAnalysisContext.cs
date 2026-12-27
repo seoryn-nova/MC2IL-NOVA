@@ -390,6 +390,7 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
 
         ConvertedIsil = AppContext.InstructionSet.GetIsilFromMethod(this);
         ParameterOperands = AppContext.InstructionSet.GetParameterOperandsFromMethod(this);
+        TraceFfnovaSemantic("ISIL_DECODED", ConvertedIsil);
 
         if (ConvertedIsil.Count == 0)
             return; //Nothing to do, empty function
@@ -402,6 +403,7 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         MetadataResolver.ResolveDirectCallsBeforeStackAnalysis(this);
 
         StackAnalyzer.Analyze(this);
+        TraceFfnovaSemantic("STACK_ANALYZED");
         Arm64StackValueRecovery.Run(this);
         ValueTypeReceiverRecovery.BindStackConstructorReceivers(this);
 
@@ -412,6 +414,7 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // Create locals
         SsaForm.Build(this);
         LocalVariables.CreateAll(this);
+        TraceFfnovaSemantic("SSA_INITIALIZED");
         PackedInt32PairArgumentRecovery.Run(this);
         Arm64FloatPairRecovery.Run(this);
         FloatLiteralRecovery.RecoverPackedFieldInitializers(this);
@@ -426,6 +429,7 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // field-resolution fixpoint - all while still in SSA form, so every local is
         // single-assignment and a type, once known, is stable for that value.
         MetadataResolver.ResolveAll(this);
+        TraceFfnovaSemantic("METADATA_RESOLVED");
         FloatAggregateRecovery.RecoverAggregateStackReceivers(this);
         DeadCodeEliminator.Run(this);
 
@@ -475,6 +479,7 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // for both supported ARM ABIs. The resolver itself guards ARM64-only address
         // folding and uses the target pointer size for ARMv7/ARM64 field layouts.
         MetadataResolver.ResolveFieldOffsets(this);
+        TraceFfnovaSemantic("FIELD_OFFSETS_RESOLVED");
         FloatLiteralRecovery.RecoverTypedBitCopies(this);
         Arm64FloatFieldAddressRecovery.Run(this);
         ValueTypeReceiverRecovery.ResolveRefArgumentFieldAddresses(this);
@@ -554,6 +559,37 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
             discardUnusedCallResults: true);
 
         LocalVariables.RemoveUnused(this);
+        TraceFfnovaSemantic("FINAL_ANALYSIS");
+    }
+
+    internal bool ShouldTraceFfnovaSemantic
+        => string.Equals(Environment.GetEnvironmentVariable("MC2IL_FFNOVA_SEMANTIC_TRACE"), "1", StringComparison.Ordinal)
+            && (DeclaringType?.FullName is "COW.UISutoritoMainController" or "COW.UIWeaponSkinLobbyMainController")
+            && (Name is "SetSpineView" or "OnUIInit" or "RefreshEquipBtn");
+
+    private void TraceFfnovaSemantic(string stage, IEnumerable<Instruction>? instructions = null)
+    {
+        if (!ShouldTraceFfnovaSemantic)
+            return;
+
+        var snapshot = instructions ?? ControlFlowGraph?.Instructions ?? ConvertedIsil ?? [];
+        Logger.InfoNewline(
+            $"FFNOVA_SEMANTIC_TRACE_BEGIN Stage={stage} Type={DeclaringType?.FullName} "
+            + $"Method={FullNameWithSignature} Native=0x{UnderlyingPointer:X8} "
+            + $"InstructionCount={snapshot.Count()} Warnings={AnalysisWarnings.Count}",
+            "FFNOVA_TRACE");
+        Logger.InfoNewline(
+            $"FFNOVA_SEMANTIC_TRACE_PARAMETERS Stage={stage} "
+            + string.Join(" | ", ParameterOperands.Select((operand, index) => $"{index}:{operand}")),
+            "FFNOVA_TRACE");
+        var index = 0;
+        foreach (var instruction in snapshot)
+            Logger.InfoNewline(
+                $"FFNOVA_SEMANTIC_TRACE Stage={stage} #{index++:D4} {instruction}",
+                "FFNOVA_TRACE");
+        foreach (var warning in AnalysisWarnings)
+            Logger.InfoNewline($"FFNOVA_SEMANTIC_TRACE_WARNING Stage={stage} {warning}", "FFNOVA_TRACE");
+        Logger.InfoNewline($"FFNOVA_SEMANTIC_TRACE_END Stage={stage} Method={FullNameWithSignature}", "FFNOVA_TRACE");
     }
 
     public void AddWarning(string warning) => AnalysisWarnings.Add(warning);
