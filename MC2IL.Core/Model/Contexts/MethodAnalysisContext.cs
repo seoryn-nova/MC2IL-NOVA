@@ -587,22 +587,36 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
             && (DeclaringType?.FullName is "COW.UISutoritoMainController" or "COW.UIWeaponSkinLobbyMainController")
             && (Name is "SetSpineView" or "OnUIInit" or "RefreshEquipBtn");
 
-    private void TraceFfnovaCallTargets(string stage)
+    internal void TraceFfnovaCallTargets(string stage, bool focusedOnly = false)
     {
         if (!ShouldTraceFfnovaSemantic || ControlFlowGraph == null)
             return;
 
         foreach (var instruction in ControlFlowGraph.Instructions.Where(candidate => candidate.IsCall))
         {
-            var targetDescription = instruction.Operands.Count == 0 ? "<no-target>" : instruction.Operands[0] switch
+            var callTarget = instruction.Operands.Count == 0 ? null : instruction.Operands[0];
+            var targetDescription = callTarget switch
             {
                 Immediate immediate when AppContext.MethodsByAddress.TryGetValue(immediate.UnsignedValue, out var candidates)
                     => $"native:0x{immediate.UnsignedValue:X8}; candidates={string.Join(" || ", candidates.Select(candidate => candidate.FullNameWithSignature))}",
                 Immediate immediate => $"native:0x{immediate.UnsignedValue:X8}; candidates=0",
                 MethodAnalysisContext target => $"managed:{target.FullNameWithSignature}; native=0x{target.UnderlyingPointer:X8}",
                 StringLiteral literal => $"key:{literal.Value}",
-                var other => other.ToString() ?? "<unknown>"
+                var other => other?.ToString() ?? "<unknown>"
             };
+            if (focusedOnly)
+            {
+                var interesting = callTarget switch
+                {
+                    Immediate immediate => immediate.UnsignedValue is 0x1F17538 or 0x1D054C8 or 0x78F71C or 0x79DE20 or 0x7A3B9C or 0x79DD8C or 0x79E0CC,
+                    MethodAnalysisContext target => target.Name == "TryGetValue"
+                        && target.DeclaringType?.FullName?.StartsWith("System.Collections.Generic.Dictionary", StringComparison.Ordinal) == true,
+                    StringLiteral literal => literal.Value == "il2cpp_vm_object_is_inst",
+                    _ => false
+                };
+                if (!interesting)
+                    continue;
+            }
             Logger.InfoNewline(
                 $"FFNOVA_CALL_TRACE Stage={stage} Method={FullNameWithSignature} "
                 + $"InstructionIndex={instruction.Index} OpCode={instruction.OpCode} "
