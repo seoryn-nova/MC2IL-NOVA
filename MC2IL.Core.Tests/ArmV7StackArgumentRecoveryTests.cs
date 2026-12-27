@@ -513,6 +513,19 @@ public class ArmV7StackArgumentRecoveryTests
         Assert.That(operands[0], Is.TypeOf<Register>());
         Assert.That(((Register)operands[0]).Name, Is.EqualTo("ARG_ARMV7_PAIR_0"));
         Assert.That(operands[1], Is.EqualTo(R("r2")));
+
+        var instructions = app.InstructionSet.GetIsilFromMethod(target);
+        var pack = instructions.Single(instruction => instruction.OpCode == OpCode.PackInt64);
+        Assert.That(pack.Operands[0], Is.EqualTo(R("ARG_ARMV7_PAIR_0")));
+        Assert.That(pack.Operands[1], Is.SameAs(types.SystemInt64Type));
+        Assert.That(pack.Operands[2], Is.EqualTo(R("r0")));
+        Assert.That(pack.Operands[3], Is.EqualTo(R("r1")));
+
+        target.ParameterOperands = operands;
+        target.ControlFlowGraph = new ISILControlFlowGraph(instructions);
+        LocalVariables.CreateAll(target);
+        Assert.That(target.ParameterLocals.Any(local =>
+            local.Register.Name == "ARG_ARMV7_PAIR_0" && local.Type == types.SystemInt64Type), Is.True);
     }
 
     [Test]
