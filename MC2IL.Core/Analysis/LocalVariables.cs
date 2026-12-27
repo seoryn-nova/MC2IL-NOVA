@@ -89,20 +89,30 @@ public static class LocalVariables
         var operandOffset = method.IsStatic ? 0 : 1; // 'this'
 
         // 'this' param
-        if (!method.IsStatic && method.Locals.Count > 0 && method.ParameterOperands.Count > 0)
+        if (!method.IsStatic && method.ParameterOperands.Count > 0)
         {
-            var thisOperand = (Register)method.ParameterOperands[0];
-            var thisLocal = method.Locals.FirstOrDefault(l => l.Register.Number == thisOperand.Number && l.Register.Version == -1);
-
-            if (thisLocal != null)
+            // ARMv7 AAPCS recovery can deliberately retain an UnrecoveredCallArgument
+            // when an unsupported aggregate prevents the exact incoming ABI location from
+            // being proven. Do not cast such a placeholder to Register: keep the method
+            // analysis alive and make the missing receiver explicit in its audit warnings.
+            if (method.ParameterOperands[0] is Register thisOperand)
             {
-                thisLocal.Name = "this";
-                thisLocal.IsThis = true;
-                paramLocals.Add(thisLocal);
+                var thisLocal = method.Locals.FirstOrDefault(l => l.Register.Number == thisOperand.Number && l.Register.Version == -1);
+
+                if (thisLocal != null)
+                {
+                    thisLocal.Name = "this";
+                    thisLocal.IsThis = true;
+                    paramLocals.Add(thisLocal);
+                }
+                else
+                {
+                    method.AddWarning($"'this' local not found (operand: {thisOperand})");
+                }
             }
             else
             {
-                method.AddWarning($"'this' local not found (operand: {thisOperand})");
+                method.AddWarning($"'this' argument could not be reconstructed as a register (operand: {method.ParameterOperands[0]})");
             }
         }
 
@@ -134,14 +144,24 @@ public static class LocalVariables
         // Add MethodInfo*
         if (hasMethodInfo)
         {
-            var methodInfoOperand = (Register)method.ParameterOperands[methodInfoIndex];
-            var methodInfoLocal = method.Locals.FirstOrDefault(l => l.Register.Number == methodInfoOperand.Number && l.Register.Version == -1);
-
-            if (methodInfoLocal != null)
+            // MethodInfo* is an ABI-only trailing argument, not a managed parameter.
+            // If an earlier unsupported aggregate made the remaining AAPCS layout
+            // unknowable, ResolveParameters emits UnrecoveredCallArgument for it too.
+            // Preserve the diagnostic instead of aborting the entire method recovery.
+            if (method.ParameterOperands[methodInfoIndex] is Register methodInfoOperand)
             {
-                methodInfoLocal.Name = "methodInfo";
-                methodInfoLocal.IsMethodInfo = true;
-                paramLocals.Add(methodInfoLocal);
+                var methodInfoLocal = method.Locals.FirstOrDefault(l => l.Register.Number == methodInfoOperand.Number && l.Register.Version == -1);
+
+                if (methodInfoLocal != null)
+                {
+                    methodInfoLocal.Name = "methodInfo";
+                    methodInfoLocal.IsMethodInfo = true;
+                    paramLocals.Add(methodInfoLocal);
+                }
+            }
+            else
+            {
+                method.AddWarning($"Trailing MethodInfo* argument could not be reconstructed as a register (operand: {method.ParameterOperands[methodInfoIndex]})");
             }
         }
 
