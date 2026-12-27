@@ -34,6 +34,7 @@ internal sealed class MethodRecoveryAuditEntry
     public int RawMachineCodeBytes { get; init; }
     public int IsilInstructionCount { get; init; }
     public int NotImplementedInstructionCount { get; init; }
+    public string[] UnsupportedInstructionSamples { get; init; } = [];
     public int CilInstructionCount { get; init; }
     public MethodDefinition? EmittedMethodDefinition { get; init; }
     public int FinalCilInstructionCount => EmittedMethodDefinition?.CilMethodBody?.Instructions.Count ?? CilInstructionCount;
@@ -140,11 +141,26 @@ public static class MethodRecoveryAuditReport
             RawMachineCodeBytes = method.RawBytes.Length,
             IsilInstructionCount = isil?.Count ?? 0,
             NotImplementedInstructionCount = unsupportedCount,
+            UnsupportedInstructionSamples = isil?
+                .Where(instruction => instruction.OpCode == OpCode.NotImplemented)
+                .Select(instruction => instruction.Operands.FirstOrDefault() is StringLiteral detail
+                    ? detail.Value
+                    : instruction.ToString())
+                .ToArray() ?? [],
             CilInstructionCount = cilInstructionCount,
             EmittedMethodDefinition = emittedMethodDefinition,
             Detail = detail,
             AnalysisWarnings = method.AnalysisWarnings.ToArray()
         };
+    }
+
+    private static string GetUnsupportedInstructionKey(string sample)
+    {
+        const string prefix = "ARMv7[";
+        if (!sample.StartsWith(prefix, StringComparison.Ordinal))
+            return "Unclassified";
+        var end = sample.IndexOf(']', prefix.Length);
+        return end > prefix.Length ? sample.Substring(prefix.Length, end - prefix.Length) : "Unclassified";
     }
 
     internal static void Write(
@@ -261,9 +277,32 @@ public static class MethodRecoveryAuditReport
         writer.WriteNumber("TotalRawMachineCodeBytes", methods.Sum(entry => (long)entry.RawMachineCodeBytes));
         writer.WriteNumber("TotalIsilInstructions", methods.Sum(entry => (long)entry.IsilInstructionCount));
         writer.WriteNumber("TotalNotImplementedInstructions", methods.Sum(entry => (long)entry.NotImplementedInstructionCount));
+        writer.WriteNumber("TotalUnsupportedInstructionSamples", methods.Sum(entry => (long)entry.UnsupportedInstructionSamples.Length));
         writer.WriteNumber("TotalCilInstructions", methods.Sum(entry => (long)entry.FinalCilInstructionCount));
         writer.WriteNumber("TotalCilInstructionsBeforePostProcessing", methods.Sum(entry => (long)entry.CilInstructionCount));
         writer.WriteEndObject();
+
+        // This histogram is the actionable ARMv7 backlog: it preserves exact Capstone
+        // instruction IDs plus representative operands/encodings from the original binary.
+        var unsupportedGroups = methods
+            .SelectMany(entry => entry.UnsupportedInstructionSamples)
+            .GroupBy(GetUnsupportedInstructionKey, StringComparer.Ordinal)
+            .OrderBy(group => group.Key, StringComparer.Ordinal);
+        writer.WritePropertyName("UnsupportedInstructionCoverage");
+        writer.WriteStartArray();
+        foreach (var group in unsupportedGroups)
+        {
+            writer.WriteStartObject();
+            writer.WriteString("InstructionId", group.Key);
+            writer.WriteNumber("OccurrenceCount", group.Count());
+            writer.WritePropertyName("Samples");
+            writer.WriteStartArray();
+            foreach (var sample in group.Distinct(StringComparer.Ordinal).Take(5))
+                writer.WriteStringValue(sample);
+            writer.WriteEndArray();
+            writer.WriteEndObject();
+        }
+        writer.WriteEndArray();
 
         writer.WritePropertyName("StatusCounts");
         writer.WriteStartObject();
