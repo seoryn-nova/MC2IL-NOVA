@@ -76,7 +76,12 @@ public static class LocalVariables
         {
             if (instruction.OpCode != OpCode.Return || instruction.Operands.Count != 1) continue;
 
-            var returnLocal = (LocalVariable)instruction.Sources[0];
+            // Return values can be constants (for example, an immediate zero from a
+            // trivial getter). Instruction.Sources intentionally filters constants, so
+            // Sources[0] is not guaranteed to exist. Only rename a return operand when it
+            // is an actual local created above.
+            if (instruction.Operands[0] is not LocalVariable returnLocal)
+                continue;
 
             returnLocal.Name = $"returnVal{retValIndex + 1}";
             returnLocal.IsReturn = true;
