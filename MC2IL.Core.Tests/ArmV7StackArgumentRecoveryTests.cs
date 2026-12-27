@@ -243,6 +243,45 @@ public class ArmV7StackArgumentRecoveryTests
     }
 
     [Test]
+    public void MethodInfoInStackSlotCanResolveSharedCallWithUnknownReceiverAndZeroMethodPointer()
+    {
+        var app = CreateAppContext();
+        var types = app.SystemTypes;
+        var dictionaryLike = new InjectedTypeAnalysisContext(
+            types.SystemObjectType.DeclaringAssembly,
+            "Tests", "DictionaryLike", types.SystemObjectType,
+            TypeAttributes.Public);
+        var representedMethod = new SyntheticNativeMethodAnalysisContext(
+            dictionaryLike, "GetByLongKey", types.SystemBooleanType,
+            MethodAttributes.Public, 0,
+            types.SystemInt64Type);
+        var methodInfo = new RuntimeMethodInfoAnalysisContext(representedMethod, dictionaryLike.DeclaringAssembly);
+
+        var caller = new InjectedMethodAnalysisContext(
+            types.SystemObjectType, "Caller", types.SystemVoidType,
+            MethodAttributes.Public | MethodAttributes.Static, []);
+        var receiver = new LocalVariable("receiver", R("r0"), null);
+        var result = new LocalVariable("result", R("ret"), types.SystemBooleanType);
+        var methodInfoLocal = new LocalVariable("methodInfo", R("stack0"), methodInfo);
+        var call = new Instruction(1, OpCode.Call, new Immediate(0x2000),
+            result, receiver, R("r1"), R("r2"), R("r3"), methodInfoLocal);
+        // For an instance method the receiver consumes r0; the Int64 parameter is
+        // doubleword-aligned to r2:r3, so the trailing MethodInfo* is at stack_0.
+        call.CapturedStackArgumentOperandIndices[0] = 6;
+        caller.ControlFlowGraph = new ISILControlFlowGraph([
+            new Instruction(0, OpCode.Move, methodInfoLocal, methodInfo),
+            call,
+            new Instruction(2, OpCode.Return)
+        ]);
+
+        var changed = MetadataResolver.ResolveCallsViaMethodInfo(caller, caller.ControlFlowGraph.Instructions);
+
+        Assert.That(changed, Is.True,
+            "The exact AAPCS32 stack slot containing MethodInfo* is sufficient when the native shared method pointer is zero.");
+        Assert.That(call.Operands[0], Is.SameAs(representedMethod));
+    }
+
+    [Test]
     public void UnrecoveredTrailingMethodInfoDoesNotCrashParameterLocalCreation()
     {
         var app = CreateAppContext();
