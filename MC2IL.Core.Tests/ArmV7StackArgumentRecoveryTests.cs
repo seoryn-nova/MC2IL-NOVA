@@ -526,7 +526,7 @@ public class ArmV7StackArgumentRecoveryTests
         LocalVariables.CreateAll(target);
         LocalVariables.ResolveTypesAndFields(target);
         Assert.That(target.ParameterLocals.Any(local =>
-            local.Register.Name == "ARG_ARMV7_PAIR_0" && local.Type == types.SystemInt64Type), Is.True);
+            local.Register.Name == "ARG_ARMV7_PAIR_0" && local.Type?.FullName == "System.Int64"), Is.True);
     }
 
     [Test]
