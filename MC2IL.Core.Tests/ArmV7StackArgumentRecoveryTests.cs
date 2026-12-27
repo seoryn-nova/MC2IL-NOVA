@@ -233,7 +233,7 @@ public class ArmV7StackArgumentRecoveryTests
         Assert.That(packs[0].Operands.Skip(2).ToArray(), Is.EqualTo(new IOperand[] { R("r0"), R("r1"), R("r2") }));
         Assert.That(packs[1].Operands.Skip(2).ToArray(), Is.EqualTo(new IOperand[]
         {
-            new StackOffset(0), new StackOffset(4), new StackOffset(8)
+            R("r3"), new StackOffset(0), new StackOffset(4)
         }));
         Assert.That(call.Operands.Count, Is.EqualTo(3));
         Assert.That(call.Operands.Skip(1).All(operand => operand is Register), Is.True);
