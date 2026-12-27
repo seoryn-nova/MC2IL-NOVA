@@ -329,6 +329,9 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
 
         private static bool IsControlFlowInstruction(ArmInstruction instruction)
         {
+            if (instruction.Id == ArmInstructionId.Invalid)
+                return false;
+
             if (instruction.Id is ArmInstructionId.ARM_INS_B
                 or ArmInstructionId.ARM_INS_BL
                 or ArmInstructionId.ARM_INS_BLX
@@ -375,6 +378,12 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
 
         private static bool IsUnconditionalLinearTerminator(ArmInstruction instruction)
         {
+            // Capstone Skip Data records deliberately have no instruction details.
+            // They are represented by ARM_INS_INVALID and have already been emitted
+            // as NotImplemented by Lift(); never query their detail union here.
+            if (instruction.Id == ArmInstructionId.Invalid)
+                return false;
+
             if (instruction.Details.ConditionCode is not (ArmConditionCode.ARM_CC_AL or ArmConditionCode.Invalid))
                 return false;
 
