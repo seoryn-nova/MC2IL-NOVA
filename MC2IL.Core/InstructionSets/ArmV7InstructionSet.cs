@@ -117,13 +117,19 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
     private static void BindIncomingAggregateLanes(MethodAnalysisContext context, List<Instruction> instructions)
     {
         List<Instruction>? entry = null;
-        var parameterOperands = Convention.ResolveForManagedEntry(context, (argument, fields, lanes) =>
-        {
-            entry ??= [];
-            for (var i = 0; i < fields.Length; i++)
-                entry.Add(new Instruction(entry.Count, OpCode.Move, lanes[i],
-                    new MemoryOperand(argument, addend: fields[i].Offset)));
-        });
+        var pairPacks = new List<Instruction>();
+        var parameterOperands = Convention.ResolveForManagedEntry(context,
+            (argument, fields, lanes) =>
+            {
+                entry ??= [];
+                for (var i = 0; i < fields.Length; i++)
+                    entry.Add(new Instruction(entry.Count, OpCode.Move, lanes[i],
+                        new MemoryOperand(argument, addend: fields[i].Offset)));
+            },
+            (argument, type, low, high) =>
+            {
+                pairPacks.Add(new Instruction(-1, OpCode.PackInt64, argument, type, low, high));
+            });
 
         // ResolveParameters uses stable synthetic Register names (stack_<hex-offset>)
         // for incoming AAPCS arguments that live on the stack. Without an entry transfer,
@@ -147,6 +153,18 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
 
             entry ??= [];
             entry.Add(new Instruction(entry.Count, OpCode.Move, register, new StackOffset(offset)));
+        }
+
+        // Pair packs follow the entry stack-slot loads so every stack-passed low/high lane
+        // is initialized from the original incoming SP before it is combined.
+        if (pairPacks.Count != 0)
+        {
+            entry ??= [];
+            foreach (var pack in pairPacks)
+            {
+                pack.Index = entry.Count;
+                entry.Add(pack);
+            }
         }
 
         if (entry == null)
@@ -1339,8 +1357,22 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
 
         private void Return()
         {
-            if (method.IsVoid) Add(OpCode.Return);
-            else Add(OpCode.Return, Convention.ReturnValueOperand(method));
+            if (method.IsVoid)
+            {
+                Add(OpCode.Return);
+            }
+            else if (method.ReturnType.FullName is "System.Int64" or "System.UInt64" or "System.Double")
+            {
+                // Android ARMv7 AAPCS returns a 64-bit scalar in r0:r1. Build the
+                // managed value from both words instead of reading r0 as a truncated scalar.
+                var value = Reg($"returnPair_{_result.Count}");
+                Add(OpCode.PackInt64, value, method.ReturnType, Reg("r0"), Reg("r1"));
+                Add(OpCode.Return, value);
+            }
+            else
+            {
+                Add(OpCode.Return, Convention.ReturnValueOperand(method));
+            }
             _constants.Clear();
         }
 
