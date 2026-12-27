@@ -336,7 +336,7 @@ public class StackAnalyzer
                     out registerName, out frameOffset);
             }
 
-            if (instruction.Operands[1] is Register { Name: "rsp" })
+            if (instruction.Operands[1] is Register { Name: "sp" or "rsp" })
             {
                 if (stackSize == null)
                     return false;
@@ -353,9 +353,20 @@ public class StackAnalyzer
         if (instruction.OpCode is OpCode.Add or OpCode.Subtract
             && instruction.Operands.Count >= 3
             && instruction.Operands[1] is Register baseRegister
-            && instruction.Operands[2] is Immediate immediate
-            && aliases.TryGetValue(baseRegister.Name, out var baseOffset))
+            && instruction.Operands[2] is Immediate immediate)
         {
+            long baseOffset;
+            if (baseRegister.Name is "sp" or "rsp")
+            {
+                if (stackSize == null)
+                    return false;
+                baseOffset = stackSize.Value;
+            }
+            else if (!aliases.TryGetValue(baseRegister.Name, out baseOffset))
+            {
+                return false;
+            }
+
             var delta = instruction.OpCode == OpCode.Add
                 ? immediate.Value
                 : -immediate.Value;

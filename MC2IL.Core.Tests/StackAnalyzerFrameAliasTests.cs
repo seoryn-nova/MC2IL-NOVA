@@ -234,6 +234,41 @@ public class StackAnalyzerFrameAliasTests
     }
 
 
+    [TestCase(false, 0)]
+    [TestCase(true, 8)]
+    public void ArmStackPointerCanSeedFrameAliases(bool useAdd, int adjustment)
+    {
+        var sp = new Register(null, "sp");
+        var fp = new Register(null, "fp");
+        var value = new Register(null, "value");
+        Instruction establishFrame = useAdd
+            ? new Instruction(1, OpCode.Add, fp, sp, new Immediate(adjustment))
+            : new Instruction(1, OpCode.Move, fp, sp);
+
+        var instructions = new List<Instruction>
+        {
+            new(0, OpCode.ShiftStack, new Immediate(-36)),
+            establishFrame,
+            new(2, OpCode.ShiftStack, new Immediate(-0x144)),
+            new(3, OpCode.Move, value, new MemoryOperand(fp, addend: -0x58)),
+            new(4, OpCode.Return)
+        };
+
+        var method = new SyntheticMethod
+        {
+            ControlFlowGraph = new ISILControlFlowGraph(instructions)
+        };
+
+        StackAnalyzer.Analyze(method);
+
+        var frameLoad = method.ControlFlowGraph!.Instructions.Single(i =>
+            i.OpCode == OpCode.Move && i.Operands[0] is Register { Name: "value" });
+
+        Assert.That(frameLoad.Operands[1], Is.TypeOf<Register>(),
+            "an SP-derived frame access should be normalized into a stack local");
+        Assert.That(((Register)frameLoad.Operands[1]).Name, Does.StartWith("stack_"));
+    }
+
     [Test]
     public void FramePointerBasedStackRestoreBalancesTheNativeEpilogue()
     {
