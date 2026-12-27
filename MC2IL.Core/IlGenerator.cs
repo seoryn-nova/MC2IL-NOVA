@@ -342,9 +342,10 @@ public static class IlGenerator
                 Logger.InfoNewline(
                     $"FFNOVA_CIL_TRACE #{i:D4} {body.Instructions[i]}",
                     "FFNOVA_TRACE");
+            var localIndex = 0;
             foreach (var local in body.LocalVariables)
                 Logger.InfoNewline(
-                    $"FFNOVA_CIL_LOCAL {local.Index} {local.VariableType}",
+                    $"FFNOVA_CIL_LOCAL {localIndex++} {local}",
                     "FFNOVA_TRACE");
             Logger.InfoNewline($"FFNOVA_CIL_TRACE_END Method={context.FullNameWithSignature}", "FFNOVA_TRACE");
         }
