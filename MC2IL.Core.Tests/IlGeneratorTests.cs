@@ -24,6 +24,60 @@ public class IlGeneratorTests
         TestGameLoader.LoadSimple2019Game();
     }
 
+    [TestCase("System.Int64")]
+    [TestCase("System.UInt64")]
+    [TestCase("System.Double")]
+    public void ArmV7PackInt64EmitsBitExactLowHighPair(string returnTypeName)
+    {
+        var appContext = MC2ILApi.CurrentAppContext!;
+        var resultType = appContext.AllTypes.Single(type => type.FullName == returnTypeName);
+        var systemObject = appContext.SystemTypes.SystemObjectType;
+        var systemVoid = appContext.SystemTypes.SystemVoidType;
+        var systemUInt32 = appContext.SystemTypes.SystemUInt32Type;
+
+        var callerContext = new InjectedMethodAnalysisContext(
+            systemObject, "PackArmV7Pair", systemVoid,
+            ReflectionMethodAttributes.Public | ReflectionMethodAttributes.Static, []);
+
+        var low = new LocalVariable("low", new Register(null, "low"), systemUInt32);
+        var high = new LocalVariable("high", new Register(null, "high"), systemUInt32);
+        var result = new LocalVariable("result", new Register(null, "result"), resultType);
+        callerContext.ControlFlowGraph = new ISILControlFlowGraph([
+            new Instruction(0, OpCode.Move, low, Imm(0x89ABCDEF)),
+            new Instruction(1, OpCode.Move, high, Imm(0x01234567)),
+            new Instruction(2, OpCode.PackInt64, result, resultType, low, high),
+            new Instruction(3, OpCode.Return)
+        ]);
+        callerContext.Locals = [low, high, result];
+        callerContext.ParameterLocals = [];
+        callerContext.AnalysisWarnings = [];
+
+        var module = new ModuleDefinition("ArmV7Pair.dll",
+            new AssemblyReference("mscorlib", new Version(4, 0, 0, 0)));
+        var typeDefinition = new TypeDefinition("Tests", "ArmV7Pair",
+            TypeAttributes.Public | TypeAttributes.Class);
+        module.TopLevelTypes.Add(typeDefinition);
+        var callerDefinition = new MethodDefinition("PackArmV7Pair",
+            MethodAttributes.Public | MethodAttributes.Static,
+            MethodSignature.CreateStatic(module.CorLibTypeFactory.Void));
+        typeDefinition.Methods.Add(callerDefinition);
+
+        IlGenerator.GenerateIl(callerContext, callerDefinition);
+
+        var il = callerDefinition.CilMethodBody!.Instructions;
+        Assert.That(il.Any(instruction => instruction.OpCode == CilOpCodes.Conv_U4), Is.True);
+        Assert.That(il.Count(instruction => instruction.OpCode == CilOpCodes.Conv_U8), Is.EqualTo(2));
+        Assert.That(il.Any(instruction => instruction.OpCode == CilOpCodes.Shl), Is.True);
+        Assert.That(il.Any(instruction => instruction.OpCode == CilOpCodes.Or), Is.True);
+        Assert.That(il.Any(instruction => instruction.OpCode == CilOpCodes.Ret), Is.True);
+
+        var bitReinterpretCall = il.FirstOrDefault(instruction =>
+            instruction.OpCode == CilOpCodes.Call
+            && instruction.Operand?.ToString()?.Contains("Int64BitsToDouble", StringComparison.Ordinal) == true);
+        Assert.That(bitReinterpretCall != null, Is.EqualTo(returnTypeName == "System.Double"));
+        Assert.That(callerDefinition.CilMethodBody.ComputeMaxStack(), Is.GreaterThanOrEqualTo(2));
+    }
+
     [Test]
     public void StaticCall_DoesNotLoadMethodInfoOperand()
     {
