@@ -344,10 +344,27 @@ internal sealed class ArmV7CallingConventionResolver : BaseCallingConventionReso
                     for (var lane = 0; lane < fields.Length; lane++)
                         lanes[lane] = new Register(null, CoreRegisters[nextCoreSlot++]);
                 }
+                else if (nextCoreSlot < CoreRegisters.Length && stackOffset == 0)
+                {
+                    // AAPCS32 C.5 permits one composite argument to be split between
+                    // the remaining core registers and the initial stack argument area.
+                    // Once any argument has been placed on the stack (NSAA != SP), later
+                    // composites are allocated wholly to the stack instead.
+                    var registerLanes = CoreRegisters.Length - nextCoreSlot;
+                    for (var lane = 0; lane < registerLanes; lane++)
+                        lanes[lane] = new Register(null, CoreRegisters[nextCoreSlot++]);
+
+                    var stackLanes = fields.Length - registerLanes;
+                    for (var lane = 0; lane < stackLanes; lane++)
+                        lanes[registerLanes + lane] = incoming
+                            ? new Register(null, StackSlotName(stackOffset + lane * 4))
+                            : new StackOffset(stackOffset + lane * 4);
+                    stackOffset += stackLanes * 4;
+                }
                 else
                 {
-                    // AAPCS assigns a composite argument to the stack as a unit if it
-                    // cannot fit in the remaining core argument registers. It is never split.
+                    // The core bank is exhausted or the stack argument area has already
+                    // started. Allocate this complete composite at its natural alignment.
                     nextCoreSlot = CoreRegisters.Length;
                     stackOffset = Align(stackOffset, 4);
                     for (var lane = 0; lane < fields.Length; lane++)
