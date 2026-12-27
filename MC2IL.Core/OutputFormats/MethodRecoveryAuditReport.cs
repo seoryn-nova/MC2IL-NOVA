@@ -176,7 +176,9 @@ public static class MethodRecoveryAuditReport
             .ToDictionary(group => group.Key, group => group.Count(), StringComparer.Ordinal);
 
         var expectedByType = context.AllTypes
-            .Where(type => type.Definition is not null && !AsmResolverAssemblyPopulator.IsTypeContextModule(type))
+            .Where(type => type.Definition is not null
+                && !string.Equals(type.Definition.FullName, "<Module>", StringComparison.Ordinal)
+                && !AsmResolverAssemblyPopulator.IsTypeContextModule(type))
             .GroupBy(type => (Assembly: type.DeclaringAssembly.Name, Type: type.Definition!.FullName!))
             .ToDictionary(
                 group => group.Key,
