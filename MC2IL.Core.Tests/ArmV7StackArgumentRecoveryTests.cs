@@ -286,7 +286,7 @@ public class ArmV7StackArgumentRecoveryTests
             [vector3!]);
 
         var operands = app.InstructionSet.GetParameterOperandsFromMethod(target);
-        Assert.That(operands, Has.Length.EqualTo(2));
+        Assert.That(operands, Has.Count.EqualTo(2));
         Assert.That(operands[0], Is.TypeOf<Register>());
         Assert.That(((Register)operands[0]).Name,
             Is.EqualTo("ARG_FLOAT_AGGREGATE0"));
