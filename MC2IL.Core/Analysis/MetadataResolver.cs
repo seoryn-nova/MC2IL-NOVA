@@ -2098,17 +2098,34 @@ public static class MetadataResolver
                         _ => null
                     }
                     : null;
+                var receiverType = receiver?.Type;
+                var declaringType = representedMethod.DeclaringType;
+                var receiverCompatible = receiverType != null && declaringType != null
+                    && IsReceiverTypeCompatible(receiverType, declaringType);
+                var nativeTargetCompatible = IsNativeTargetCompatible(
+                    method.AppContext, callTarget, representedMethod);
 
-                if (receiver?.Type is not { } receiverType
-                    || representedMethod.DeclaringType is not { } declaringType
-                    || !IsReceiverTypeCompatible(receiverType, declaringType))
+                // A known incompatible receiver always wins over a metadata hint.
+                // When the receiver is not represented as a typed local (for example a
+                // direct field/memory operand), an exact native MethodInfo pointer match
+                // is an independent proof that the hidden MethodInfo belongs to this call.
+                // Never infer the call target from a MethodInfo found in a coincidental
+                // register/stack slot if neither proof is available.
+                if (receiverType != null && !receiverCompatible
+                    || receiverType == null && !nativeTargetCompatible)
                 {
-                    var actualType = receiver?.Type?.FullName ?? "<unknown/non-local>";
-                    var expectedType = representedMethod.DeclaringType?.FullName ?? "<no declaring type>";
+                    var actualType = receiverType?.FullName ?? "<unknown/non-local>";
+                    var expectedType = declaringType?.FullName ?? "<no declaring type>";
+                    var rawTarget = callTarget is Immediate address
+                        ? $"0x{address.UnsignedValue:X8}"
+                        : callTarget?.ToString() ?? "<unknown>";
+                    var reason = receiverType != null
+                        ? "known receiver type is incompatible"
+                        : "receiver type is unknown and the native target does not match the MethodInfo pointer";
                     method.AddWarning(
-                        $"CALL_METHODINFO_REJECTED_RECEIVER Target={(callTarget is Immediate address ? $"0x{address.UnsignedValue:X8}" : callTarget.ToString())} "
-                        + $"Method={representedMethod.FullNameWithSignature}; Receiver={actualType}; Expected={expectedType}. "
-                        + "The raw call target was retained because receiver compatibility was not proven.");
+                        $"CALL_METHODINFO_REJECTED_RECEIVER Target={rawTarget} Method={representedMethod.FullNameWithSignature} "
+                        + $"MethodPointer=0x{representedMethod.UnderlyingPointer:X8}; Receiver={actualType}; Expected={expectedType}; "
+                        + $"NativePointerMatch={nativeTargetCompatible}. RejectionReason={reason}. The raw call target was retained.");
                     continue;
                 }
             }
@@ -2128,6 +2145,35 @@ public static class MetadataResolver
             DeadCodeEliminator.Run(method.ControlFlowGraph!, discardedEntryLoads);
 
         return changed;
+    }
+
+    private static bool IsNativeTargetCompatible(
+        ApplicationAnalysisContext app,
+        IOperand callTarget,
+        MethodAnalysisContext representedMethod)
+    {
+        if (callTarget is not Immediate immediate || immediate.UnsignedValue == 0)
+            return false;
+
+        var requested = immediate.UnsignedValue;
+        var methodPointer = representedMethod.UnderlyingPointer;
+        if (app.Binary.is32Bit)
+        {
+            requested &= ~1UL; // Ignore the ARM/Thumb state bit for code-address comparison.
+            methodPointer &= ~1UL;
+        }
+
+        if (methodPointer != 0 && requested == methodPointer)
+            return true;
+
+        // If the native address is explicitly indexed, require the indexed method set to
+        // contain this exact method (or the same closed generic method instantiation).
+        // A generic sibling sharing an address is not, by itself, proof of argument layout.
+        if (app.MethodsByAddress.TryGetValue(immediate.UnsignedValue, out var candidates))
+            return candidates.Any(candidate => ReferenceEquals(candidate, representedMethod)
+                || IsSameMethodInstantiation(candidate, representedMethod));
+
+        return false;
     }
 
     private static bool IsReceiverTypeCompatible(TypeAnalysisContext actualType, TypeAnalysisContext expectedType)
