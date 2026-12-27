@@ -19,6 +19,21 @@ internal sealed class ArmV7CallingConventionResolver : BaseCallingConventionReso
     public override Register? HiddenReturnBufferRegister(MethodAnalysisContext ctx)
         => ReturnsViaHiddenBuffer(ctx) ? ReturnRegister(ctx) : null;
 
+    internal IOperand ReturnValueOperand(MethodAnalysisContext ctx)
+    {
+        if (ctx.IsVoid)
+            return new Immediate(0);
+
+        if (IsPairType(ctx.ReturnType))
+        {
+            ctx.AddWarning(
+                $"ARMv7 {ctx.ReturnType.FullName} return uses a register pair and is not reconstructed; a default return value is emitted.");
+            return new UnrecoveredCallArgument(ctx.ReturnType);
+        }
+
+        return ReturnValueSourceRegister(ctx);
+    }
+
     public override bool ReturnsViaHiddenBuffer(MethodAnalysisContext ctx) =>
         !ctx.IsVoid && ctx.ReturnType is { IsValueType: true, IsEnumType: false } type
         && !IsFloatingPoint(type) && type.FullName is not ("System.Int64" or "System.UInt64")
@@ -273,7 +288,7 @@ internal sealed class ArmV7CallingConventionResolver : BaseCallingConventionReso
             }
 
             var bytes = ArgumentSizeBytes(type);
-            var paired = type?.FullName is "System.Double" or "System.Int64" or "System.UInt64";
+            var paired = IsPairType(type);
             if (type is { IsValueType: true, IsEnumType: false }
                 && bytes > 4 && !paired)
             {
@@ -288,7 +303,23 @@ internal sealed class ArmV7CallingConventionResolver : BaseCallingConventionReso
             }
             var slots = Math.Max(1, (bytes + 3) / 4);
             if (paired)
+            {
                 nextCoreSlot = Align(nextCoreSlot, 2);
+                if (nextCoreSlot <= CoreRegisters.Length - 2)
+                {
+                    // The pair consumes both registers, but until paired scalar extraction is
+                    // implemented do not model its low word as the complete managed value.
+                    result.Add(new UnrecoveredCallArgument(type!));
+                    nextCoreSlot += 2;
+                    return;
+                }
+
+                nextCoreSlot = CoreRegisters.Length;
+                stackOffset = Align(stackOffset, 8);
+                result.Add(new UnrecoveredCallArgument(type!));
+                stackOffset += 8;
+                return;
+            }
 
             if (nextCoreSlot < CoreRegisters.Length)
             {
@@ -326,6 +357,9 @@ internal sealed class ArmV7CallingConventionResolver : BaseCallingConventionReso
             return null;
         return fields;
     }
+
+    private static bool IsPairType(TypeAnalysisContext? type) =>
+        type?.FullName is "System.Double" or "System.Int64" or "System.UInt64";
 
     private static bool IsSingleWordArgument(TypeAnalysisContext? type)
     {
