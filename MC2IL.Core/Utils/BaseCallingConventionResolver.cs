@@ -22,8 +22,7 @@ public abstract class BaseCallingConventionResolver
     /// </summary>
     public Register ReturnValueSourceRegister(MethodAnalysisContext ctx)
     {
-        if (ctx.AppContext.Binary.PointerSizeBytes == 8
-            && HiddenReturnBufferRegister(ctx) is { } bufferRegister)
+        if (HiddenReturnBufferRegister(ctx) is { } bufferRegister)
             return bufferRegister;
 
         return ReturnRegister(ctx);
