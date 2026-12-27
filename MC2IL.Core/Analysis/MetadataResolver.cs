@@ -2075,10 +2075,25 @@ public static class MetadataResolver
             var returnsViaHiddenBuffer =
                 representedMethod.AppContext.InstructionSet.CallingConventionResolver?.ReturnsViaHiddenBuffer(representedMethod) == true;
             var receiverIndex = firstArg + (returnsViaHiddenBuffer ? 1 : 0);
-            var hiddenParamIndex = receiverIndex
-                + (representedMethod.IsStatic ? 0 : 1) + representedMethod.Parameters.Count;
 
-            if (hiddenParamIndex >= instruction.Operands.Count
+            // The number of managed parameters is not the ARMv7 native ABI slot count:
+            // Int64 values and composites can consume multiple core words, split between
+            // r3 and the initial stack area, or be wholly stack-passed. Locate MethodInfo*
+            // with the same AAPCS32 allocator used to remap managed call arguments.
+            var hiddenParamIndex = -1;
+            if (representedMethod.AppContext.InstructionSet.CallingConventionResolver is ArmV7CallingConventionResolver armV7Resolver)
+            {
+                if (!armV7Resolver.TryGetMethodInfoOperandIndex(
+                        representedMethod, method, instruction, firstArg, out hiddenParamIndex))
+                    continue;
+            }
+            else
+            {
+                hiddenParamIndex = receiverIndex
+                    + (representedMethod.IsStatic ? 0 : 1) + representedMethod.Parameters.Count;
+            }
+
+            if (hiddenParamIndex < 0 || hiddenParamIndex >= instruction.Operands.Count
                 || ResolveMethodInfo(instruction.Operands[hiddenParamIndex], definitions, []) is not { RepresentedMethod: { } hiddenMethod }
                 || !(isIndirect ? IsSameMethodInstantiation(representedMethod, hiddenMethod) : ReferenceEquals(hiddenMethod, representedMethod)))
                 continue;
