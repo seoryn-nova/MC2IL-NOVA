@@ -39,8 +39,8 @@ public class IlGeneratorTests
             systemObject, "PackArmV7Pair", systemVoid,
             ReflectionMethodAttributes.Public | ReflectionMethodAttributes.Static, []);
 
-        var low = new LocalVariable("low", new Register(null, "low"), systemInt32);
-        var high = new LocalVariable("high", new Register(null, "high"), systemInt32);
+        var low = new LocalVariable("low", new Register(null, "low"), resultType);
+        var high = new LocalVariable("high", new Register(null, "high"), resultType);
         var result = new LocalVariable("result", new Register(null, "result"), resultType);
         callerContext.ControlFlowGraph = new ISILControlFlowGraph([
             new Instruction(0, OpCode.Move, low, Imm(0x89ABCDEF)),
