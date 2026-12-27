@@ -28,6 +28,18 @@ public class ArmV7BlockTransferTests
         public override MethodImplAttributes DefaultImplAttributes => MethodImplAttributes.Managed;
     }
 
+    private sealed class SyntheticMethodAtAddress(ulong address, ApplicationAnalysisContext app)
+        : MethodAnalysisContext(null, app.SystemTypes.SystemObjectType)
+    {
+        private readonly ApplicationAnalysisContext _app = app;
+
+        public override ulong UnderlyingPointer => address;
+        public override string DefaultName => "SyntheticVoidMethodAtAddress";
+        public override TypeAnalysisContext DefaultReturnType => _app.SystemTypes.SystemVoidType;
+        public override MethodAttributes DefaultAttributes => MethodAttributes.Private | MethodAttributes.Static;
+        public override MethodImplAttributes DefaultImplAttributes => MethodImplAttributes.Managed;
+    }
+
     [TestCase("12008DE8", 0)] // STMIA sp, {r1, r4}
     [TestCase("12008DE9", 4)] // STMIB
     [TestCase("12000DE8", -4)] // STMDA
