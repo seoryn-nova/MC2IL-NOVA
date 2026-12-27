@@ -90,70 +90,115 @@ public static class LibMC2ILUtils
 
     internal static string GetGenericTypeParamNames(LibMC2ILContext context, Il2CppGenericInst genericInst)
     {
-        var typeNames = genericInst.Types.Select(t => GetTypeName(context, t)).ToArray();
+        var activePath = new HashSet<(Il2CppTypeEnum Type, ulong Datapoint)>();
+        return GetGenericTypeParamNames(context, genericInst, activePath);
+    }
 
-        return $"<{string.Join(", ", typeNames)}>";
+    private static string GetGenericTypeParamNames(
+        LibMC2ILContext context,
+        Il2CppGenericInst genericInst,
+        HashSet<(Il2CppTypeEnum Type, ulong Datapoint)> activePath)
+    {
+        var typeNames = genericInst.Types
+            .Select(type => GetTypeName(context, type, false, activePath))
+            .ToArray();
+
+        return "<" + string.Join(", ", typeNames) + ">";
     }
 
     public static string GetTypeName(LibMC2ILContext context, Il2CppType type, bool fullName = false)
     {
-        var metadata = context.Metadata;
-        var binary = context.Binary;
+        var activePath = new HashSet<(Il2CppTypeEnum Type, ulong Datapoint)>();
+        return GetTypeName(context, type, fullName, activePath);
+    }
 
-        string ret;
-        switch (type.Type)
+    private static string GetTypeName(
+        LibMC2ILContext context,
+        Il2CppType type,
+        bool fullName,
+        HashSet<(Il2CppTypeEnum Type, ulong Datapoint)> activePath)
+    {
+        var key = (type.Type, type.Datapoint);
+        if (!activePath.Add(key))
         {
-            case Il2CppTypeEnum.IL2CPP_TYPE_CLASS:
-            case Il2CppTypeEnum.IL2CPP_TYPE_VALUETYPE:
-            {
-                var typeDef = type.AsClass();
-                ret = string.Empty;
+            if (context.TryMarkRecursiveTypeWarning(key))
+                LibLogger.WarnNewline(
+                    "Recursive IL2CPP type-name graph detected for " + type.Type
+                    + " datapoint 0x" + type.Datapoint.ToString("X")
+                    + "; using System.Object at the recursive edge. Further occurrences are suppressed.");
 
-                ret += GetTypeName(context, typeDef, fullName);
-                break;
-            }
-            case Il2CppTypeEnum.IL2CPP_TYPE_GENERICINST:
-            {
-                var genericClass = binary.GetGenericClassFromPointerOrEncodedIndex(type.Data.GenericClass);
-                var typeDef = genericClass.TypeDefinition;
-                ret = typeDef.Name!;
-                var genericInst = genericClass.Context.ClassInst!;
-                ret = ret.Replace($"`{genericInst.pointerCount}", "");
-                ret += GetGenericTypeParamNames(context, genericInst);
-                break;
-            }
-            case Il2CppTypeEnum.IL2CPP_TYPE_VAR:
-            case Il2CppTypeEnum.IL2CPP_TYPE_MVAR:
-            {
-                var param = type.GetGenericParameterDef();
-                ret = metadata.GetStringFromIndex(param.nameIndex);
-                break;
-            }
-            case Il2CppTypeEnum.IL2CPP_TYPE_ARRAY:
-            {
-                var arrayType = binary.GetArrayTypeFromPointerOrEncodedIndex(type.Data.Array);
-                var oriType = arrayType.ElementType;
-                ret = $"{GetTypeName(context, oriType)}[{new string(',', arrayType.rank - 1)}]";
-                break;
-            }
-            case Il2CppTypeEnum.IL2CPP_TYPE_SZARRAY:
-            {
-                var oriType = binary.GetIl2CppTypeFromPointer(type.Data.Type);
-                ret = $"{GetTypeName(context, oriType)}[]";
-                break;
-            }
-            case Il2CppTypeEnum.IL2CPP_TYPE_PTR:
-            {
-                var oriType = binary.GetIl2CppTypeFromPointer(type.Data.Type);
-                ret = $"{GetTypeName(context, oriType)}*";
-                break;
-            }
-            default:
-                ret = GetTypeName(type.Type);
-                break;
+            return fullName ? "System.Object" : "object";
         }
 
-        return ret;
+        try
+        {
+            var metadata = context.Metadata;
+            var binary = context.Binary;
+
+            string ret;
+            switch (type.Type)
+            {
+                case Il2CppTypeEnum.IL2CPP_TYPE_CLASS:
+                case Il2CppTypeEnum.IL2CPP_TYPE_VALUETYPE:
+                {
+                    var typeDef = type.AsClass();
+                    ret = GetTypeName(context, typeDef, fullName);
+                    break;
+                }
+                case Il2CppTypeEnum.IL2CPP_TYPE_GENERICINST:
+                {
+                    var genericClass = binary.GetGenericClassFromPointerOrEncodedIndex(type.Data.GenericClass);
+                    var typeDef = genericClass.TypeDefinition;
+                    ret = typeDef.Name!;
+                    var genericInst = genericClass.Context.ClassInst;
+                    if (genericInst is null)
+                    {
+                        ret = ret.Replace("`", "");
+                        break;
+                    }
+
+                    ret = ret.Replace("`" + genericInst.pointerCount, "");
+                    ret += GetGenericTypeParamNames(context, genericInst, activePath);
+                    break;
+                }
+                case Il2CppTypeEnum.IL2CPP_TYPE_VAR:
+                case Il2CppTypeEnum.IL2CPP_TYPE_MVAR:
+                {
+                    var param = type.GetGenericParameterDef();
+                    ret = metadata.GetStringFromIndex(param.nameIndex);
+                    break;
+                }
+                case Il2CppTypeEnum.IL2CPP_TYPE_ARRAY:
+                {
+                    var arrayType = binary.GetArrayTypeFromPointerOrEncodedIndex(type.Data.Array);
+                    var oriType = arrayType.ElementType;
+                    ret = GetTypeName(context, oriType, false, activePath)
+                        + "[" + new string(',', Math.Max(0, arrayType.rank - 1)) + "]";
+                    break;
+                }
+                case Il2CppTypeEnum.IL2CPP_TYPE_SZARRAY:
+                {
+                    var oriType = binary.GetIl2CppTypeFromPointer(type.Data.Type);
+                    ret = GetTypeName(context, oriType, false, activePath) + "[]";
+                    break;
+                }
+                case Il2CppTypeEnum.IL2CPP_TYPE_PTR:
+                {
+                    var oriType = binary.GetIl2CppTypeFromPointer(type.Data.Type);
+                    ret = GetTypeName(context, oriType, false, activePath) + "*";
+                    break;
+                }
+                default:
+                    ret = GetTypeName(type.Type);
+                    break;
+            }
+
+            return ret;
+        }
+        finally
+        {
+            activePath.Remove(key);
+        }
     }
 
     internal static object? GetDefaultValue(Il2CppVariableWidthIndex<Il2CppDefaultValueDataDummy> dataIndex, Il2CppVariableWidthIndex<Il2CppType> typeIndex, LibMC2ILContext context)
