@@ -1397,8 +1397,18 @@ public static class MetadataResolver
                 }
             }
 
-            if (address == null && local.Type is { } type && IlGenerator.IsManagedReference(type))
+            if (address == null && local.Type is ByRefTypeAnalysisContext byRefType
+                && byRefType.ElementType.IsValueType)
+            {
+                // A ref/out value-type parameter is already an address to its unboxed data.
+                // Treat it as a managed field-address root when following arithmetic such as
+                // add r4, r0, #fieldOffset, even though ByRef<T> is not itself a heap reference.
                 address = (local, 0);
+            }
+            else if (address == null && local.Type is { } type && IlGenerator.IsManagedReference(type))
+            {
+                address = (local, 0);
+            }
 
             visited.Remove(local);
             if (address is { } found)
