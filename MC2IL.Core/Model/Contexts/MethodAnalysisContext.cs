@@ -455,6 +455,12 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
 
         LocalVariables.ResolveTypesAndFields(this);
         TraceFfnovaCallTargets("LOCAL_TYPES_FIELDS");
+
+        // Some ARMv7 null-check helpers are only provable after receiver type propagation.
+        // Retry the exact single-predecessor null-edge proof now that reference types are known.
+        MetadataResolver.ResolveProvenNullReceiverThrows(this);
+        TraceFfnovaCallTargets("LATE_NULL_THROW_RECOVERY");
+
         ValueTypeReceiverRecovery.ResolveStaticFieldAddresses(this);
         MetadataInitGuardRemover.RunClassReloads(this);
         MetadataResolver.RecoverDelegateTargets(this);
