@@ -2676,7 +2676,9 @@ public static class MetadataResolver
                 method.FullName == "COW.TDMLikeShopConfigDataManager::GetTDMLikeConfigName"
                     && callTarget is Immediate { UnsignedValue: 0x01F1387C or 0x01389BC0 }
                 || method.FullName == "COW.UIModelCustomRoom::InitDefaultCSSettingFromConfig"
-                    && callTarget is Immediate { UnsignedValue: 0x01D054C8 };
+                    && callTarget is Immediate { UnsignedValue: 0x01D054C8 }
+                || method.FullName == "COW.RoomCreateRuleDataManager::LoadRoomCreateCSShop"
+                    && callTarget is Immediate { UnsignedValue: 0x01D054C8 or 0x0079DE20 or 0x034FF2BC };
             var traceTargetAddress = callTarget is Immediate { UnsignedValue: var traceAddress }
                 ? traceAddress
                 : 0UL;
