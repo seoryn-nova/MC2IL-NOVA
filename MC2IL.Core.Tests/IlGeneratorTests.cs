@@ -91,6 +91,26 @@ public class IlGeneratorTests
     }
 
     [Test]
+    public void GenericInstanceNewobjFindsAndClosesParameterlessConstructor()
+    {
+        var app = TestGameLoader.LoadSimple2022Game();
+        var listDefinition = app.AllTypes.Single(type =>
+            type.FullName == "System.Collections.Generic.List`1");
+        var stringType = app.SystemTypes.SystemStringType;
+        var allocatedType = listDefinition.MakeGenericInstanceType([stringType]);
+
+        var constructor = IlGenerator.FindParameterlessConstructorForAllocation(allocatedType);
+
+        Assert.That(constructor, Is.TypeOf<ConcreteGenericMethodAnalysisContext>());
+        var closedConstructor = (ConcreteGenericMethodAnalysisContext)constructor!;
+        Assert.That(closedConstructor.BaseMethodContext.Name, Is.EqualTo(".ctor"));
+        Assert.That(closedConstructor.Parameters, Is.Empty);
+        Assert.That(closedConstructor.DeclaringType, Is.TypeOf<GenericInstanceTypeAnalysisContext>());
+        Assert.That(((GenericInstanceTypeAnalysisContext)closedConstructor.DeclaringType!).GenericArguments,
+            Is.EqualTo(new[] { stringType }));
+    }
+
+    [Test]
     public void ConstructorCallThroughSsaMoveAliasIsFusedIntoNewobj()
     {
         var app = MC2ILApi.CurrentAppContext!;
