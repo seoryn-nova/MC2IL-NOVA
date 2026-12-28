@@ -2704,9 +2704,13 @@ public static class MetadataResolver
     /// pre-binding native call so the output remains blocked instead of emitting wrong C#.
     /// </summary>
     internal static int RevalidatePostSsaInstanceCallReceivers(MethodAnalysisContext method)
+        => RevalidatePostSsaInstanceCallReceivers(method, method.ControlFlowGraph!.Instructions);
+
+    internal static int RevalidatePostSsaInstanceCallReceivers(
+        MethodAnalysisContext method, List<Instruction> instructions)
     {
         var rejected = 0;
-        foreach (var instruction in method.ControlFlowGraph!.Instructions)
+        foreach (var instruction in instructions)
         {
             if (!instruction.IsCall
                 || instruction.Operands.FirstOrDefault() is not MethodAnalysisContext targetMethod
