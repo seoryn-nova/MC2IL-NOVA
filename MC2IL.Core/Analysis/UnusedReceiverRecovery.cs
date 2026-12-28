@@ -46,34 +46,21 @@ internal static class UnusedReceiverRecovery
             // enclosing manager's real 'this'. Keep NullCheckReceiver set: its
             // emitted null check now applies to the corrected receiver, not the
             // integer map ID that occupied R0 in the native ABI.
-            if (armV7 != null && method.Name == "GetShopConfigRes"
-                && call.IsCall
-                && call.Operands[0] is MethodAnalysisContext
-                {
-                    IsStatic: false,
-                    IsVirtual: false,
-                    DeclaringType: { IsValueType: false, FullName: "COW.TDMLikeShopConfigDataManager" },
-                    Name: "GetTDMLikeConfigName"
-                } armV7Target
-                && type.IsAssignableTo(armV7Target.DeclaringType!)
-                    || armV7 != null && method.Name == "GetShopConfigRes"
-                    && call.IsCall
-                    && call.Operands[0] is MethodAnalysisContext
-                    {
-                        IsStatic: false,
-                        IsVirtual: false,
-                        DeclaringType: { IsValueType: false, FullName: "COW.TDMLikeShopConfigDataManager" },
-                        Name: "GetTDMLikeConfigName"
-                    } armV7TargetSameType
-                    && MetadataResolver.IsSameType(type, armV7TargetSameType.DeclaringType!))
+            if (armV7 != null && method.Name == "GetShopConfigRes" && call.IsCall
+                && call.Operands[0] is MethodAnalysisContext armV7Target
+                && !armV7Target.IsStatic && !armV7Target.IsVirtual
+                && armV7Target.Name == "GetTDMLikeConfigName"
+                && armV7Target.DeclaringType is
+                    { IsValueType: false, FullName: "COW.TDMLikeShopConfigDataManager" } armV7Owner
+                && (type.IsAssignableTo(armV7Owner)
+                    || MetadataResolver.IsSameType(type, armV7Owner)))
             {
-                var target = (MethodAnalysisContext)call.Operands[0];
                 var receiverIndex = call.OpCode == OpCode.CallVoid ? 1 : 2;
                 if (call.Operands.Count > receiverIndex
                     && call.Operands[receiverIndex] is LocalVariable { Type.FullName:
                         "System.Boolean" or "System.Byte" or "System.SByte" or "System.Int16" or "System.UInt16"
                         or "System.Int32" or "System.UInt32" or "System.Int64" or "System.UInt64" }
-                    && IgnoresArmV7Receiver(target, armV7))
+                    && IgnoresArmV7Receiver(armV7Target, armV7))
                 {
                     call.SetOperand(receiverIndex, self);
                     // Deliberately retain call.NullCheckReceiver; it now checks 'this'.
