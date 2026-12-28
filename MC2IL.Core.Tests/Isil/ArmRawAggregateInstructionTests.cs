@@ -7,6 +7,24 @@ namespace MC2IL.Core.Tests.Isil;
 public class ArmRawAggregateInstructionTests
 {
     [Test]
+    public void UnpackParameterWordDefinesAnAbiLaneFromTheTypedFormalArgument()
+    {
+        var destination = new Register(null, "stack_8");
+        var formalArgument = new Register(null, "ARG_ARMV7_RAW_AGGREGATE_0");
+
+        var instruction = new Instruction(
+            0, OpCode.UnpackParameterWord, destination, formalArgument, new Immediate(8))
+        {
+            OperandWidth = 32
+        };
+
+        Assert.That(instruction.Destination, Is.EqualTo(destination));
+        Assert.That(instruction.DestinationOperandIndex, Is.Zero);
+        Assert.That(instruction.Sources.ToArray(), Is.EqualTo(new IOperand[] { formalArgument }));
+        Assert.That(instruction.OperandWidth, Is.EqualTo(32));
+    }
+
+    [Test]
     public void PackRawAggregateExposesTypedDestinationAndEveryInputLane()
     {
         var destination = new Register(null, "aggregate");
