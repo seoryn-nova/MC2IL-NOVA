@@ -4,6 +4,7 @@ using System;
 using MC2IL.Core.Analysis;
 using MC2IL.Core.Graphs;
 using MC2IL.Core.ISIL;
+using MC2IL.Core.Model.Contexts;
 
 namespace MC2IL.Core.Tests.Analysis;
 
@@ -734,6 +735,49 @@ public class GuardRemovalSafetyTests
         Assert.That(phi.Operands.Count, Is.EqualTo(2),
             "The slow-edge phi input must be removed while the equivalent fast-edge static_fields pointer remains.");
         Assert.That(mergeBlock.Predecessors.Count, Is.EqualTo(1));
+    }
+
+    [Test]
+    public void RemovesOnlyUnusedArmV7ClassInitByteLoadsFromRuntimeClassPointers()
+    {
+        var appContext = TestGameLoader.LoadSimple2019Game();
+        var representedType = appContext.Assemblies.SelectMany(assembly => assembly.Types).First();
+        var runtimeClass = new RuntimeClassTypeAnalysisContext(
+            representedType, representedType.DeclaringAssembly);
+
+        var runtimeClassLocal = new LocalVariable(
+            "runtimeClass", new Register(null, "runtimeClass"), runtimeClass);
+        var ordinaryObjectLocal = new LocalVariable(
+            "ordinaryObject", new Register(null, "ordinaryObject"), representedType);
+
+        var deadFlag = Local("deadFlag");
+        var liveFlag = Local("liveFlag");
+        var otherOffsetFlag = Local("otherOffsetFlag");
+        var ordinaryObjectFlag = Local("ordinaryObjectFlag");
+
+        var deadLoad = new Instruction(0, OpCode.Move, deadFlag,
+            new MemoryOperand(runtimeClassLocal, null, 0xBF)) { MemoryAccessSize = 1 };
+        var liveLoad = new Instruction(0, OpCode.Move, liveFlag,
+            new MemoryOperand(runtimeClassLocal, null, 0xBF)) { MemoryAccessSize = 1 };
+        var otherOffsetLoad = new Instruction(0, OpCode.Move, otherOffsetFlag,
+            new MemoryOperand(runtimeClassLocal, null, 0x70)) { MemoryAccessSize = 1 };
+        var ordinaryObjectLoad = new Instruction(0, OpCode.Move, ordinaryObjectFlag,
+            new MemoryOperand(ordinaryObjectLocal, null, 0xBF)) { MemoryAccessSize = 1 };
+
+        var graph = Build([
+            deadLoad,
+            liveLoad,
+            otherOffsetLoad,
+            ordinaryObjectLoad,
+            new(0, OpCode.Return, liveFlag),
+        ]);
+
+        var discardable = MetadataResolver.FindDeadArmV7ClassInitFlagLoads(graph);
+
+        Assert.That(discardable, Does.Contain(deadLoad));
+        Assert.That(discardable, Does.Not.Contain(liveLoad));
+        Assert.That(discardable, Does.Not.Contain(otherOffsetLoad));
+        Assert.That(discardable, Does.Not.Contain(ordinaryObjectLoad));
     }
 
 }
