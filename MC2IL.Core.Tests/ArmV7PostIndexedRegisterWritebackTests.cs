@@ -27,7 +27,7 @@ public class ArmV7PostIndexedRegisterWritebackTests
         var native = disassembler.Iterate(bytes, 0x00C2E3C0).ToArray();
 
         Assert.That(native, Has.Length.EqualTo(1));
-        return (native[0], new ArmV7InstructionSet.Lifter(method, native).Lift().ToArray());
+        return (native[0], new ArmV7InstructionSet.Lifter(method, native.ToList()).Lift().ToArray());
     }
 
     [Test]
