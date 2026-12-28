@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using System.Linq;
 using MC2IL.Core.Analysis;
 using MC2IL.Core.ISIL;
@@ -84,4 +85,67 @@ public class IntegerArithmeticTypeRefinementTests
             Subtract(destination, left, right), Method), Is.False);
         Assert.That(destination.Type, Is.SameAs(Types.SystemUInt32Type));
     }
+    [Test]
+    public void PostSsaRefinementRepairsUniqueRegisterReuseWithProvenIntegerInputs()
+    {
+        var destination = new LocalVariable("r0", new Register(null, "r0"), Types.SystemObjectType);
+        var minimum = new LocalVariable("minimum", new Register(null, "r4"), Types.SystemInt32Type);
+        var defaultValue = new LocalVariable("default", new Register(null, "r5"), Types.SystemInt32Type);
+        var subtract = Subtract(destination, defaultValue, minimum);
+
+        var refined = LocalVariables.RefineProvenIntegerArithmeticAfterSsa(
+            new List<Instruction> { subtract }, Method);
+
+        Assert.That(refined, Is.EqualTo(1));
+        Assert.That(destination.Type, Is.SameAs(Types.SystemInt32Type));
+    }
+
+    [Test]
+    public void PostSsaRefinementLeavesMultiplyDefinedLocalsUntouched()
+    {
+        var destination = new LocalVariable("r0", new Register(null, "r0"), Types.SystemObjectType);
+        var minimum = new LocalVariable("minimum", new Register(null, "r4"), Types.SystemInt32Type);
+        var defaultValue = new LocalVariable("default", new Register(null, "r5"), Types.SystemInt32Type);
+        var subtract = Subtract(destination, defaultValue, minimum);
+        var otherDefinition = new Instruction(1, OpCode.Move, destination, new Immediate(0));
+
+        var refined = LocalVariables.RefineProvenIntegerArithmeticAfterSsa(
+            new List<Instruction> { subtract, otherDefinition }, Method);
+
+        Assert.That(refined, Is.Zero);
+        Assert.That(destination.Type, Is.SameAs(Types.SystemObjectType));
+    }
+
+    [Test]
+    public void PostSsaRefinementLeavesUnknownIntegerInputsUntouched()
+    {
+        var destination = new LocalVariable("r0", new Register(null, "r0"), Types.SystemObjectType);
+        var minimum = new LocalVariable("minimum", new Register(null, "r4"), Types.SystemInt32Type);
+        var unknown = new LocalVariable("unknown", new Register(null, "r5"));
+        var subtract = Subtract(destination, unknown, minimum);
+
+        var refined = LocalVariables.RefineProvenIntegerArithmeticAfterSsa(
+            new List<Instruction> { subtract }, Method);
+
+        Assert.That(refined, Is.Zero);
+        Assert.That(destination.Type, Is.SameAs(Types.SystemObjectType));
+    }
+
+    [Test]
+    public void PostSsaRefinementLeavesRuntimeHandlesUntouched()
+    {
+        var runtimeClass = new RuntimeClassTypeAnalysisContext(
+            Types.SystemObjectType, Types.SystemObjectType.DeclaringAssembly);
+        var destination = new LocalVariable("r0", new Register(null, "r0"), runtimeClass);
+        var minimum = new LocalVariable("minimum", new Register(null, "r4"), Types.SystemInt32Type);
+        var defaultValue = new LocalVariable("default", new Register(null, "r5"), Types.SystemInt32Type);
+        var subtract = Subtract(destination, defaultValue, minimum);
+
+        var refined = LocalVariables.RefineProvenIntegerArithmeticAfterSsa(
+            new List<Instruction> { subtract }, Method);
+
+        Assert.That(refined, Is.Zero);
+        Assert.That(destination.Type, Is.SameAs(runtimeClass));
+    }
+
 }
