@@ -143,7 +143,9 @@ public class ArmV7PostIndexedRegisterWritebackTests
         // LDRD r0,r1,[r0],-r8 and LDRD r0,r1,[r0],-ip.
         // A32 permits Rn == Rt here; Rn must differ from Rt2, and Rm
         // must differ from both Rt and Rt2. Writeback occurs after both loads.
-        var (native, lifted) = Lift(bytes);
+        // The LDRD is EQ-predicated; include an unconditional NOP to
+        // provide a valid in-method fallthrough for the predicate group.
+        var (native, lifted) = Lift(bytes + "00F020E3");
 
         Assert.That(native.Id, Is.EqualTo(ArmInstructionId.ARM_INS_LDRD));
         Assert.That(native.Details.WriteBack, Is.True);
