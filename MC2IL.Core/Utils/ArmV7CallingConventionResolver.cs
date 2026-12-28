@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Reflection;
 using MC2IL.Core.ISIL;
 using MC2IL.Core.Model.Contexts;
 
@@ -18,6 +19,9 @@ internal sealed class ArmV7CallingConventionResolver : BaseCallingConventionReso
         TypeAnalysisContext Type,
         IOperand Low,
         IOperand High) : IOperand;
+    private sealed record RawAggregateCallArgument(
+        TypeAnalysisContext Type,
+        IOperand[] Lanes) : IOperand;
 
     public override Register ReturnRegister(MethodAnalysisContext ctx) => new(null, "r0");
     public override Register? HiddenReturnBufferRegister(MethodAnalysisContext ctx)
@@ -49,7 +53,8 @@ internal sealed class ArmV7CallingConventionResolver : BaseCallingConventionReso
     internal IOperand[] ResolveForManagedEntry(
         MethodAnalysisContext ctx,
         Action<Register, TypeAnalysisContext, FieldAnalysisContext[], IOperand[]>? bindAggregateLanes = null,
-        Action<Register, TypeAnalysisContext, IOperand, IOperand>? bindPairLanes = null)
+        Action<Register, TypeAnalysisContext, IOperand, IOperand>? bindPairLanes = null,
+        Action<Register, TypeAnalysisContext, IOperand[]>? bindRawAggregateLanes = null)
         => ResolveParameters(ctx, incoming: true,
             (type, fields, lanes, index) =>
             {
@@ -61,6 +66,12 @@ internal sealed class ArmV7CallingConventionResolver : BaseCallingConventionReso
             {
                 var argument = new Register(null, $"ARG_ARMV7_PAIR_{index}");
                 bindPairLanes?.Invoke(argument, type, low, high);
+                return argument;
+            },
+            (type, lanes, index) =>
+            {
+                var argument = new Register(null, $"ARG_ARMV7_RAW_AGGREGATE_{index}");
+                bindRawAggregateLanes?.Invoke(argument, type, lanes);
                 return argument;
             });
 
@@ -83,7 +94,8 @@ internal sealed class ArmV7CallingConventionResolver : BaseCallingConventionReso
         var raw = call.Operands.ToArray();
         var packs = new List<Instruction>();
         var arguments = ResolveParameters(resolved, incoming: false,
-            (type, fields, lanes, index) => new AggregateCallArgument(type, fields, lanes));
+            (type, fields, lanes, index) => new AggregateCallArgument(type, fields, lanes),
+            bindRawAggregate: (type, lanes, index) => new RawAggregateCallArgument(type, lanes));
 
         var managedArgumentCount = (resolved.IsStatic ? 0 : 1) + resolved.Parameters.Count;
         if (arguments.Length != managedArgumentCount + 1)
@@ -137,6 +149,50 @@ internal sealed class ArmV7CallingConventionResolver : BaseCallingConventionReso
                     }
 
                     var pack = new Instruction(-1, OpCode.PackFloatAggregate, result, aggregate.Type);
+                    pack.AddOperands(mappedLanes);
+                    packs.Add(pack);
+                    operands.Add(result);
+                    break;
+                }
+                case RawAggregateCallArgument aggregate:
+                {
+                    var mappedLanes = new IOperand[aggregate.Lanes.Length];
+                    var resolvedAllLanes = true;
+                    for (var lane = 0; lane < mappedLanes.Length; lane++)
+                    {
+                        if (!MapAggregateLane(
+                            aggregate.Lanes[lane], caller.AppContext.SystemTypes.SystemInt32Type,
+                            out mappedLanes[lane]!))
+                        {
+                            resolvedAllLanes = false;
+                            break;
+                        }
+
+                        if (mappedLanes[lane] is LocalVariable local)
+                            local.Type ??= caller.AppContext.SystemTypes.SystemInt32Type;
+                    }
+
+                    if (!resolvedAllLanes)
+                    {
+                        operands.Add(new UnrecoveredCallArgument(aggregate.Type));
+                        break;
+                    }
+
+                    var resultName = $"TEMP_ARMV7_RAW_AGGREGATE_{call.Index}_{i}";
+                    IOperand result;
+                    if (beforeStackAnalysis)
+                    {
+                        result = new Register(null, resultName);
+                    }
+                    else
+                    {
+                        var local = new LocalVariable($"callRawAggregate_{call.Index}_{i}",
+                            new Register(null, resultName), aggregate.Type);
+                        caller.Locals.Add(local);
+                        result = local;
+                    }
+
+                    var pack = new Instruction(-1, OpCode.PackRawAggregate, result, aggregate.Type);
                     pack.AddOperands(mappedLanes);
                     packs.Add(pack);
                     operands.Add(result);
@@ -355,7 +411,8 @@ internal sealed class ArmV7CallingConventionResolver : BaseCallingConventionReso
         bool incoming,
         Func<TypeAnalysisContext, FieldAnalysisContext[], IOperand[], int, IOperand>? bindAggregate,
         Func<TypeAnalysisContext, IOperand, IOperand, int, IOperand>? bindPair = null,
-        bool recordWarnings = true)
+        bool recordWarnings = true,
+        Func<TypeAnalysisContext, IOperand[], int, IOperand>? bindRawAggregate = null)
     {
         var result = new List<IOperand>();
         var nextCoreSlot = ctx.AppContext.InstructionSet.CallingConventionResolver?.HiddenReturnBufferRegister(ctx) != null ? 1 : 0;
@@ -429,6 +486,52 @@ internal sealed class ArmV7CallingConventionResolver : BaseCallingConventionReso
 
             var bytes = ArgumentSizeBytes(type);
             var paired = IsPairType(type);
+            if (type is { IsValueType: true, IsEnumType: false }
+                && bytes > 4 && !paired
+                && GetRawAggregateWordCount(type, ctx.AppContext.Binary.PointerSizeBytes) is var rawAggregateWords
+                && rawAggregateWords > 0)
+            {
+                var lanes = new IOperand[rawAggregateWords];
+                var alignment = ArgumentAlignmentBytes(type);
+                if (alignment >= 8)
+                    nextCoreSlot = Align(nextCoreSlot, 2);
+
+                var availableCoreSlots = CoreRegisters.Length - nextCoreSlot;
+                if (rawAggregateWords <= availableCoreSlots)
+                {
+                    for (var lane = 0; lane < rawAggregateWords; lane++)
+                        lanes[lane] = new Register(null, CoreRegisters[nextCoreSlot++]);
+                }
+                else if (nextCoreSlot < CoreRegisters.Length && stackOffset == 0)
+                {
+                    var registerLanes = availableCoreSlots;
+                    for (var lane = 0; lane < registerLanes; lane++)
+                        lanes[lane] = new Register(null, CoreRegisters[nextCoreSlot++]);
+
+                    for (var lane = registerLanes; lane < rawAggregateWords; lane++)
+                        lanes[lane] = incoming
+                            ? new Register(null, StackSlotName(stackOffset + (lane - registerLanes) * 4))
+                            : new StackOffset(stackOffset + (lane - registerLanes) * 4);
+
+                    stackOffset += (rawAggregateWords - registerLanes) * 4;
+                }
+                else
+                {
+                    nextCoreSlot = CoreRegisters.Length;
+                    stackOffset = Align(stackOffset, Math.Max(4, alignment));
+                    for (var lane = 0; lane < rawAggregateWords; lane++)
+                        lanes[lane] = incoming
+                            ? new Register(null, StackSlotName(stackOffset + lane * 4))
+                            : new StackOffset(stackOffset + lane * 4);
+                    stackOffset += rawAggregateWords * 4;
+                }
+
+                result.Add(bindRawAggregate?.Invoke(type, lanes, aggregateIndex)
+                    ?? new UnrecoveredCallArgument(type));
+                aggregateIndex++;
+                return;
+            }
+
             if (type is { IsValueType: true, IsEnumType: false }
                 && bytes > 4 && !paired)
             {
@@ -529,6 +632,47 @@ internal sealed class ArmV7CallingConventionResolver : BaseCallingConventionReso
                 : new StackOffset(stack));
         }
     }
+
+    internal static int GetRawAggregateWordCount(TypeAnalysisContext type, int pointerSize)
+    {
+        if (!type.IsValueType || type.IsEnumType || type.Definition == null
+            || (type.Attributes & TypeAttributes.LayoutMask) == TypeAttributes.ExplicitLayout)
+            return 0;
+
+        var size = TypeSizes.UnboxedSize(type, pointerSize);
+        if (size <= 4 || size > 256 || size % 4 != 0)
+            return 0;
+
+        var fields = type.Fields.Where(field => !field.IsStatic)
+            .OrderBy(field => field.Offset).ToArray();
+        if (fields.Length == 0)
+            return 0;
+
+        var occupiedUntil = 0;
+        foreach (var field in fields)
+        {
+            var fieldSize = RawPrimitiveSize(field.FieldType, pointerSize);
+            var offset = field.Offset;
+            if (fieldSize <= 0 || offset < occupiedUntil || offset < 0
+                || offset + fieldSize > size)
+                return 0;
+
+            occupiedUntil = offset + fieldSize;
+        }
+
+        return checked((int)(size / 4));
+    }
+
+    private static int RawPrimitiveSize(TypeAnalysisContext type, int pointerSize)
+        => type.FullName switch
+        {
+            "System.Boolean" or "System.Byte" or "System.SByte" => 1,
+            "System.Char" or "System.Int16" or "System.UInt16" => 2,
+            "System.Int32" or "System.UInt32" or "System.Single" => 4,
+            "System.Int64" or "System.UInt64" or "System.Double" => 8,
+            "System.IntPtr" or "System.UIntPtr" => pointerSize,
+            _ => 0
+        };
 
     private static string StackSlotName(int offset) => $"stack_{offset:X}";
 
