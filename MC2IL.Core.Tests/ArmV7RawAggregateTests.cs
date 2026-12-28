@@ -21,6 +21,29 @@ public class ArmV7RawAggregateTests
     }
 
     [Test]
+    public void IncomingRawAggregateRemainsTheTypedManagedParameter()
+    {
+        var app = CreateAppContext();
+        var timeSpan = app.Assemblies.SelectMany(assembly => assembly.Types)
+            .FirstOrDefault(type => type.FullName == "System.TimeSpan");
+
+        Assert.That(timeSpan, Is.Not.Null);
+        var method = new InjectedMethodAnalysisContext(
+            app.SystemTypes.SystemObjectType,
+            "AcceptTimeSpan",
+            app.SystemTypes.SystemVoidType,
+            MethodAttributes.Public | MethodAttributes.Static,
+            [timeSpan!]);
+
+        // The generated CIL method already has this typed value parameter. Its
+        // incoming ABI lanes must not replace it with an uninitialized raw-register pack.
+        var operands = new ArmV7InstructionSet().GetParameterOperandsFromMethod(method);
+        Assert.That(operands, Has.Count.EqualTo(1));
+        Assert.That(operands[0], Is.TypeOf<Register>());
+        Assert.That(((Register)operands[0]).Name, Is.EqualTo("ARG_ARMV7_RAW_AGGREGATE_0"));
+    }
+
+    [Test]
     public void SequentialPrimitiveValueTypeIsRecoveredFromAapcsWordLanes()
     {
         var app = CreateAppContext();
