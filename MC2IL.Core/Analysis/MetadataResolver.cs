@@ -1654,29 +1654,59 @@ public static class MetadataResolver
         out TypeAnalysisContext exceptionType)
     {
         exceptionType = null!;
+        var trace = method.ShouldTraceFfnovaSemantic;
+        void Trace(string message)
+        {
+            if (trace)
+                Console.WriteLine($"[FFNOVA_NULL_CALL_TRACE] Method={method.FullName} Block={callBlock.ID} {message}");
+        }
 
-        if (method.AppContext.InstructionSet is not ArmV7InstructionSet
-            || callInstruction.OpCode is not (OpCode.Call or OpCode.CallVoid))
+        if (method.AppContext.InstructionSet is not ArmV7InstructionSet)
+        {
+            Trace($"SKIP instructionSet={method.AppContext.InstructionSet.GetType().Name}");
             return false;
+        }
+
+        if (callInstruction.OpCode is not (OpCode.Call or OpCode.CallVoid))
+        {
+            Trace($"SKIP opcode={callInstruction.OpCode}");
+            return false;
+        }
 
         var firstArgumentIndex = callInstruction.OpCode == OpCode.CallVoid ? 1 : 2;
-        if (callInstruction.Operands.Count <= firstArgumentIndex
-            || callInstruction.Operands[firstArgumentIndex] is not Immediate { Value: 0 })
+        var firstArgument = callInstruction.Operands.Count > firstArgumentIndex
+            ? callInstruction.Operands[firstArgumentIndex]
+            : null;
+        Trace($"ENTER opcode={callInstruction.OpCode}; operands={callInstruction.Operands.Count}; "
+            + $"firstArgumentIndex={firstArgumentIndex}; firstArgument={firstArgument}; call={callInstruction}");
+        if (firstArgument is not Immediate { Value: 0 })
+        {
+            Trace("SKIP first argument is not immediate zero.");
             return false;
+        }
 
         // A null-check helper is only accepted on a single incoming branch edge.
         // Ambiguous joins and calls without an explicit null test remain unresolved.
-        if (callBlock.Predecessors.Count != 1)
+        var predecessors = callBlock.Predecessors;
+        Trace($"PREDECESSORS count={predecessors.Count}; ids=[{string.Join(",", predecessors.Select(p => p.ID))}]");
+        if (predecessors.Count != 1)
+        {
+            Trace("SKIP call block does not have exactly one predecessor.");
             return false;
+        }
 
-        var predecessor = callBlock.Predecessors[0];
+        var predecessor = predecessors[0];
         var branch = predecessor.Instructions.LastOrDefault();
+        Trace($"PREDECESSOR id={predecessor.ID}; terminator={branch}; successors=[{string.Join(",", predecessor.Successors.Select(p => p.ID))}]");
         if (branch is not
             {
                 OpCode: OpCode.ConditionalJump,
                 Operands.Count: >= 2
             } || branch.Operands[0] is not Block branchTarget)
+        {
+            Trace("SKIP predecessor does not end in a ConditionalJump with a Block target.");
             return false;
+        }
 
         bool conditionIsTrueOnCallEdge;
         if (ReferenceEquals(branchTarget, callBlock))
@@ -1690,6 +1720,8 @@ public static class MetadataResolver
         }
         else
         {
+            Trace($"SKIP branch edge cannot be mapped; branchTarget={branchTarget.ID}; "
+                + $"callBlock={callBlock.ID}; predecessor={predecessor.ID}.");
             return false;
         }
 
@@ -1698,28 +1730,46 @@ public static class MetadataResolver
             if (instruction.Destination is LocalVariable destination)
                 definitions[destination] = instruction;
 
-        if (!TryProveReferenceIsZero(
-                branch.Operands[1],
-                conditionIsTrueOnCallEdge,
-                definitions,
-                [],
-                out var checkedReference)
-            || checkedReference.Type is not { IsValueType: false } checkedType
-            || checkedType is ByRefTypeAnalysisContext
-                or PointerTypeAnalysisContext
-                or PinnedTypeAnalysisContext
-                or RuntimeClassTypeAnalysisContext
-                or StaticFieldStorageTypeAnalysisContext
-                or RuntimeMethodInfoAnalysisContext
-                or RuntimeFieldInfoAnalysisContext)
+        var conditionProved = TryProveReferenceIsZero(
+            branch.Operands[1],
+            conditionIsTrueOnCallEdge,
+            definitions,
+            [],
+            out var checkedReference);
+        Trace($"CONDITION={branch.Operands[1]}; conditionIsTrueOnCallEdge={conditionIsTrueOnCallEdge}; "
+            + $"conditionProved={conditionProved}; checkedReference={(conditionProved ? checkedReference.Name : "<none>")}; "
+            + $"checkedType={(conditionProved ? checkedReference.Type?.FullName : "<none>")}");
+        if (!conditionProved)
             return false;
+
+        if (checkedReference.Type is not { IsValueType: false } checkedType)
+        {
+            Trace($"SKIP checked reference type is not a managed reference: {checkedReference.Type?.FullName ?? "<unknown>"}.");
+            return false;
+        }
+
+        if (checkedType is ByRefTypeAnalysisContext
+            or PointerTypeAnalysisContext
+            or PinnedTypeAnalysisContext
+            or RuntimeClassTypeAnalysisContext
+            or StaticFieldStorageTypeAnalysisContext
+            or RuntimeMethodInfoAnalysisContext
+            or RuntimeFieldInfoAnalysisContext)
+        {
+            Trace($"SKIP checked reference has non-object analysis type {checkedType.GetType().Name}:{checkedType.FullName}.");
+            return false;
+        }
 
         var reflectionType = method.AppContext.LibMC2ILContext.ReflectionCache
             .GetType("NullReferenceException", "System");
         if (reflectionType == null)
+        {
+            Trace("SKIP System.NullReferenceException was not found in ReflectionCache.");
             return false;
+        }
 
         exceptionType = method.AppContext.ResolveContextForType(reflectionType);
+        Trace($"RESOLVED as throw {exceptionType.FullName} from the proven null-reference edge.");
         return true;
     }
 
