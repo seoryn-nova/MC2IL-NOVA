@@ -118,24 +118,54 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
     {
         List<Instruction>? entry = null;
         var aggregatePacks = new List<Instruction>();
-        var pairPacks = new List<Instruction>();
+        var parameterWordUnpacks = new List<Instruction>();
         var parameterOperands = Convention.ResolveForManagedEntry(context,
             (argument, type, fields, lanes) =>
             {
-                // VFP homogeneous aggregates are rebuilt by declared field lanes.
+                // VFP homogeneous aggregates are still lifted separately until their
+                // field-wise parameter extraction is covered.
                 var pack = new Instruction(-1, OpCode.PackFloatAggregate, argument, type);
                 pack.AddOperands(lanes);
                 aggregatePacks.Add(pack);
             },
             (argument, type, low, high) =>
             {
-                pairPacks.Add(new Instruction(-1, OpCode.PackInt64, argument, type, low, high));
+                // A managed CIL method has a typed Int64/UInt64/Double parameter.
+                // Populate the native rN/rN+1 lanes from that real argument instead
+                // of packing uninitialized synthetic lane locals into a new value.
+                parameterWordUnpacks.Add(new Instruction(-1, OpCode.UnpackParameterWord,
+                    low, argument, new Immediate(0)) { OperandWidth = 32 });
+                parameterWordUnpacks.Add(new Instruction(-1, OpCode.UnpackParameterWord,
+                    high, argument, new Immediate(4)) { OperandWidth = 32 });
             },
-            // A managed CIL method already has the exact value-type parameter in its
-            // signature. ResolveForManagedEntry returns a stable synthetic register
-            // for that formal argument; do not overwrite it from raw ARMv7 lane
-            // registers, which are not separate managed parameters.
-            bindRawAggregateLanes: null);
+            bindRawAggregateLanes: (argument, type, lanes) =>
+            {
+                var expectedWords = ArmV7CallingConventionResolver.GetRawAggregateWordCount(
+                    type, context.AppContext.Binary.PointerSizeBytes);
+                if (expectedWords <= 0 || lanes.Length != expectedWords)
+                {
+                    context.AddWarning(
+                        $"Cannot map incoming ARMv7 aggregate {type.FullName} to its typed managed parameter: "
+                        + $"expected {expectedWords} words, received {lanes.Length}.");
+                    return;
+                }
+
+                // Populate each architectural register/stack lane from the corresponding
+                // word in the original typed CIL parameter. This preserves the method's
+                // formal signature and the body-visible native register values.
+                for (var lane = 0; lane < lanes.Length; lane++)
+                {
+                    if (lanes[lane] is not Register destination)
+                    {
+                        context.AddWarning(
+                            $"Incoming ARMv7 aggregate {type.FullName} has non-register lane {lane}: {lanes[lane]}.");
+                        return;
+                    }
+
+                    parameterWordUnpacks.Add(new Instruction(-1, OpCode.UnpackParameterWord,
+                        destination, argument, new Immediate(lane * 4)) { OperandWidth = 32 });
+                }
+            });
 
         // ResolveParameters uses stable synthetic Register names (stack_<hex-offset>)
         // for incoming AAPCS arguments that live on the stack. Without an entry transfer,
@@ -161,10 +191,9 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
             entry.Add(new Instruction(entry.Count, OpCode.Move, register, new StackOffset(offset)));
         }
 
-        // Reconstruct VFP homogeneous aggregates and 64-bit pairs after incoming
-        // stack slots have been copied into stable locals. Ordinary base-PCS composites
-        // use their original typed CIL method parameter directly.
-        foreach (var pack in aggregatePacks.Concat(pairPacks))
+        // Reconstruct HFA values (field-wise extraction is a separate follow-up) and
+        // seed split integer/composite argument lanes from their typed CIL parameters.
+        foreach (var pack in aggregatePacks.Concat(parameterWordUnpacks))
         {
             entry ??= [];
             pack.Index = entry.Count;
