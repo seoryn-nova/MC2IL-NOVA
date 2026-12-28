@@ -79,7 +79,17 @@ public static class MetadataInitGuardRemover
             RemoveArmV7CctorGuards(method, hasCctorFlagOffset: 0xBF, cctorFinishedOffset: 0x70,
                 classInitHelperFingerprintVerified: verifiedClassInitHelper);
             var verifiedMetadataInitializer = HasArmV7RuntimeMetadataInitializerFingerprint(method);
-            RewriteArmV7RuntimeMetadataInitializerCalls(cfg, verifiedMetadataInitializer);
+            var rawMetadataInitializerCalls = CountArmV7RuntimeMetadataInitializerCalls(cfg);
+            var rewrittenMetadataInitializerCalls =
+                RewriteArmV7RuntimeMetadataInitializerCalls(cfg, verifiedMetadataInitializer);
+            if (IsArmV7MetadataInitTraceTarget(method))
+            {
+                var rawCallsAfterRewrite = CountArmV7RuntimeMetadataInitializerCalls(cfg);
+                Console.WriteLine(
+                    $"[ARMV7_METADATA_INIT_TRACE] method={method.FullName}; metadata={method.AppContext.MetadataVersion}; " +
+                    $"helperFingerprint={verifiedMetadataInitializer}; rawCallsBefore={rawMetadataInitializerCalls}; " +
+                    $"rewritten={rewrittenMetadataInitializerCalls}; rawCallsAfter={rawCallsAfterRewrite}");
+            }
         }
         if (armV7ClassLayout245)
             RemoveArmV7CctorGuards(method, hasCctorFlagOffset: 0xBB, cctorFinishedOffset: 0x74);
@@ -611,6 +621,20 @@ public static class MetadataInitGuardRemover
 
         static bool IsArm64Call(uint instruction) => (instruction & 0xFC000000) == 0x94000000;
     }
+
+    private static bool IsArmV7MetadataInitTraceTarget(MethodAnalysisContext method) =>
+        method.DeclaringType?.FullName switch
+        {
+            "COW.UIModelCustomRoom" => method.Name == "InitDefaultCSSettingFromConfig",
+            "COW.TDMLikeShopConfigDataManager" => method.Name is "GetTDMLikeConfigName" or "GetShopConfigRes",
+            "COW.RoomCreateRuleDataManager" => method.Name is "GetFirstMapConfig" or "GetCSShopWeaponList",
+            _ => false,
+        };
+
+    private static int CountArmV7RuntimeMetadataInitializerCalls(ISILControlFlowGraph cfg) =>
+        cfg.Instructions.Count(instruction => instruction.IsCall
+            && instruction.Operands.FirstOrDefault() is Immediate immediate
+            && immediate.UnsignedValue == ArmV7RuntimeMetadataInitializerAddress);
 
     internal static int RewriteArmV7RuntimeMetadataInitializerCalls(
         ISILControlFlowGraph cfg, bool helperFingerprintVerified)
