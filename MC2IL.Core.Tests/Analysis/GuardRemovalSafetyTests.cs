@@ -696,6 +696,22 @@ public class GuardRemovalSafetyTests
             helperCall, klass, definitions), Is.True,
             "The slow-path call must match the fingerprinted R0-only Class::Init helper and exact class pointer.");
 
+        var finishedCheckBlock = graph.Blocks.Single(block => block.Instructions.Contains(finishedBranch));
+        var collectedRegion = new HashSet<Block>();
+        var regionCollected = MetadataInitGuardRemover.TryCollectRegion(
+            graph, finishedCheckBlock, slowBlock, mergeBlock, false, null, null, out collectedRegion,
+            additionalClassInitCall: candidate =>
+                MetadataInitGuardRemover.IsVerifiedArmV7ClassInitHelperCall(candidate, klass, definitions),
+            additionalRuntimeMemoryLoad: candidate =>
+                MetadataInitGuardRemover.IsEquivalentStaticFieldReload(
+                    candidate, guardBlock, mergeBlock, new HashSet<Block> { slowBlock }, definitions, klass));
+        Assert.That(regionCollected, Is.True,
+            $"The initializer slow path should be a removable region. Region blocks={string.Join(",", collectedRegion.Select(block => block.ID))}; successors={string.Join(",", slowBlock.Successors.Select(block => block.ID))}; predecessors={string.Join(",", slowBlock.Predecessors.Select(block => block.ID))}");
+
+        collectedRegion.Add(finishedCheckBlock);
+        Assert.That(MetadataInitGuardRemover.HasEscapingValues(graph, collectedRegion, mergeBlock), Is.False,
+            $"No locals defined by the class-init guard may escape. Region blocks={string.Join(",", collectedRegion.Select(block => block.ID))}; merge predecessors={string.Join(",", mergeBlock.Predecessors.Select(block => block.ID))}");
+
         MetadataInitGuardRemover.RemoveArmV7CctorGuards(
             graph, hasCctorFlagOffset: 0xBF, cctorFinishedOffset: 0x70,
             classInitHelperFingerprintVerified: true);
