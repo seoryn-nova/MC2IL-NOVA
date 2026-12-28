@@ -55,14 +55,14 @@ internal static class UnusedReceiverRecovery
                 && (type.IsAssignableTo(armV7Owner)
                     || MetadataResolver.IsSameType(type, armV7Owner)))
             {
-                var receiverIndex = call.OpCode == OpCode.CallVoid ? 1 : 2;
-                if (call.Operands.Count > receiverIndex
-                    && call.Operands[receiverIndex] is LocalVariable { Type.FullName:
+                var tdmReceiverIndex = call.OpCode == OpCode.CallVoid ? 1 : 2;
+                if (call.Operands.Count > tdmReceiverIndex
+                    && call.Operands[tdmReceiverIndex] is LocalVariable { Type.FullName:
                         "System.Boolean" or "System.Byte" or "System.SByte" or "System.Int16" or "System.UInt16"
                         or "System.Int32" or "System.UInt32" or "System.Int64" or "System.UInt64" }
                     && IgnoresArmV7Receiver(armV7Target, armV7))
                 {
-                    call.SetOperand(receiverIndex, self);
+                    call.SetOperand(tdmReceiverIndex, self);
                     // Deliberately retain call.NullCheckReceiver; it now checks 'this'.
                     continue;
                 }
