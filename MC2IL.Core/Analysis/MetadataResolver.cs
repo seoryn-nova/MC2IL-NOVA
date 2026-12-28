@@ -3369,6 +3369,9 @@ public static class MetadataResolver
             }
 
             var representedMethod = candidate.RepresentedMethod;
+            if (!IsMethodInfoCompatibleWithCallResult(call, representedMethod))
+                continue;
+
             var hiddenIndex = -1;
             var returnsViaHiddenBuffer =
                 representedMethod.AppContext.InstructionSet.CallingConventionResolver?
@@ -3402,6 +3405,31 @@ public static class MetadataResolver
         // The outer resolver still rejects it as a new target, so it cannot relabel
         // an unrelated shared native body.
         return callerFallback;
+    }
+
+    internal static bool IsMethodInfoCompatibleWithCallResult(
+        Instruction call, MethodAnalysisContext candidate)
+    {
+        // CallVoid deliberately discards the return value, so it does not constrain
+        // the represented method's return type. A value-returning Call does carry
+        // an explicit destination in operand 1.
+        if (call.OpCode != OpCode.Call)
+            return true;
+
+        if (candidate.IsVoid)
+            return false;
+
+        // Aggregate/value-type returns may use a hidden AAPCS buffer rather than
+        // the ordinary r0 destination. Keep those on the existing ABI validation path.
+        if (candidate.AppContext.InstructionSet.CallingConventionResolver?
+            .ReturnsViaHiddenBuffer(candidate) == true)
+            return true;
+
+        if (call.Operands.Count <= 1
+            || call.Operands[1] is not LocalVariable { Type: { } actualReturnType })
+            return true; // no reliable destination type; do not reject from missing evidence
+
+        return IsSameType(actualReturnType, candidate.ReturnType);
     }
 
     internal static bool IsCalleeMethodInfoCandidate(
