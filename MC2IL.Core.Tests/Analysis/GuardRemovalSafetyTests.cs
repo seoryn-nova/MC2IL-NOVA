@@ -520,7 +520,8 @@ public class GuardRemovalSafetyTests
         MetadataInitGuardRemover.Run(graph, 0xE0);
 
         Assert.That(graph.Instructions.Contains(call), Is.EqualTo(!remove));
-        Assert.That(graph.Instructions.Contains(flagLoad), Is.EqualTo(!remove));
+        Assert.That(flagLoad.OpCode, Is.EqualTo(remove ? OpCode.Nop : OpCode.Move),
+            "The proven guard-only native flag read must become a dead-code NOP; unrelated reads stay intact.");
         Assert.That(graph.Instructions.Contains(flagStore), Is.EqualTo(!remove));
         Assert.That(graph.Instructions.Any(i => i.OpCode == OpCode.ConditionalJump), Is.EqualTo(!remove));
     }
