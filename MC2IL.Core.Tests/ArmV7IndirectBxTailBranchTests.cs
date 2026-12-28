@@ -26,7 +26,7 @@ public class ArmV7IndirectBxTailBranchTests
         // 0x0084B778: bx r2
         // 0x0084B77C: 0x038E8C50 (literal pool, Capstone decodes as ORREQ)
         // 0x0084B780: 0x03801E44 (literal pool, Capstone decodes as ORREQ)
-        var hex = bxBytes + "508C8E03441E0038";
+        var hex = bxBytes + "508C8E03441E8003";
         var bytes = Convert.FromHexString(hex);
         var method = new SyntheticMethod { RawBytes = new MC2IL.Core.BinarySlice(bytes) };
 
