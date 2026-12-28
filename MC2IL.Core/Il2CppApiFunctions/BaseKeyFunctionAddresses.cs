@@ -124,6 +124,15 @@ public abstract class BaseKeyFunctionAddresses
         AttemptInstructionAnalysisToFillGaps();
 
         FindThunks();
+        Logger.InfoNewline(
+            $"[FFNOVA_KEY_FUNCTION_MAP] metadata=0x{il2cpp_codegen_initialize_runtime_metadata:X}; "
+            + $"metadataInline=0x{il2cpp_codegen_initialize_runtime_metadata_inline:X}; "
+            + $"classInitExport=0x{il2cpp_runtime_class_init_export:X}; "
+            + $"classInitActual=0x{il2cpp_runtime_class_init_actual:X}; "
+            + $"classInitCodegen=0x{il2cpp_codegen_runtime_class_init:X}; "
+            + $"exceptionRaiseExport=0x{il2cpp_raise_exception:X}; "
+            + $"exceptionRaiseVm=0x{il2cpp_vm_exception_raise:X}; "
+            + $"exceptionRaiseCodegen=0x{il2cpp_codegen_raise_exception:X}");
         InitializeResolvedAddresses();
     }
 
@@ -140,6 +149,9 @@ public abstract class BaseKeyFunctionAddresses
             Logger.VerboseNewline($"\t\tTarget Method Located at {targetMethod.MethodPointer}. Taking first CALL as the (version-specific) metadata initialization function...");
 
             var target = FindFirstCallTargetInMethod(targetMethod.MethodPointer);
+            Logger.InfoNewline(
+                $"[FFNOVA_KEY_FUNCTION_PROBE] Exception.get_Message=0x{targetMethod.MethodPointer:X}; "
+                + $"metadataVersion={_appContext.MetadataVersion}; firstDirectCall=0x{target:X}");
 
             if (target == 0)
             {
