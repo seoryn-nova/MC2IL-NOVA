@@ -1042,9 +1042,7 @@ public static class LocalVariables
             } destination
             && IsRefinableStaleArithmeticReference(priorType)
             && definitionCounts.TryGetValue(destination, out var count)
-            && count == 1
-            && instruction.Operands.Skip(1).All(operand =>
-                operand is Immediate || IntegerResultType(operand, method) != null))
+            && count == 1)
             .ToArray();
 
         var refined = new HashSet<Instruction>();
@@ -1055,7 +1053,9 @@ public static class LocalVariables
             changed = false;
             foreach (var instruction in eligible)
             {
-                if (refined.Contains(instruction))
+                if (refined.Contains(instruction)
+                    || !instruction.Operands.Skip(1).All(operand =>
+                        operand is Immediate || IntegerResultType(operand, method) != null))
                     continue;
 
                 if (!PropagateIntegerArithmetic(instruction, method))
