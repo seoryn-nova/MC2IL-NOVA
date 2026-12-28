@@ -739,4 +739,46 @@ public class IlGeneratorTests
         Assert.That(callerDefinition.CilMethodBody.ComputeMaxStack(), Is.GreaterThanOrEqualTo(1));
     }
 
+    [Test]
+    public void UnresolvedNativeDirectCallIsMarkedAsSemanticRecoveryWarning()
+    {
+        var app = MC2ILApi.CurrentAppContext!;
+        var systemTypes = app.SystemTypes;
+        var caller = new InjectedMethodAnalysisContext(
+            systemTypes.SystemObjectType,
+            "UnknownNativeCall",
+            systemTypes.SystemVoidType,
+            ReflectionMethodAttributes.Public | ReflectionMethodAttributes.Static,
+            []);
+
+        var result = new LocalVariable("result", new Register(null, "r0"), systemTypes.SystemObjectType);
+        caller.ControlFlowGraph = new ISILControlFlowGraph([
+            new Instruction(0, OpCode.Call, new Immediate(0x007A3B9C), result, new Immediate(1)),
+            new Instruction(1, OpCode.Return)
+        ]);
+        caller.Locals = [result];
+        caller.ParameterLocals = [];
+        caller.AnalysisWarnings = [];
+
+        var module = new ModuleDefinition("UnknownNativeCall.dll",
+            new AssemblyReference("mscorlib", new Version(4, 0, 0, 0)));
+        var callerType = new TypeDefinition("Tests", "UnknownNativeCall",
+            TypeAttributes.Public | TypeAttributes.Class);
+        module.TopLevelTypes.Add(callerType);
+        var methodDefinition = new MethodDefinition(
+            "Invoke",
+            MethodAttributes.Public | MethodAttributes.Static,
+            MethodSignature.CreateStatic(module.CorLibTypeFactory.Void));
+        callerType.Methods.Add(methodDefinition);
+
+        IlGenerator.GenerateIl(caller, methodDefinition);
+
+        Assert.That(caller.AnalysisWarnings,
+            Has.Some.Contains("CALL_TARGET_UNRESOLVED"));
+        Assert.That(caller.AnalysisWarnings,
+            Has.Some.Contains("0x007A3B9C"));
+        Assert.That(methodDefinition.CilMethodBody, Is.Not.Null);
+        Assert.That(methodDefinition.CilMethodBody!.ComputeMaxStack(), Is.GreaterThanOrEqualTo(1));
+    }
+
 }
