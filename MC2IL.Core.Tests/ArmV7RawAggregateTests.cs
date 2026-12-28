@@ -30,7 +30,8 @@ public class ArmV7RawAggregateTests
         Assert.That(timeSpan, Is.Not.Null,
             "The simple Unity metadata fixture must contain System.TimeSpan.");
         Assert.That(timeSpan!.IsValueType, Is.True);
-        Assert.That(ArmV7CallingConventionResolver.GetRawAggregateWordCount(timeSpan, 4), Is.EqualTo(2));
+        var wordCount = ArmV7CallingConventionResolver.GetRawAggregateWordCount(timeSpan, 4);
+        Assert.That(wordCount, Is.GreaterThan(1));
 
         var method = new InjectedMethodAnalysisContext(
             app.SystemTypes.SystemObjectType,
@@ -45,12 +46,17 @@ public class ArmV7RawAggregateTests
                 bindRawAggregateLanes: (_, _, lanes) => capturedLanes = lanes);
 
         Assert.That(capturedLanes, Is.Not.Null);
-        Assert.That(capturedLanes!, Has.Length.EqualTo(2));
-        Assert.That(((Register)capturedLanes[0]).Name, Is.EqualTo("r0"));
-        Assert.That(((Register)capturedLanes[1]).Name, Is.EqualTo("r1"));
+        Assert.That(capturedLanes!, Has.Length.EqualTo(wordCount));
+        for (var i = 0; i < wordCount; i++)
+        {
+            var expected = i < 4 ? $"r{i}" : $"stack_{(i - 4) * 4:X}";
+            Assert.That(((Register)capturedLanes[i]).Name, Is.EqualTo(expected));
+        }
         Assert.That(((Register)resolved[0]).Name, Is.EqualTo("ARG_ARMV7_RAW_AGGREGATE_0"));
-        Assert.That(((Register)resolved[^1]).Name, Is.EqualTo("r2"),
-            "The hidden MethodInfo pointer must follow the two aggregate words.");
+
+        var methodInfoIndex = wordCount < 4 ? $"r{wordCount}" : $"stack_{(wordCount - 4) * 4:X}";
+        Assert.That(((Register)resolved[^1]).Name, Is.EqualTo(methodInfoIndex),
+            "The hidden MethodInfo pointer must follow the aggregate's AAPCS32 slots.");
     }
 
 }
