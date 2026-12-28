@@ -110,9 +110,9 @@ public class ArmV7FieldAddressPhiTests
         Assert.That(load.MemoryAccessSize, Is.Null);
         Assert.That(load.OperandWidth, Is.Null);
 
+        var selectedValue = (LocalVariable)load.Operands[1];
         var valuePhi = merge.Instructions.Single(i =>
-            i.OpCode == OpCode.Phi && i.Destination is LocalVariable destination
-            && !ReferenceEquals(destination, method.Locals.First(l => l.IsThis)));
+            i.OpCode == OpCode.Phi && ReferenceEquals(i.Destination, selectedValue));
 
         Assert.That(valuePhi.Operands.Count, Is.EqualTo(3));
         Assert.That(valuePhi.Operands[1], Is.TypeOf<FieldReference>());
