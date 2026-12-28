@@ -815,6 +815,13 @@ public static class LocalVariables
     {
         foreach (var instruction in instructions)
         {
+            if (instruction.OpCode == OpCode.UnpackParameterWord
+                && instruction.Destination is LocalVariable unpackedWord)
+            {
+                unpackedWord.Type ??= method.AppContext.SystemTypes.SystemInt32Type;
+                continue;
+            }
+
             if (instruction.OpCode != OpCode.Move || instruction.Operands[0] is not LocalVariable destination)
                 continue;
 
