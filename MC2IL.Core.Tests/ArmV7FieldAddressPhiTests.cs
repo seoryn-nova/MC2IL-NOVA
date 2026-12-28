@@ -46,21 +46,23 @@ public class ArmV7FieldAddressPhiTests
         {
             IsThis = true
         };
-        var addressA = new LocalVariable("fieldAddressA", new Register(4, "R4", 1));
-        var addressB = new LocalVariable("fieldAddressB", new Register(4, "R4", 2));
-        var selectedAddress = new LocalVariable("selectedFieldAddress", new Register(4, "R4", 3));
-        var result = new LocalVariable("selectedList", new Register(0, "R0", 4), types.SystemStringType);
+        var addressA1 = new LocalVariable("fieldAddressA1", new Register(4, "R4", 1));
+        var addressA2 = new LocalVariable("fieldAddressA2", new Register(4, "R4", 2));
+        var addressB1 = new LocalVariable("fieldAddressB1", new Register(5, "R5", 1));
+        var addressB2 = new LocalVariable("fieldAddressB2", new Register(5, "R5", 2));
+        var addressA = new LocalVariable("fieldAddressA", new Register(4, "R4", 3));
+        var addressB = new LocalVariable("fieldAddressB", new Register(5, "R5", 3));
+        var selectedAddress = new LocalVariable("selectedFieldAddress", new Register(4, "R4", 4));
+        var result = new LocalVariable("selectedList", new Register(0, "R0", 5), types.SystemStringType);
 
-        var addA = new Instruction(0, OpCode.Add, addressA, receiver, new Immediate(32))
-        {
-            OperandWidth = 32
-        };
-        var addB = new Instruction(1, OpCode.Add, addressB, receiver, new Immediate(secondOffset))
-        {
-            OperandWidth = 32
-        };
-        var phi = new Instruction(2, OpCode.Phi, selectedAddress, addressA, addressB);
-        var load = new Instruction(3, OpCode.Move, result,
+        var addA1 = new Instruction(0, OpCode.Add, addressA1, receiver, new Immediate(32)) { OperandWidth = 32 };
+        var addA2 = new Instruction(1, OpCode.Add, addressA2, receiver, new Immediate(32)) { OperandWidth = 32 };
+        var addB1 = new Instruction(2, OpCode.Add, addressB1, receiver, new Immediate(secondOffset)) { OperandWidth = 32 };
+        var addB2 = new Instruction(3, OpCode.Add, addressB2, receiver, new Immediate(secondOffset)) { OperandWidth = 32 };
+        var phiA = new Instruction(4, OpCode.Phi, addressA, addressA1, addressA2);
+        var phiB = new Instruction(5, OpCode.Phi, addressB, addressB1, addressB2);
+        var outerPhi = new Instruction(6, OpCode.Phi, selectedAddress, addressA, addressB);
+        var load = new Instruction(7, OpCode.Move, result,
             new MemoryOperand(selectedAddress, null, 0, 0))
         {
             MemoryAccessSize = _appContext.Binary.PointerSizeBytes,
@@ -68,31 +70,47 @@ public class ArmV7FieldAddressPhiTests
         };
 
         var graph = new ISILControlFlowGraph(new List<Instruction>());
-        var left = new Block { ID = graph.Blocks.Count };
-        var right = new Block { ID = graph.Blocks.Count + 1 };
-        var merge = new Block { ID = graph.Blocks.Count + 2 };
+        var a1Block = new Block { ID = graph.Blocks.Count };
+        var a2Block = new Block { ID = graph.Blocks.Count + 1 };
+        var b1Block = new Block { ID = graph.Blocks.Count + 2 };
+        var b2Block = new Block { ID = graph.Blocks.Count + 3 };
+        var aMerge = new Block { ID = graph.Blocks.Count + 4 };
+        var bMerge = new Block { ID = graph.Blocks.Count + 5 };
+        var merge = new Block { ID = graph.Blocks.Count + 6 };
+        graph.Blocks.AddRange([a1Block, a2Block, b1Block, b2Block, aMerge, bMerge, merge]);
 
-        graph.Blocks.Add(left);
-        graph.Blocks.Add(right);
-        graph.Blocks.Add(merge);
-        graph.EntryBlock.Successors.Add(left);
-        graph.EntryBlock.Successors.Add(right);
-        left.Predecessors.Add(graph.EntryBlock);
-        right.Predecessors.Add(graph.EntryBlock);
-        left.Successors.Add(merge);
-        right.Successors.Add(merge);
-        merge.Predecessors.Add(left);
-        merge.Predecessors.Add(right);
+        foreach (var predecessor in new[] { a1Block, a2Block, b1Block, b2Block })
+        {
+            graph.EntryBlock.Successors.Add(predecessor);
+            predecessor.Predecessors.Add(graph.EntryBlock);
+        }
+
+        a1Block.Successors.Add(aMerge);
+        a2Block.Successors.Add(aMerge);
+        aMerge.Predecessors.AddRange([a1Block, a2Block]);
+        b1Block.Successors.Add(bMerge);
+        b2Block.Successors.Add(bMerge);
+        bMerge.Predecessors.AddRange([b1Block, b2Block]);
+        aMerge.Successors.Add(merge);
+        bMerge.Successors.Add(merge);
+        merge.Predecessors.AddRange([aMerge, bMerge]);
         merge.Successors.Add(graph.ExitBlock);
         graph.ExitBlock.Predecessors.Add(merge);
 
-        left.Instructions.Add(addA);
-        right.Instructions.Add(addB);
-        merge.Instructions.Add(phi);
+        a1Block.Instructions.Add(addA1);
+        a2Block.Instructions.Add(addA2);
+        b1Block.Instructions.Add(addB1);
+        b2Block.Instructions.Add(addB2);
+        aMerge.Instructions.Add(phiA);
+        bMerge.Instructions.Add(phiB);
+        merge.Instructions.Add(outerPhi);
         merge.Instructions.Add(load);
 
         method.ControlFlowGraph = graph;
-        method.Locals.AddRange([receiver, addressA, addressB, selectedAddress, result]);
+        method.Locals.AddRange([
+            receiver, addressA1, addressA2, addressB1, addressB2,
+            addressA, addressB, selectedAddress, result
+        ]);
         return (owner, method, receiver, load, merge);
     }
 
