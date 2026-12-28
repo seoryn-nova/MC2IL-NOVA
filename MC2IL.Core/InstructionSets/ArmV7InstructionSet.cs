@@ -1558,6 +1558,46 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
             return true;
         }
 
+        private bool LiftDoublewordMemory(
+            ArmInstruction instruction,
+            Register firstRegister,
+            Register secondRegister,
+            IOperand? address)
+        {
+            // The initial real-binary cases use ordinary base+immediate addressing
+            // without writeback. Keep unhandled writeback/indexed forms explicit
+            // rather than silently approximating their address update semantics.
+            if (address == null || instruction.Details.WriteBack)
+                return false;
+
+            IOperand? secondAddress = address switch
+            {
+                MemoryOperand memory => new MemoryOperand(
+                    memory.Base, memory.Index, unchecked(memory.Addend + 4), memory.Scale),
+                StackOffset stack => new StackOffset(unchecked(stack.Offset + 4)),
+                _ => null
+            };
+            if (secondAddress == null)
+                return false;
+
+            var load = instruction.Id == ArmInstructionId.ARM_INS_LDRD;
+            if (!load && instruction.Id != ArmInstructionId.ARM_INS_STRD)
+                return false;
+
+            var first = load
+                ? Move(firstRegister, address)
+                : Add(OpCode.Move, address, firstRegister);
+            var second = load
+                ? Move(secondRegister, secondAddress)
+                : Add(OpCode.Move, secondAddress, secondRegister);
+
+            first.MemoryAccessSize = 4;
+            first.OperandWidth = 32;
+            second.MemoryAccessSize = 4;
+            second.OperandWidth = 32;
+            return true;
+        }
+
         private bool LiftMemory(ArmInstruction instruction, Register reg, IOperand? address)
         {
             if (address == null)
