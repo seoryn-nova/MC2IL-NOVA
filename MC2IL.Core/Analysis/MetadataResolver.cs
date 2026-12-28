@@ -3021,37 +3021,68 @@ public static class MetadataResolver
         IReadOnlyDictionary<LocalVariable, Instruction> definitions)
     {
         var firstArg = call.OpCode == OpCode.CallVoid ? 1 : 2;
-        var candidates = new List<RuntimeMethodInfoAnalysisContext>();
-
-        // ARMv7 call sites can carry two MethodInfo values at once:
-        // the concrete target MethodRef (often in r2) and the current caller's
-        // MethodInfo (often in r3). The latter is not the callee hidden argument.
-        // Collect in ABI/register scan order, then prefer a non-caller candidate.
-        for (var i = call.Operands.Count - 1; i >= firstArg; i--)
-            if (ResolveMethodInfo(call.Operands[i], definitions, []) is { } candidate)
-                candidates.Add(candidate);
-
-        return SelectMethodInfoArgument(candidates, caller);
-    }
-
-    internal static RuntimeMethodInfoAnalysisContext? SelectMethodInfoArgument(
-        IEnumerable<RuntimeMethodInfoAnalysisContext> candidates,
-        MethodAnalysisContext caller)
-    {
         RuntimeMethodInfoAnalysisContext? callerFallback = null;
-        foreach (var candidate in candidates)
-        {
-            if (!ReferenceEquals(candidate.RepresentedMethod, caller))
-                return candidate;
 
-            // Preserve recursive/self calls when the caller MethodInfo is the only
-            // runtime method handle available. Prefer a distinct callee handle whenever
-            // one is present; the AAPCS32 hidden-slot equality check below remains final.
-            callerFallback ??= candidate;
+        // A call can keep the caller MethodInfo live beside the callee MethodInfo, and
+        // may also carry unrelated MethodInfo values in stack-spilled temporaries.
+        // Do not choose merely the last typed value. A callee candidate is accepted only
+        // when it occupies the exact hidden MethodInfo slot computed from its signature.
+        for (var i = call.Operands.Count - 1; i >= firstArg; i--)
+        {
+            if (ResolveMethodInfo(call.Operands[i], definitions, []) is not { } candidate)
+                continue;
+
+            if (ReferenceEquals(candidate.RepresentedMethod, caller))
+            {
+                callerFallback ??= candidate;
+                continue;
+            }
+
+            var representedMethod = candidate.RepresentedMethod;
+            var hiddenIndex = -1;
+            var returnsViaHiddenBuffer =
+                representedMethod.AppContext.InstructionSet.CallingConventionResolver?
+                    .ReturnsViaHiddenBuffer(representedMethod) == true;
+            var receiverIndex = firstArg + (returnsViaHiddenBuffer ? 1 : 0);
+
+            if (representedMethod.AppContext.InstructionSet.CallingConventionResolver
+                is ArmV7CallingConventionResolver armV7Resolver)
+            {
+                if (!armV7Resolver.TryGetMethodInfoOperandIndex(
+                        representedMethod, caller, call, firstArg, out hiddenIndex))
+                    continue;
+            }
+            else
+            {
+                hiddenIndex = receiverIndex
+                    + (representedMethod.IsStatic ? 0 : 1)
+                    + representedMethod.Parameters.Count;
+            }
+
+            if (hiddenIndex != i || hiddenIndex < 0 || hiddenIndex >= call.Operands.Count)
+                continue;
+
+            var hiddenMethodInfo = ResolveMethodInfo(call.Operands[hiddenIndex], definitions, []);
+            if (IsCalleeMethodInfoCandidate(
+                    candidate, caller, i, hiddenIndex, hiddenMethodInfo))
+                return candidate;
         }
 
+        // A caller MethodInfo is retained only as a fallback for recursive/self calls.
+        // The outer resolver still rejects it as a new target, so it cannot relabel
+        // an unrelated shared native body.
         return callerFallback;
     }
+
+    internal static bool IsCalleeMethodInfoCandidate(
+        RuntimeMethodInfoAnalysisContext candidate,
+        MethodAnalysisContext caller,
+        int candidateOperandIndex,
+        int expectedHiddenOperandIndex,
+        RuntimeMethodInfoAnalysisContext? hiddenSlotMethodInfo) =>
+        !ReferenceEquals(candidate.RepresentedMethod, caller)
+        && candidateOperandIndex == expectedHiddenOperandIndex
+        && ReferenceEquals(candidate, hiddenSlotMethodInfo);
 
     internal static void RecoverDelegateTargets(MethodAnalysisContext method)
     {
