@@ -2422,10 +2422,10 @@ public static class MetadataResolver
                 methodInfo = GetMethodInfoArgument(instruction, definitions);
             }
 
-            var traceFfnovaGetData = method.FullName ==
+            var traceFfnovaMethodInfo = method.FullName ==
                 "COW.TDMLikeShopConfigDataManager::GetTDMLikeConfigName"
                 && callTarget is Immediate { UnsignedValue: 0x01F1387C };
-            if (traceFfnovaGetData)
+            if (traceFfnovaMethodInfo)
             {
                 var candidates = method.AppContext.MethodsByAddress.TryGetValue(0x01F1387C, out var targetCandidates)
                     ? string.Join(" || ", targetCandidates.Take(12).Select(candidate =>
@@ -2441,7 +2441,7 @@ public static class MetadataResolver
                 var rawOperands = string.Join(" | ", instruction.Operands.Select((operand, index) =>
                     $"{index}:{operand}<{(operand as LocalVariable)?.Type?.FullName ?? operand.GetType().Name}>"));
                 Console.Error.WriteLine(
-                    $"[FFNOVA_GETDATA_METHODINFO] stage=initial; call={instruction}; " +
+                    $"[FFNOVA_METHODINFO_TRACE] stage=initial; call={instruction}; " +
                     $"methodInfo={(resolved?.GetType().Name ?? "<none>")}:{resolved?.FullNameWithSignature ?? "<none>"}; " +
                     $"methodRef={(concrete?.MethodRef?.ToString() ?? "<none>")}; typeArgs=[{typeArgs}]; methodArgs=[{methodArgs}]; " +
                     $"candidates={candidates}; operands=[{rawOperands}]");
@@ -2464,7 +2464,7 @@ public static class MetadataResolver
                             $"methodArgs=[{(concreteInfo == null ? "<not-concrete>" : string.Join(",", concreteInfo.MethodGenericParameters.Select(type => type.FullName)))}]";
                     }));
                 Console.Error.WriteLine(
-                    $"[FFNOVA_GETDATA_METHODINFO] stage=operand-scan; chosen={methodInfo?.RepresentedMethod.FullNameWithSignature ?? "<none>"}; " +
+                    $"[FFNOVA_METHODINFO_TRACE] stage=operand-scan; chosen={methodInfo?.RepresentedMethod.FullNameWithSignature ?? "<none>"}; " +
                     $"resolvedOperands={operandMethodInfos}; allOperands={string.Join(" || ", instruction.Operands.Select((operand, index) => $"{index}:{operand}<{(operand as LocalVariable)?.Type?.GetType().Name ?? operand.GetType().Name}>"))}");
             }
 
@@ -2510,19 +2510,19 @@ public static class MetadataResolver
 
             if (hiddenParamIndex < 0 || hiddenParamIndex >= instruction.Operands.Count)
             {
-                if (traceFfnovaGetData)
-                    Console.Error.WriteLine($"[FFNOVA_GETDATA_METHODINFO] stage=hidden-index-invalid; represented={representedMethod.FullNameWithSignature}; firstArg={firstArg}; receiver={receiverIndex}; hiddenIndex={hiddenParamIndex}; operands={instruction.Operands.Count}");
+                if (traceFfnovaMethodInfo)
+                    Console.Error.WriteLine($"[FFNOVA_METHODINFO_TRACE] stage=hidden-index-invalid; represented={representedMethod.FullNameWithSignature}; firstArg={firstArg}; receiver={receiverIndex}; hiddenIndex={hiddenParamIndex}; operands={instruction.Operands.Count}");
                 continue;
             }
 
             var hiddenOperand = instruction.Operands[hiddenParamIndex];
             var hiddenMethodInfo = ResolveMethodInfo(hiddenOperand, definitions, []);
-            if (traceFfnovaGetData)
+            if (traceFfnovaMethodInfo)
             {
                 var hidden = hiddenMethodInfo?.RepresentedMethod;
                 var hiddenConcrete = hidden as ConcreteGenericMethodAnalysisContext;
                 Console.Error.WriteLine(
-                    $"[FFNOVA_GETDATA_METHODINFO] stage=hidden-slot; represented={representedMethod.GetType().Name}:{representedMethod.FullNameWithSignature}; " +
+                    $"[FFNOVA_METHODINFO_TRACE] stage=hidden-slot; represented={representedMethod.GetType().Name}:{representedMethod.FullNameWithSignature}; " +
                     $"hiddenIndex={hiddenParamIndex}; hiddenOperand={hiddenOperand}; hiddenType={(hiddenOperand as LocalVariable)?.Type?.FullName ?? hiddenOperand.GetType().Name}; " +
                     $"hidden={hidden?.GetType().Name}:{hidden?.FullNameWithSignature ?? "<none>"}; " +
                     $"hiddenMethodRef={(hiddenConcrete?.MethodRef?.ToString() ?? "<none>")}; " +
