@@ -535,9 +535,7 @@ public static class MetadataInitGuardRemover
             // in r0 and initializes the native metadata slot. Its TypeAnalysisContext
             // handle is already present as the call operand; on the managed side,
             // CLR metadata/type resolution replaces this process-global native slot.
-            var operands = instruction.Operands.ToArray();
-            operands[0] = new StringLiteral(InitializeRuntimeMetadata);
-            instruction.SetOperands(operands);
+            instruction.SetOperand(0, new StringLiteral(InitializeRuntimeMetadata));
             rewritten++;
         }
 
@@ -565,7 +563,8 @@ public static class MetadataInitGuardRemover
         for (var i = 0; i < decoded.Length; i++)
             decoded[i] = (byte)(raw[i] ^ 0x1F);
 
-        var digest = Convert.ToHexString(SHA256.HashData(decoded));
+        using var sha256 = SHA256.Create();
+        var digest = BitConverter.ToString(sha256.ComputeHash(decoded.ToArray())).Replace("-", string.Empty);
         return string.Equals(digest, ArmV7RuntimeMetadataInitializerSha256, StringComparison.Ordinal);
     }
 
