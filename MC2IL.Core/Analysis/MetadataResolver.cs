@@ -1659,6 +1659,7 @@ public static class MetadataResolver
             if (targetMethods is not [{ } singleTargetMethod])
                 continue;
 
+            callInstruction.CaptureOriginalUnresolvedCall();
             callInstruction.SetOperand(0, singleTargetMethod);
             singleTargetMethod.AppContext.InstructionSet.CallingConventionResolver?.RemapRawArguments(callInstruction, singleTargetMethod, method);
         }
@@ -2071,6 +2072,7 @@ public static class MetadataResolver
             if (AreInterchangeable(candidates))
             {
                 var preferred = PreferredOf(candidates);
+                instruction.CaptureOriginalUnresolvedCall();
                 instruction.SetOperand(0, preferred);
                 preferred.AppContext.InstructionSet.CallingConventionResolver?.RemapRawArguments(instruction, preferred, method);
                 changed = true;
@@ -2102,6 +2104,7 @@ public static class MetadataResolver
             if (match == null)
                 continue;
 
+            instruction.CaptureOriginalUnresolvedCall();
             instruction.SetOperand(0, match);
             match.AppContext.InstructionSet.CallingConventionResolver?.RemapRawArguments(instruction, match, method);
             changed = true;
@@ -2652,6 +2655,7 @@ public static class MetadataResolver
                 discardedEntryLoads.Add(entryLoad);
             }
 
+            instruction.CaptureOriginalUnresolvedCall();
             instruction.SetOperand(0, representedMethod);
             representedMethod.AppContext.InstructionSet.CallingConventionResolver?.RemapRawArguments(instruction, representedMethod, method);
             changed = true;
