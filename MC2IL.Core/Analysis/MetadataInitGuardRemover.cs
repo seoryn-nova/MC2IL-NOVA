@@ -155,31 +155,81 @@ public static class MetadataInitGuardRemover
         var discardedLoads = new HashSet<Instruction>();
         foreach (var guard in cfg.Blocks.ToArray())
         {
-            // ARMv7 24.1/24.5 calls ClassInit only when has_cctor is set and cctor_finished is zero.
-            if (guard.Successors.Count != 2 || guard.Instructions.LastOrDefault() is not
-                    { OpCode: OpCode.ConditionalJump, Operands: [Block merge, LocalVariable condition] }
-                || !guard.Successors.Contains(merge)
-                || !TryGetClassFlagTest(condition, definitions, hasCctorFlagOffset, hasCctorMask,
-                    out var flagLoad, out var klass, out var trueWhenSet)
-                || trueWhenSet || flagLoad.MemoryAccessSize != 1)
+            void TraceSkip(string reason)
+            {
+                if (traceTarget)
+                    Console.WriteLine($"[ARMV7_CCTOR_SKIP] method={guard.ID}; reason={reason}; predecessors={string.Join(",", guard.Predecessors.Select(block => block.ID))}; successors={string.Join(",", guard.Successors.Select(block => block.ID))}");
+            }
+
+            if (guard.Successors.Count != 2
+                || guard.Instructions.LastOrDefault() is not
+                    { OpCode: OpCode.ConditionalJump, Operands: [Block candidateMerge, LocalVariable condition] }
+                || !guard.Successors.Contains(candidateMerge))
+            {
+                TraceSkip("guard-shape");
                 continue;
+            }
+
+            var merge = candidateMerge;
+            if (!TryGetClassFlagTest(condition, definitions, hasCctorFlagOffset, hasCctorMask,
+                    out var flagLoad, out var klass, out var trueWhenSet))
+            {
+                TraceSkip("has-cctor-test-not-recognized");
+                continue;
+            }
+            if (trueWhenSet || flagLoad.MemoryAccessSize != 1)
+            {
+                TraceSkip($"has-cctor-polarity-or-width trueWhenSet={trueWhenSet}; width={flagLoad.MemoryAccessSize}");
+                continue;
+            }
 
             var finishedCheck = guard.Successors.First(successor => successor != merge);
-            if (finishedCheck.Predecessors is not [var predecessor] || predecessor != guard
-                || finishedCheck.Successors.Count != 2 || !finishedCheck.Successors.Contains(merge)
-                || finishedCheck.Instructions.LastOrDefault() is not
-                    { OpCode: OpCode.ConditionalJump, Operands: [Block ready, LocalVariable finished] } branch
-                || ready != merge
-                || !definitions.TryGetValue(finished, out var comparison)
-                || comparison is not { OpCode: OpCode.CheckNotEqual, Operands: [_, LocalVariable value, Immediate { Value: 0 }] }
-                || !definitions.TryGetValue(value, out var finishedLoad)
+            if (finishedCheck.Predecessors is not [var predecessor] || predecessor != guard)
+            {
+                TraceSkip($"finished-check-predecessor count={finishedCheck.Predecessors.Count}");
+                continue;
+            }
+            if (finishedCheck.Successors.Count != 2 || !finishedCheck.Successors.Contains(merge))
+            {
+                TraceSkip($"finished-check-successors count={finishedCheck.Successors.Count}; contains-merge={finishedCheck.Successors.Contains(merge)}");
+                continue;
+            }
+            if (finishedCheck.Instructions.LastOrDefault() is not
+                    { OpCode: OpCode.ConditionalJump, Operands: [Block ready, LocalVariable finished] } branch)
+            {
+                TraceSkip("finished-check-branch-not-recognized");
+                continue;
+            }
+            if (ready != merge)
+            {
+                TraceSkip($"finished-check-ready-target={ready.ID}; expected={merge.ID}");
+                continue;
+            }
+            if (!definitions.TryGetValue(finished, out var comparison)
+                || comparison is not { OpCode: OpCode.CheckNotEqual, Operands: [_, LocalVariable value, Immediate { Value: 0 }] })
+            {
+                TraceSkip("cctor-finished-comparison-not-recognized");
+                continue;
+            }
+            if (!definitions.TryGetValue(value, out var finishedLoad)
                 || finishedLoad is not { OpCode: OpCode.Move, MemoryAccessSize: 4, Operands: [_, MemoryOperand
                     { Base: LocalVariable checkedClass, Index: null, Scale: 0, Addend: var finishedOffset }] }
-                || finishedOffset != cctorFinishedOffset
-                || !ReferenceEquals(klass, checkedClass)
-                || !finishedCheck.Instructions.All(instruction => instruction == branch || instruction == finishedLoad
-                    || IsSideEffectFree(instruction) && instruction is not { OpCode: OpCode.Move, Operands: [_, MemoryOperand] }))
+                || finishedOffset != cctorFinishedOffset)
+            {
+                TraceSkip("cctor-finished-load-not-recognized");
                 continue;
+            }
+            if (!ReferenceEquals(klass, checkedClass))
+            {
+                TraceSkip($"class-pointer-mismatch guard={klass}; finished={checkedClass}");
+                continue;
+            }
+            if (!finishedCheck.Instructions.All(instruction => instruction == branch || instruction == finishedLoad
+                    || IsSideEffectFree(instruction) && instruction is not { OpCode: OpCode.Move, Operands: [_, MemoryOperand] }))
+            {
+                TraceSkip("finished-check-has-extra-side-effect-or-memory-read");
+                continue;
+            }
 
             var slow = finishedCheck.Successors.First(successor => successor != merge);
             bool IsValidatedRawClassInitCall(Instruction candidate) =>
@@ -198,23 +248,34 @@ public static class MetadataInitGuardRemover
                 classInitHelperFingerprintVerified
                     && IsEquivalentStaticFieldReload(candidate, guard, merge, [slow], definitions, klass);
 
-            if (!TryCollectRegion(cfg, finishedCheck, slow, merge, false, null, null, out var region,
-                    additionalClassInitCall: IsValidatedRawClassInitCall,
-                    additionalRuntimeMemoryLoad: candidate =>
-                        IsVerifiedClassInitFinishedRead(candidate)
-                        || IsEquivalentVerifiedStaticFieldsReload(candidate))
-                || !region.SelectMany(block => block.Instructions).Any(i =>
-                    InitializesClass(i, klass, definitions) || IsValidatedRawClassInitCall(i)))
+            var regionCollected = TryCollectRegion(cfg, finishedCheck, slow, merge, false, null, null, out var region,
+                additionalClassInitCall: IsValidatedRawClassInitCall,
+                additionalRuntimeMemoryLoad: candidate =>
+                    IsVerifiedClassInitFinishedRead(candidate)
+                    || IsEquivalentVerifiedStaticFieldsReload(candidate));
+            if (!regionCollected)
+            {
+                TraceSkip($"initializer-region-rejected slow={slow.ID}; classInitFingerprint={classInitHelperFingerprintVerified}");
                 continue;
+            }
+            if (!region.SelectMany(block => block.Instructions).Any(i =>
+                    InitializesClass(i, klass, definitions) || IsValidatedRawClassInitCall(i)))
+            {
+                TraceSkip($"initializer-region-has-no-validated-class-init slow={slow.ID}; calls={string.Join(" | ", region.SelectMany(block => block.Instructions).Where(instruction => instruction.IsCall))}");
+                continue;
+            }
 
             region.Add(finishedCheck);
             if (HasEscapingValues(cfg, region, merge))
+            {
+                TraceSkip($"initializer-region-has-escaping-values slow={slow.ID}; region={string.Join(",", region.Select(block => block.ID))}");
                 continue;
+            }
 
+            if (traceTarget)
+                Console.WriteLine($"[ARMV7_CCTOR_REMOVE] guard={guard.ID}; finished={finishedCheck.ID}; slow={slow.ID}; merge={merge.ID}; flag={flagLoad}; class={klass}");
             Excise(cfg, guard, finishedCheck, merge, region);
             discardedLoads.Add(flagLoad);
-            // The proven runtime guard can reload its class from a metadata slot. Keep the
-            // reload if any live operation still needs it, and never discard an object read here.
             if (definitions.TryGetValue(klass, out var reload)
                 && reload is { OpCode: OpCode.Move, MemoryAccessSize: 4, Operands: [_, MemoryOperand
                     { Base: LocalVariable slot, Index: null, Scale: 0, Addend: 0 }] }
@@ -224,7 +285,6 @@ public static class MetadataInitGuardRemover
                     and not (RuntimeMethodInfoAnalysisContext or RuntimeFieldInfoAnalysisContext or StaticFieldStorageTypeAnalysisContext)] })
                 discardedLoads.Add(reload);
         }
-
         if (discardedLoads.Count != 0)
             DeadCodeEliminator.Run(cfg, discardedLoads);
     }
