@@ -1463,15 +1463,10 @@ public static class MetadataResolver
 
         try
         {
+            // A bare object reference is a receiver, not an address of one of its
+            // fields. Field addresses must be proven through an explicit 32-bit Add.
             if (local.Type != null && IlGenerator.IsManagedReference(local.Type))
-            {
-                if (!ReferenceEquals(local.Type, declaringType)
-                    || !local.IsThis)
-                    return false;
-
-                baseLocal = local;
                 return false;
-            }
 
             if (!definitions.TryGetValue(local, out var definition))
                 return false;
