@@ -1694,17 +1694,29 @@ public static class MetadataResolver
             return false;
         }
 
+        var definitions = new Dictionary<LocalVariable, Instruction>();
+        foreach (var instruction in method.ControlFlowGraph!.Instructions)
+            if (instruction.Destination is LocalVariable destination)
+                definitions[destination] = instruction;
+
         var firstArgumentIndex = callInstruction.OpCode == OpCode.CallVoid ? 1 : 2;
         var firstArgument = callInstruction.Operands.Count > firstArgumentIndex
             ? callInstruction.Operands[firstArgumentIndex]
             : null;
         Trace($"ENTER opcode={callInstruction.OpCode}; operands={callInstruction.Operands.Count}; "
             + $"firstArgumentIndex={firstArgumentIndex}; firstArgument={firstArgument}; call={callInstruction}");
-        if (firstArgument is not Immediate { Value: 0 })
+        if (!TryResolveImmediateOperand(firstArgument, definitions, out var firstArgumentValue)
+            || firstArgumentValue != 0)
         {
-            Trace("SKIP first argument is not immediate zero.");
+            Trace($"SKIP first argument does not resolve to zero; resolved={(TryResolveImmediateOperand(firstArgument, definitions, out var resolvedArgument) ? resolvedArgument.ToString() : "<unknown>")}.");
             return false;
         }
+
+        // Some optimized ARMv7 bodies materialize the zero argument in r0 and SSA
+        // represents it as one or more local Move definitions. Accept that exact
+        // constant-copy chain, but still require the incoming branch to prove that
+        // a managed reference is null before rewriting this native helper to Throw.
+        Trace($"ZERO_ARGUMENT_PROVEN value={firstArgumentValue}; source={firstArgument}");
 
         // A null-check helper is only accepted on a single incoming branch edge.
         // Ambiguous joins and calls without an explicit null test remain unresolved.
@@ -1745,11 +1757,6 @@ public static class MetadataResolver
                 + $"callBlock={callBlock.ID}; predecessor={predecessor.ID}.");
             return false;
         }
-
-        var definitions = new Dictionary<LocalVariable, Instruction>();
-        foreach (var instruction in method.ControlFlowGraph!.Instructions)
-            if (instruction.Destination is LocalVariable destination)
-                definitions[destination] = instruction;
 
         var conditionProved = TryProveReferenceIsZero(
             branch.Operands[1],
@@ -1792,6 +1799,33 @@ public static class MetadataResolver
         exceptionType = method.AppContext.ResolveContextForType(reflectionType);
         Trace($"RESOLVED as throw {exceptionType.FullName} from the proven null-reference edge.");
         return true;
+    }
+
+    internal static bool TryResolveImmediateOperand(
+        IOperand? operand,
+        IReadOnlyDictionary<LocalVariable, Instruction> definitions,
+        out long value)
+    {
+        var visited = new HashSet<LocalVariable>();
+        for (var depth = 0; depth < 16; depth++)
+        {
+            if (operand is Immediate immediate)
+            {
+                value = immediate.Value;
+                return true;
+            }
+
+            if (operand is not LocalVariable local
+                || !visited.Add(local)
+                || !definitions.TryGetValue(local, out var definition)
+                || definition is not { OpCode: OpCode.Move, Operands: [_, var source] })
+                break;
+
+            operand = source;
+        }
+
+        value = 0;
+        return false;
     }
 
     private static bool TryProveReferenceIsZero(
