@@ -59,18 +59,28 @@ public class ArmV7SkipDataInstructionTests
 
         var lifted = new ArmV7InstructionSet.Lifter(method, body).Lift();
 
-        var unsupportedInstructions = lifted
+        var unsupportedDiagnostics = lifted
             .Where(instruction => instruction.OpCode == OpCode.NotImplemented)
+            .Select(instruction => instruction.Operands.FirstOrDefault())
+            .OfType<StringLiteral>()
+            .Select(literal => literal.Value)
             .ToArray();
-        Assert.That(unsupportedInstructions, Is.Not.Empty);
+        Assert.That(unsupportedDiagnostics, Is.Not.Empty);
 
-        foreach (var unsupported in unsupportedInstructions)
+        // The Capstone Skip Data sample contains both valid but unsupported ARM
+        // instructions and records marked as skipped data. Check the skipped records
+        // by their exact byte/address provenance; do not assume every NotImplemented
+        // instruction came from an ARM_INS_INVALID record.
+        var skippedRecords = body.Where(instruction => instruction.IsSkippedData).ToArray();
+        Assert.That(skippedRecords, Is.Not.Empty);
+        foreach (var skipped in skippedRecords)
         {
-            Assert.That(unsupported.Operands[0], Is.TypeOf<StringLiteral>());
-            var diagnostic = ((StringLiteral)unsupported.Operands[0]).Value;
-            Assert.That(diagnostic, Does.Contain("ARMv7[ARM_INS_INVALID]"));
-            Assert.That(diagnostic, Does.Contain("bytes="));
-            Assert.That(diagnostic, Does.Contain("address=0x"));
+            var bytesHex = Convert.ToHexString(skipped.Bytes);
+            var address = $"address=0x{skipped.Address:X}";
+            Assert.That(unsupportedDiagnostics.Any(diagnostic =>
+                diagnostic.Contains($"bytes={bytesHex}", StringComparison.Ordinal)
+                && diagnostic.Contains(address, StringComparison.Ordinal)), Is.True,
+                $"Skipped-data record {bytesHex} at {address} must retain its native provenance.");
         }
     }
 }
