@@ -2,6 +2,7 @@ using System;
 using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Linq;
+using System.Security.Cryptography;
 using Gee.External.Capstone.Arm;
 using MC2IL.Core.Api;
 using MC2IL.Core.Il2CppApiFunctions;
@@ -15,6 +16,33 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
 {
     private static readonly ArmV7CallingConventionResolver Convention = new();
     public override BaseCallingConventionResolver CallingConventionResolver => Convention;
+
+    private const ulong FreeFire1622SignedDividePltAddress = 0x0057F0A0;
+    private const ulong FreeFire1622SignedDivideGotSlot = 0x040E10B4;
+    private const uint FreeFire1622SignedDivideTarget = 0x007EECD4;
+    private const int FreeFire1622SignedDivideBodyLength = 220;
+    private const string FreeFire1622SignedDivideBodySha256 =
+        "515A570BC3116E1E10C989E92352A967A515A57143988297F554D5B66CB7574E";
+    private static readonly byte[] FreeFire1622SignedDividePltBytes =
+        Convert.FromHexString("3BC68FE262CA8CE20CF0BCE5");
+
+    internal static bool MatchesFreeFire1622SignedDividePltFingerprint(
+        ulong callAddress, float metadataVersion, ReadOnlySpan<byte> pltBytes,
+        uint gotTarget, ReadOnlySpan<byte> helperBody)
+    {
+        if (callAddress != FreeFire1622SignedDividePltAddress
+            || metadataVersion != 24.1f
+            || gotTarget != FreeFire1622SignedDivideTarget
+            || pltBytes.Length != FreeFire1622SignedDividePltBytes.Length
+            || helperBody.Length != FreeFire1622SignedDivideBodyLength
+            || !pltBytes.SequenceEqual(FreeFire1622SignedDividePltBytes))
+            return false;
+
+        using var sha256 = SHA256.Create();
+        var digest = BitConverter.ToString(sha256.ComputeHash(helperBody.ToArray()))
+            .Replace("-", string.Empty);
+        return string.Equals(digest, FreeFire1622SignedDivideBodySha256, StringComparison.Ordinal);
+    }
 
     public override BinarySlice GetRawBytesForMethod(
     MethodAnalysisContext context,
@@ -2074,6 +2102,14 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
 
         private void Call(ulong address)
         {
+            // Free Fire 1.62.2 routes signed integer division through an ELF PLT/GOT
+            // entry instead of an ARM SDIV instruction. A stale generic MethodInfo
+            // can otherwise misidentify this PLT call as List<T>.get_Item. Rewrite it
+            // only when the PLT bytes, R_ARM_RELATIVE GOT target and complete 220-byte
+            // native __aeabi_idiv-style helper all match the pinned 2018/24.1 profile.
+            if (TryLiftFreeFire1622SignedDividePlt(address))
+                return;
+
             if (TryGetMethodCandidates(address, out var candidates, out var matchedAddress))
             {
                 address = matchedAddress;
@@ -2108,6 +2144,49 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
             // runs before stack analysis for unique targets and after SSA for late targets.
             call.AddOperands(Convention.ResolveForUnmanaged(method.AppContext, address));
             InvalidateCall();
+        }
+
+        private bool TryLiftFreeFire1622SignedDividePlt(ulong address)
+        {
+            if (address != FreeFire1622SignedDividePltAddress
+                || method.AppContext.MetadataVersion != 24.1f)
+                return false;
+
+            var binary = method.AppContext.Binary;
+            if (!binary.IsLittleEndian
+                || !TryReadArmV7Bytes(binary, address, FreeFire1622SignedDividePltBytes.Length, out var plt)
+                || !TryReadArmV7Bytes(binary, FreeFire1622SignedDivideGotSlot, sizeof(uint), out var got)
+                || !TryReadArmV7Bytes(binary, FreeFire1622SignedDivideTarget,
+                    FreeFire1622SignedDivideBodyLength, out var body))
+                return false;
+
+            var gotTarget = BinaryPrimitives.ReadUInt32LittleEndian(got);
+            if (!MatchesFreeFire1622SignedDividePltFingerprint(
+                    address, method.AppContext.MetadataVersion, plt, gotTarget, body))
+                return false;
+
+            // __aeabi_idiv AAPCS32 contract: signed numerator in r0, signed divisor
+            // in r1, quotient returned in r0. The target body performs exactly that
+            // operation; its zero-divisor path delegates to the runtime's idiv0 helper.
+            Add(OpCode.Divide, Reg("r0"), Reg("r0"), Reg("r1")).OperandWidth = 32;
+            InvalidateCall();
+            return true;
+        }
+
+        private static bool TryReadArmV7Bytes(
+            BinarySlice binary, ulong address, int length, out ReadOnlySpan<byte> bytes)
+        {
+            bytes = default;
+            if (length <= 0
+                || !binary.TryMapVirtualAddressToRaw(address, out var raw)
+                || raw < 0
+                || raw > binary.RawLength - length
+                || !binary.TryMapVirtualAddressToRaw(address + (ulong)length - 1, out var rawLast)
+                || rawLast != raw + length - 1)
+                return false;
+
+            bytes = binary.GetRawBinaryContent().Slice((int)raw, length);
+            return true;
         }
 
         private bool TryGetMethodCandidates(
