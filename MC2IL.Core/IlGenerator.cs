@@ -2115,6 +2115,58 @@ public static class IlGenerator
                 break;
             }
 
+            case OpCode.PackRawAggregate:
+            {
+                if (instruction.Operands.Count < 3
+                    || instruction.Operands[1] is not TypeAnalysisContext rawAggregateType)
+                {
+                    context.AddWarning($"Invalid ARMv7 raw aggregate packing instruction: {instruction}");
+                    break;
+                }
+
+                var wordCount = ArmV7CallingConventionResolver.GetRawAggregateWordCount(
+                    rawAggregateType, context.AppContext.Binary.PointerSizeBytes);
+                var lanes = instruction.Operands.Skip(2).ToArray();
+                if (wordCount <= 0 || lanes.Length != wordCount)
+                {
+                    context.AddWarning(
+                        $"Cannot safely reconstruct ARMv7 aggregate {rawAggregateType.FullName}: "
+                        + $"expected {wordCount} raw words, received {lanes.Length}.");
+                    PushDefaultOf(rawAggregateType, method);
+                    StoreToOperand(instruction.Operands[0], method, locals, writeLine);
+                    break;
+                }
+
+                // AAPCS32 copies a composite to word-aligned memory and loads
+                // consecutive 32-bit words into r0-r3/stack. Rebuild those exact
+                // bytes inside a typed local. This also handles readonly fields
+                // without attempting illegal stfld writes to initonly members.
+                var aggregateSignature = rawAggregateType.ToTypeSignature();
+                var aggregateLocal = new CilLocalVariable(aggregateSignature);
+                body.LocalVariables.Add(aggregateLocal);
+                instructions.Add(CilOpCodes.Ldloca, aggregateLocal);
+                instructions.Add(CilOpCodes.Initobj, aggregateSignature.ToTypeDefOrRef());
+
+                var int32Type = context.AppContext.SystemTypes.SystemInt32Type;
+                for (var lane = 0; lane < lanes.Length; lane++)
+                {
+                    instructions.Add(CilOpCodes.Ldloca, aggregateLocal);
+                    if (lane != 0)
+                    {
+                        instructions.Add(CilOpCodes.Conv_I);
+                        instructions.Add(CilOpCodes.Ldc_I4, lane * 4);
+                        instructions.Add(CilOpCodes.Add);
+                    }
+
+                    LoadOperand(lanes[lane], method, locals, writeLine, int32Type);
+                    instructions.Add(CilOpCodes.Stind_I4);
+                }
+
+                instructions.Add(CilOpCodes.Ldloc, aggregateLocal);
+                StoreToOperand(instruction.Operands[0], method, locals, writeLine);
+                break;
+            }
+
             case OpCode.PackFloatAggregate:
             {
                 var aggregateType = (TypeAnalysisContext)instruction.Operands[1];
