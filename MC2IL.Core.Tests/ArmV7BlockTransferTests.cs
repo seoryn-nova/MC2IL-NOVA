@@ -89,14 +89,44 @@ public class ArmV7BlockTransferTests
         Assert.That(code.Select(i => ((StackOffset)i.Operands[1]).Offset), Is.EqualTo(new[] { 0, 4 }));
     }
 
-    [TestCase("1CCA", true)] // LDM r2, {r2, r3, r4}, without writeback.
-    [TestCase("120086E8", false)] // STM r6, {r1, r4}
     [TestCase("1200CDE8", false)] // STM sp, {r1, r4}^ (user-mode bank)
     [TestCase("02809DE8", false)] // LDM sp, {r1, pc}, without writeback
     public void UnsupportedTransferSemanticsStayExplicit(string bytes, bool thumb)
     {
         var code = Lift(bytes, thumb);
         Assert.That(code.Select(i => i.OpCode), Is.EqualTo(new[] { OpCode.NotImplemented }));
+    }
+
+    [TestCase("1CCA", true, new[] { "r2", "r3", "r4" }, new[] { 0, 4, 8 })]
+    [TestCase("120086E8", false, new[] { "r1", "r4" }, new[] { 0, 4 })]
+    public void RegisterBlockTransfersSnapshotBaseAndUseAscendingSlots(
+        string bytes, bool thumb, string[] registers, int[] offsets)
+    {
+        var code = Lift(bytes, thumb);
+        var isLoad = bytes == "1CCA";
+
+        Assert.That(code.Any(i => i.OpCode == OpCode.NotImplemented), Is.False);
+        Assert.That(code[0].OpCode, Is.EqualTo(OpCode.Move));
+        var snapshot = (Register)code[0].Operands[0];
+        Assert.That(snapshot.Name, Does.StartWith("armBlockTransferBase"));
+        Assert.That(((Register)code[0].Operands[1]).Name, Is.EqualTo(isLoad ? "r2" : "r6"));
+
+        var transfers = code.Skip(1).ToArray();
+        Assert.That(transfers, Has.Length.EqualTo(registers.Length));
+        Assert.That(transfers.Select(i => i.OpCode), Is.All.EqualTo(OpCode.Move));
+
+        var memoryOperands = transfers
+            .Select(i => (MemoryOperand)i.Operands[isLoad ? 1 : 0])
+            .ToArray();
+        Assert.That(memoryOperands.Select(m => m.Addend), Is.EqualTo(offsets));
+        Assert.That(memoryOperands.All(m => m.Base is Register baseRegister
+            && baseRegister.Name == snapshot.Name), Is.True);
+        Assert.That(transfers.All(i => i.MemoryAccessSize == 4 && i.OperandWidth == 32), Is.True);
+
+        if (isLoad)
+            Assert.That(transfers.Select(i => ((Register)i.Operands[0]).Name), Is.EqualTo(registers));
+        else
+            Assert.That(transfers.Select(i => ((Register)i.Operands[1]).Name), Is.EqualTo(registers));
     }
 
     [Test]
