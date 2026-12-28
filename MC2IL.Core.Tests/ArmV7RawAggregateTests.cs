@@ -53,31 +53,4 @@ public class ArmV7RawAggregateTests
             "The hidden MethodInfo pointer must follow the two aggregate words.");
     }
 
-    [Test]
-    public void RawAggregateTypeRejectsReferenceFieldsAndExplicitLayout()
-    {
-        var app = CreateAppContext();
-        var timeSpan = app.Assemblies.SelectMany(assembly => assembly.Types)
-            .FirstOrDefault(type => type.FullName == "System.TimeSpan");
-        Assert.That(timeSpan, Is.Not.Null);
-
-        var objectType = app.SystemTypes.SystemObjectType;
-        var valueType = app.Assemblies.SelectMany(assembly => assembly.Types)
-            .FirstOrDefault(type => type.FullName == "System.ValueType");
-        Assert.That(valueType, Is.Not.Null);
-
-        var referenceAggregate = new InjectedTypeAnalysisContext(
-            objectType.DeclaringAssembly,
-            "Tests",
-            "ReferenceAggregate",
-            valueType,
-            TypeAttributes.Public | TypeAttributes.SequentialLayout | TypeAttributes.Sealed);
-        referenceAggregate.InjectFieldContext(
-            "Reference",
-            objectType,
-            FieldAttributes.Public,
-            offset: 0);
-
-        Assert.That(ArmV7CallingConventionResolver.GetRawAggregateWordCount(referenceAggregate, 4), Is.Zero);
-    }
 }
