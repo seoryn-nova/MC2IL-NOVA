@@ -34,11 +34,11 @@ public class ArmV7FieldAddressPhiTests
             _assembly, "COW", "RoomCreateRuleDataManager", types.SystemObjectType,
             TypeAttributes.Public | TypeAttributes.Class);
         owner.InjectFieldContext("m_DropListConfigList", types.SystemStringType,
-            FieldAttributes.Public, owner).Offset = 32;
+            FieldAttributes.Public).Offset = 32;
         if (includeSecondField)
             owner.InjectFieldContext(secondFieldName,
                 mismatchedFieldType ? types.SystemObjectType : types.SystemStringType,
-                FieldAttributes.Public, owner).Offset = secondOffset;
+                FieldAttributes.Public).Offset = secondOffset;
 
         var method = new InjectedMethodAnalysisContext(owner, "GetDropListConfigList",
             types.SystemStringType, MethodAttributes.Public, ReadOnlySpan<TypeAnalysisContext>.Empty);
