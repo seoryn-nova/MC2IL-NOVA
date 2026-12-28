@@ -29,6 +29,15 @@ public static class MetadataInitGuardRemover
     private const string ArmV7RuntimeMetadataInitializerSha256 =
         "A86A320A50A3F5CC479044A51116D470EF8642F09ED9823295E42718700BECB1";
 
+    // The pinned Free Fire 1.62.2 IL2CPP Class::Init helper. Its original body is
+    // byte-XOR-0x1F encoded in .text; after decoding, this fingerprint proves that
+    // it consumes Il2CppClass* in r0 and internally checks has_cctor (+0xBF) and
+    // cctor_finished (+0x70). It does NOT take cctor_finished as its second arg.
+    private const ulong ArmV7ClassInitHelperAddress = 0x00775150;
+    private const int ArmV7ClassInitHelperLength = 1044;
+    private const string ArmV7ClassInitHelperSha256 =
+        "34FAAFA921CB7142F51A964665016284212B8E8D30D381FAA88D17E23174B44E";
+
     // Byte holding Il2CppClass's bitfield, of which bit 0 is initialized_and_no_error.
     // TODO this is almost certainly not correct on every version... but which?
     private const long InitialisedFlagOffset64 = 0x135;
@@ -66,7 +75,9 @@ public static class MetadataInitGuardRemover
         // Metadata 24.5 uses the later offsets 0xBB / 0x74. Keep these layouts separate.
         if (armV7Unity2018Layout)
         {
-            RemoveArmV7CctorGuards(method, hasCctorFlagOffset: 0xBF, cctorFinishedOffset: 0x70);
+            var verifiedClassInitHelper = HasArmV7ClassInitHelperFingerprint(method);
+            RemoveArmV7CctorGuards(method, hasCctorFlagOffset: 0xBF, cctorFinishedOffset: 0x70,
+                classInitHelperFingerprintVerified: verifiedClassInitHelper);
             var verifiedMetadataInitializer = HasArmV7RuntimeMetadataInitializerFingerprint(method);
             RewriteArmV7RuntimeMetadataInitializerCalls(cfg, verifiedMetadataInitializer);
         }
@@ -79,10 +90,11 @@ public static class MetadataInitGuardRemover
     internal static void RemoveArmV7CctorGuards(
         ISILControlFlowGraph cfg, long hasCctorFlagOffset, long cctorFinishedOffset)
         => RemoveArmV7CctorGuardsCore(cfg, hasCctorFlagOffset, cctorFinishedOffset, traceTarget: false,
-            metadataVersion: float.NaN);
+            metadataVersion: float.NaN, classInitHelperFingerprintVerified: false);
 
     private static void RemoveArmV7CctorGuards(
-        MethodAnalysisContext method, long hasCctorFlagOffset, long cctorFinishedOffset)
+        MethodAnalysisContext method, long hasCctorFlagOffset, long cctorFinishedOffset,
+        bool classInitHelperFingerprintVerified = false)
         => RemoveArmV7CctorGuardsCore(method.ControlFlowGraph!, hasCctorFlagOffset, cctorFinishedOffset,
             traceTarget: method.DeclaringType?.FullName switch
             {
@@ -90,11 +102,12 @@ public static class MetadataInitGuardRemover
                 "COW.RoomCreateRuleDataManager" => method.Name is "GetFirstMapConfig" or "GetCSShopWeaponList",
                 _ => false,
             },
-            metadataVersion: method.AppContext.MetadataVersion);
+            metadataVersion: method.AppContext.MetadataVersion,
+            classInitHelperFingerprintVerified: classInitHelperFingerprintVerified);
 
     private static void RemoveArmV7CctorGuardsCore(
         ISILControlFlowGraph cfg, long hasCctorFlagOffset, long cctorFinishedOffset,
-        bool traceTarget, float metadataVersion)
+        bool traceTarget, float metadataVersion, bool classInitHelperFingerprintVerified)
     {
         const int hasCctorMask = 2;
         var definitions = new Dictionary<LocalVariable, Instruction>();
@@ -164,7 +177,9 @@ public static class MetadataInitGuardRemover
 
             var slow = finishedCheck.Successors.First(successor => successor != merge);
             bool IsValidatedRawClassInitCall(Instruction candidate) =>
-                IsValidatedArmV7ClassInitCall(candidate, rawClassInitTargets, klass, value, definitions);
+                classInitHelperFingerprintVerified
+                    && IsVerifiedArmV7ClassInitHelperCall(candidate, klass, definitions)
+                || IsValidatedArmV7ClassInitCall(candidate, rawClassInitTargets, klass, value, definitions);
 
             if (!TryCollectRegion(cfg, finishedCheck, slow, merge, false, null, null, out var region,
                     additionalClassInitCall: IsValidatedRawClassInitCall)
@@ -540,6 +555,59 @@ public static class MetadataInitGuardRemover
         }
 
         return rewritten;
+    }
+
+    private static bool HasArmV7ClassInitHelperFingerprint(MethodAnalysisContext method)
+    {
+        var binary = method.AppContext.Binary;
+        if (!binary.TryMapVirtualAddressToRaw(ArmV7ClassInitHelperAddress, out var rawOffset)
+            || rawOffset < 0
+            || rawOffset > binary.RawLength - ArmV7ClassInitHelperLength)
+            return false;
+
+        var raw = binary.GetRawBinaryContent().Slice((int)rawOffset, ArmV7ClassInitHelperLength);
+        return MatchesArmV7ClassInitHelperFingerprint(raw);
+    }
+
+    internal static bool MatchesArmV7ClassInitHelperFingerprint(ReadOnlySpan<byte> raw)
+    {
+        if (raw.Length != ArmV7ClassInitHelperLength)
+            return false;
+
+        Span<byte> decoded = stackalloc byte[ArmV7ClassInitHelperLength];
+        for (var i = 0; i < decoded.Length; i++)
+            decoded[i] = (byte)(raw[i] ^ 0x1F);
+
+        using var sha256 = SHA256.Create();
+        var digest = BitConverter.ToString(sha256.ComputeHash(decoded.ToArray())).Replace("-", string.Empty);
+        return string.Equals(digest, ArmV7ClassInitHelperSha256, StringComparison.Ordinal);
+    }
+
+    internal static bool IsVerifiedArmV7ClassInitHelperCall(
+        Instruction instruction, LocalVariable klass,
+        IReadOnlyDictionary<LocalVariable, Instruction> definitions)
+    {
+        IOperand? classArgument = null;
+        ulong target = 0;
+
+        if (instruction is { OpCode: OpCode.Call, Operands: [Immediate address, LocalVariable, var classArg, ..] })
+        {
+            target = address.UnsignedValue;
+            classArgument = classArg;
+        }
+        else if (instruction is { OpCode: OpCode.CallVoid, Operands: [Immediate voidAddress, var voidClassArg, ..] })
+        {
+            target = voidAddress.UnsignedValue;
+            classArgument = voidClassArg;
+        }
+
+        if (target != ArmV7ClassInitHelperAddress || classArgument is not LocalVariable classLocal)
+            return false;
+
+        // This exact helper consumes only R0 (Il2CppClass*) and internally checks
+        // both class-init flags. Other register arguments are intentionally ignored,
+        // but the first class argument must resolve to the guard's exact class value.
+        return ReferenceEquals(FollowCopies(classLocal, definitions), FollowCopies(klass, definitions));
     }
 
     private static bool HasArmV7RuntimeMetadataInitializerFingerprint(MethodAnalysisContext method)
