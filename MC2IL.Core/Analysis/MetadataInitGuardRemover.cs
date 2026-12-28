@@ -92,6 +92,12 @@ public static class MetadataInitGuardRemover
         => RemoveArmV7CctorGuardsCore(cfg, hasCctorFlagOffset, cctorFinishedOffset, traceTarget: false,
             metadataVersion: float.NaN, classInitHelperFingerprintVerified: false);
 
+    internal static void RemoveArmV7CctorGuards(
+        ISILControlFlowGraph cfg, long hasCctorFlagOffset, long cctorFinishedOffset,
+        bool classInitHelperFingerprintVerified)
+        => RemoveArmV7CctorGuardsCore(cfg, hasCctorFlagOffset, cctorFinishedOffset, traceTarget: false,
+            metadataVersion: 24.1f, classInitHelperFingerprintVerified: classInitHelperFingerprintVerified);
+
     private static void RemoveArmV7CctorGuards(
         MethodAnalysisContext method, long hasCctorFlagOffset, long cctorFinishedOffset,
         bool classInitHelperFingerprintVerified = false)
@@ -181,8 +187,16 @@ public static class MetadataInitGuardRemover
                     && IsVerifiedArmV7ClassInitHelperCall(candidate, klass, definitions)
                 || IsValidatedArmV7ClassInitCall(candidate, rawClassInitTargets, klass, value, definitions);
 
+            bool IsVerifiedClassInitFinishedRead(Instruction candidate) =>
+                classInitHelperFingerprintVerified
+                    && candidate is { OpCode: OpCode.Move, MemoryAccessSize: 4, Operands: [LocalVariable,
+                        MemoryOperand { Base: LocalVariable classBase, Index: null, Scale: 0, Addend: var offset }] }
+                    && offset == cctorFinishedOffset
+                    && ReferenceEquals(FollowCopies(classBase, definitions), FollowCopies(klass, definitions));
+
             if (!TryCollectRegion(cfg, finishedCheck, slow, merge, false, null, null, out var region,
-                    additionalClassInitCall: IsValidatedRawClassInitCall)
+                    additionalClassInitCall: IsValidatedRawClassInitCall,
+                    additionalRuntimeMemoryLoad: IsVerifiedClassInitFinishedRead)
                 || !region.SelectMany(block => block.Instructions).Any(i =>
                     InitializesClass(i, klass, definitions) || IsValidatedRawClassInitCall(i)))
                 continue;
@@ -1254,7 +1268,8 @@ public static class MetadataInitGuardRemover
     private static bool TryCollectRegion(ISILControlFlowGraph cfg, Block guard, Block initEntry, Block merge,
         bool allowMetadataInitWithoutStore, long? metadataFlagAddress, Func<Block, int, IOperand, bool>? isInitializedFlagValue,
         out HashSet<Block> region, bool allowStaticFieldReloads = false,
-        Func<Instruction, bool>? additionalClassInitCall = null)
+        Func<Instruction, bool>? additionalClassInitCall = null,
+        Func<Instruction, bool>? additionalRuntimeMemoryLoad = null)
     {
         region = [];
 
@@ -1307,12 +1322,14 @@ public static class MetadataInitGuardRemover
         }
 
         return HasOnlyRuntimeMemoryReads(cfg, region, guard, merge,
-                allowStaticFieldReloads && metadataFlagAddress.HasValue && sawMetadataInit && sawFlagStore && !sawClassInit)
+                allowStaticFieldReloads && metadataFlagAddress.HasValue && sawMetadataInit && sawFlagStore && !sawClassInit,
+                additionalRuntimeMemoryLoad)
             && !HasEscapingValues(cfg, region, merge);
     }
 
     private static bool HasOnlyRuntimeMemoryReads(ISILControlFlowGraph cfg, HashSet<Block> region,
-        Block guard, Block merge, bool allowStaticFieldReloads)
+        Block guard, Block merge, bool allowStaticFieldReloads,
+        Func<Instruction, bool>? additionalRuntimeMemoryLoad = null)
     {
         var dynamicLoads = region.SelectMany(block => block.Instructions).Where(instruction => instruction is
             { OpCode: OpCode.Move, Operands: [LocalVariable, MemoryOperand { IsConstant: false }] }).ToList();
@@ -1337,6 +1354,7 @@ public static class MetadataInitGuardRemover
         }
 
         return dynamicLoads.All(instruction => runtimeLoads.Contains(instruction)
+            || additionalRuntimeMemoryLoad?.Invoke(instruction) == true
             || allowStaticFieldReloads && IsEquivalentStaticFieldReload(instruction, guard, merge, region, definitions));
 
         // Accept bounded copies and +0 indirections rooted in an absolute metadata slot. A
