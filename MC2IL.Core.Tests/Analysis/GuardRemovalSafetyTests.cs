@@ -698,15 +698,17 @@ public class GuardRemovalSafetyTests
 
         var finishedCheckBlock = graph.Blocks.Single(block => block.Instructions.Contains(finishedBranch));
         var collectedRegion = new HashSet<Block>();
+        var regionDiagnostics = new List<string>();
         var regionCollected = MetadataInitGuardRemover.TryCollectRegion(
             graph, finishedCheckBlock, slowBlock, mergeBlock, false, null, null, out collectedRegion,
             additionalClassInitCall: candidate =>
                 MetadataInitGuardRemover.IsVerifiedArmV7ClassInitHelperCall(candidate, klass, definitions),
             additionalRuntimeMemoryLoad: candidate =>
                 MetadataInitGuardRemover.IsEquivalentStaticFieldReload(
-                    candidate, guardBlock, mergeBlock, new HashSet<Block> { slowBlock }, definitions, klass));
+                    candidate, guardBlock, mergeBlock, new HashSet<Block> { slowBlock }, definitions, klass),
+            diagnostic: regionDiagnostics.Add);
         Assert.That(regionCollected, Is.True,
-            $"The initializer slow path should be a removable region. Region blocks={string.Join(",", collectedRegion.Select(block => block.ID))}; successors={string.Join(",", slowBlock.Successors.Select(block => block.ID))}; predecessors={string.Join(",", slowBlock.Predecessors.Select(block => block.ID))}");
+            $"The initializer slow path should be a removable region. Diagnostics={string.Join(" || ", regionDiagnostics)}; Region blocks={string.Join(",", collectedRegion.Select(block => block.ID))}; successors={string.Join(",", slowBlock.Successors.Select(block => block.ID))}; predecessors={string.Join(",", slowBlock.Predecessors.Select(block => block.ID))}");
 
         collectedRegion.Add(finishedCheckBlock);
         Assert.That(MetadataInitGuardRemover.HasEscapingValues(graph, collectedRegion, mergeBlock), Is.False,
