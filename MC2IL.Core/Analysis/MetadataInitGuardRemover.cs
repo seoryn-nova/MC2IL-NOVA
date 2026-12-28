@@ -194,9 +194,15 @@ public static class MetadataInitGuardRemover
                     && offset == cctorFinishedOffset
                     && ReferenceEquals(FollowCopies(classBase, definitions), FollowCopies(klass, definitions));
 
+            bool IsEquivalentVerifiedStaticFieldsReload(Instruction candidate) =>
+                classInitHelperFingerprintVerified
+                    && IsEquivalentStaticFieldReload(candidate, guard, merge, [slow], definitions, klass);
+
             if (!TryCollectRegion(cfg, finishedCheck, slow, merge, false, null, null, out var region,
                     additionalClassInitCall: IsValidatedRawClassInitCall,
-                    additionalRuntimeMemoryLoad: IsVerifiedClassInitFinishedRead)
+                    additionalRuntimeMemoryLoad: candidate =>
+                        IsVerifiedClassInitFinishedRead(candidate)
+                        || IsEquivalentVerifiedStaticFieldsReload(candidate))
                 || !region.SelectMany(block => block.Instructions).Any(i =>
                     InitializesClass(i, klass, definitions) || IsValidatedRawClassInitCall(i)))
                 continue;
@@ -1380,11 +1386,18 @@ public static class MetadataInitGuardRemover
     }
 
     private static bool IsEquivalentStaticFieldReload(Instruction reload, Block guard, Block merge,
-        HashSet<Block> region, Dictionary<LocalVariable, Instruction> definitions)
+        HashSet<Block> region, Dictionary<LocalVariable, Instruction> definitions,
+        IOperand? expectedClass = null)
     {
+        if (reload.MemoryAccessSize is not (4 or 8) || reload.Operands is not [LocalVariable, MemoryOperand])
+            return false;
+
         var fastIndex = merge.Predecessors.IndexOf(guard) + 1;
         if (fastIndex == 0 || reload.Destination is not LocalVariable local
-            || StaticFieldOwner(reload) is not { } owner)
+            || StaticFieldOwner(reload) is not { } owner
+            || expectedClass != null && (expectedClass is not LocalVariable expectedLocal
+                || ClassMetadataOwner(expectedLocal) is not { } expectedOwner
+                || !MetadataResolver.IsSameType(owner, expectedOwner)))
             return false;
 
         // Only discard a reload if the surviving edge already supplies the same
@@ -1414,20 +1427,64 @@ public static class MetadataInitGuardRemover
 
         TypeAnalysisContext? StaticFieldOwner(Instruction load)
         {
-            if (load is not { OpCode: OpCode.Move, MemoryAccessSize: 8, Operands: [LocalVariable,
-                    MemoryOperand { Base: LocalVariable klass, Index: null, Scale: 0,
-                        Addend: LocalVariables.StaticFieldsOffset64 }] }
-                || FollowCopies(klass, definitions) is not LocalVariable originalClass
-                || !definitions.TryGetValue(originalClass, out var classLoad)
-                || classLoad is not { OpCode: OpCode.Move, Operands: [_, TypeAnalysisContext type] })
+            if (load is not { OpCode: OpCode.Move, MemoryAccessSize: var pointerSize,
+                    Operands: [LocalVariable, MemoryOperand { Base: LocalVariable klass,
+                        Index: null, Scale: 0, Addend: var offset }] }
+                || pointerSize is not (4 or 8)
+                || offset != (pointerSize == 4 ? 0x5C : 0xB8))
                 return null;
 
-            return type switch
+            return ClassMetadataOwner(klass);
+        }
+
+        TypeAnalysisContext? ClassMetadataOwner(LocalVariable klass)
+        {
+            return ResolveClassMetadataOwner(klass, [], 0);
+        }
+
+        TypeAnalysisContext? ResolveClassMetadataOwner(
+            LocalVariable klass, HashSet<LocalVariable> visited, int depth)
+        {
+            if (depth >= 16 || !visited.Add(klass))
+                return null;
+
+            if (klass.Type is RuntimeClassTypeAnalysisContext runtimeClass)
+                return runtimeClass.RepresentedType;
+
+            if (!definitions.TryGetValue(klass, out var definition))
+                return null;
+
+            if (definition is { OpCode: OpCode.Move, Operands: [_, TypeAnalysisContext type] }
+                && type is not (RuntimeMethodInfoAnalysisContext or RuntimeFieldInfoAnalysisContext
+                    or StaticFieldStorageTypeAnalysisContext))
+                return type is RuntimeClassTypeAnalysisContext represented
+                    ? represented.RepresentedType
+                    : type;
+
+            if (definition is { OpCode: OpCode.Move, Operands: [_, LocalVariable source] })
+                return ResolveClassMetadataOwner(source, visited, depth + 1);
+
+            if (definition is not { OpCode: OpCode.Phi, Operands: [LocalVariable, ..] })
+                return null;
+
+            TypeAnalysisContext? commonOwner = null;
+            foreach (var input in definition.Operands.Skip(1))
             {
-                RuntimeClassTypeAnalysisContext runtime => runtime.RepresentedType,
-                RuntimeMethodInfoAnalysisContext or RuntimeFieldInfoAnalysisContext or StaticFieldStorageTypeAnalysisContext => null,
-                _ => type,
-            };
+                var inputOwner = input switch
+                {
+                    LocalVariable inputLocal => ResolveClassMetadataOwner(inputLocal, visited, depth + 1),
+                    RuntimeClassTypeAnalysisContext inputRuntimeClass => inputRuntimeClass.RepresentedType,
+                    TypeAnalysisContext inputType when inputType is not (RuntimeMethodInfoAnalysisContext
+                        or RuntimeFieldInfoAnalysisContext or StaticFieldStorageTypeAnalysisContext) => inputType,
+                    _ => null,
+                };
+                if (inputOwner == null || commonOwner != null
+                    && !MetadataResolver.IsSameType(commonOwner, inputOwner))
+                    return null;
+                commonOwner ??= inputOwner;
+            }
+
+            return commonOwner;
         }
     }
 
