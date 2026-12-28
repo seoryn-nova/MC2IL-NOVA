@@ -741,7 +741,8 @@ public static class LocalVariables
                     var phiChanged = PropagatePhi(
                         instruction,
                         definitions ??= BuildUniqueDefinitionMap(instructions),
-                        method.ControlFlowGraph);
+                        method.ControlFlowGraph,
+                        method);
                     if (traceRuntimeClassPhi && instruction.Operands[0] is LocalVariable merged)
                         Console.WriteLine($"[FFNOVA_PHI_TRACE] AFTER {merged.Name}; changed={phiChanged}; type={merged.Type?.GetType().Name ?? "<null>"}:{merged.Type?.FullName ?? "<unknown>"}");
                     changed |= phiChanged;
@@ -1174,19 +1175,20 @@ public static class LocalVariables
     // common reference base when every input is known. Choosing the first input's concrete type
     // makes inference depend on predecessor order and can resolve fields or calls incorrectly.
     internal static bool PropagatePhi(Instruction phi, Dictionary<LocalVariable, Instruction?> definitions)
-        => PropagatePhi(phi, definitions, null);
+        => PropagatePhi(phi, definitions, null, null);
 
     private static bool PropagatePhi(
         Instruction phi,
         Dictionary<LocalVariable, Instruction?> definitions,
-        ISILControlFlowGraph? graph)
+        ISILControlFlowGraph? graph,
+        MethodAnalysisContext? method)
     {
         if (phi.Operands.Count < 2 || phi.Operands[0] is not LocalVariable destination)
             return false;
 
         var changed = NormalizeNullPhiInputs(phi, definitions);
         if (graph != null && destination.Type is { } phiDestinationType && CanJoinReferenceTypes(phiDestinationType))
-            changed |= NormalizeProvenNullBooleanPhiInputs(phi, definitions, graph);
+            changed |= NormalizeProvenNullBooleanPhiInputs(phi, definitions, graph, method);
         var phiInputs = phi.Operands.Skip(1).ToArray();
         if (phiInputs.Any(input => input is not LocalVariable and not Immediate))
             return changed;
@@ -1329,37 +1331,72 @@ public static class LocalVariables
     private static bool NormalizeProvenNullBooleanPhiInputs(
         Instruction phi,
         Dictionary<LocalVariable, Instruction?> definitions,
-        ISILControlFlowGraph graph)
+        ISILControlFlowGraph graph,
+        MethodAnalysisContext? method)
     {
+        var trace = method?.ShouldTraceFfnovaSemantic == true;
+        void Trace(string message)
+        {
+            if (trace)
+                Console.WriteLine($"[FFNOVA_NULL_PHI_TRACE] Method={method!.FullName} {message}");
+        }
+
+        var destination = phi.Operands.FirstOrDefault() as LocalVariable;
+        Trace($"ENTER Phi={phi}; destinationType={destination?.Type?.GetType().Name}:{destination?.Type?.FullName ?? "<unknown>"}; "
+            + $"inputs=[{string.Join(" | ", phi.Operands.Skip(1).Select(input => input is LocalVariable local
+                ? $"{local.Name}:{local.Type?.GetType().Name}:{local.Type?.FullName ?? "<unknown>"}"
+                : input.ToString()))}]");
+
         if (phi.Operands[0] is not LocalVariable { Type: { } phiReferenceType }
             || !CanJoinReferenceTypes(phiReferenceType))
+        {
+            Trace("SKIP destination is not a joinable reference type.");
             return false;
+        }
 
         var phiBlock = graph.Blocks.FirstOrDefault(block => block.Instructions.Contains(phi));
         if (phiBlock == null)
+        {
+            Trace("SKIP Phi instruction is not present in CFG blocks.");
             return false;
+        }
 
         var predecessors = phiBlock.Predecessors;
+        Trace($"BLOCK id={phiBlock.ID}; predecessors=[{string.Join(",", predecessors.Select(p => p.ID))}]; "
+            + $"operandCount={phi.Operands.Count}; successorEdges=[{string.Join(" | ", predecessors.Select(p =>
+                $"{p.ID}->[{string.Join(",", p.Successors.Select(s => s.ID))}]"))}]");
         if (predecessors.Count != phi.Operands.Count - 1)
+        {
+            Trace($"SKIP predecessor/operand mismatch ({predecessors.Count} != {phi.Operands.Count - 1}).");
             return false;
+        }
 
         var changed = false;
         for (var predecessorIndex = 0; predecessorIndex < predecessors.Count; predecessorIndex++)
         {
             var operandIndex = predecessorIndex + 1;
-            if (phi.Operands[operandIndex] is not LocalVariable
-                {
-                    Type.FullName: "System.Boolean"
-                } booleanInput)
+            if (phi.Operands[operandIndex] is not LocalVariable booleanInput)
+            {
+                Trace($"INPUT[{predecessorIndex}] skip non-local operand={phi.Operands[operandIndex]}.");
                 continue;
+            }
+            if (booleanInput.Type?.FullName != "System.Boolean")
+            {
+                Trace($"INPUT[{predecessorIndex}] skip type={booleanInput.Type?.FullName ?? "<unknown>"} local={booleanInput.Name}.");
+                continue;
+            }
 
             var predecessor = predecessors[predecessorIndex];
-            if (predecessor.Instructions.LastOrDefault() is not
+            var terminator = predecessor.Instructions.LastOrDefault();
+            if (terminator is not
                 {
                     OpCode: OpCode.ConditionalJump,
                     Operands.Count: >= 2
                 } branch || branch.Operands[0] is not Block branchTarget)
+            {
+                Trace($"INPUT[{predecessorIndex}] skip predecessor={predecessor.ID}; terminator={terminator}; local={booleanInput.Name}.");
                 continue;
+            }
 
             bool conditionIsTrue;
             if (ReferenceEquals(branchTarget, phiBlock))
@@ -1375,17 +1412,22 @@ public static class LocalVariables
             {
                 // The phi input is not associated with either proven edge of this
                 // conditional terminator. Do not infer a null value.
+                Trace($"INPUT[{predecessorIndex}] skip edge mapping; predecessor={predecessor.ID}; branchTarget={branchTarget.ID}; phiBlock={phiBlock.ID}.");
                 continue;
             }
 
-            if (!ConditionProvesZero(
-                    branch.Operands[1], conditionIsTrue, booleanInput, definitions, []))
+            var provesZero = ConditionProvesZero(
+                branch.Operands[1], conditionIsTrue, booleanInput, definitions, []);
+            Trace($"INPUT[{predecessorIndex}] local={booleanInput.Name}; predecessor={predecessor.ID}; branchTarget={branchTarget.ID}; "
+                + $"phiBlock={phiBlock.ID}; edgeConditionValue={conditionIsTrue}; branch={branch}; condition={branch.Operands[1]}; provesZero={provesZero}.");
+            if (!provesZero)
                 continue;
 
             phi.SetOperand(operandIndex, new Immediate(0));
             changed = true;
         }
 
+        Trace($"EXIT changed={changed}; resultingPhi={phi}.");
         return changed;
     }
 
