@@ -118,13 +118,12 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
     {
         List<Instruction>? entry = null;
         var aggregatePacks = new List<Instruction>();
+        var rawAggregatePacks = new List<Instruction>();
         var pairPacks = new List<Instruction>();
         var parameterOperands = Convention.ResolveForManagedEntry(context,
             (argument, type, fields, lanes) =>
             {
-                // AAPCS32 passes these value types in core-register/stack word lanes.
-                // Reassemble the managed struct at method entry; reading fields through
-                // a synthetic pointer would incorrectly treat a register aggregate as by-ref.
+                // VFP homogeneous aggregates are rebuilt by declared field lanes.
                 var pack = new Instruction(-1, OpCode.PackFloatAggregate, argument, type);
                 pack.AddOperands(lanes);
                 aggregatePacks.Add(pack);
@@ -132,6 +131,15 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
             (argument, type, low, high) =>
             {
                 pairPacks.Add(new Instruction(-1, OpCode.PackInt64, argument, type, low, high));
+            },
+            (argument, type, lanes) =>
+            {
+                // Base AAPCS32 composites are byte-for-byte copies split into
+                // consecutive 32-bit core-register/stack words. Copy the words
+                // into a typed local; do not reinterpret the aggregate as a pointer.
+                var pack = new Instruction(-1, OpCode.PackRawAggregate, argument, type);
+                pack.AddOperands(lanes);
+                rawAggregatePacks.Add(pack);
             });
 
         // ResolveParameters uses stable synthetic Register names (stack_<hex-offset>)
@@ -160,7 +168,7 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
 
         // Reconstruct value types only after incoming stack slots have been copied into
         // stable locals. This is required when C.5 splits a composite across r3 and SP.
-        foreach (var pack in aggregatePacks.Concat(pairPacks))
+        foreach (var pack in aggregatePacks.Concat(rawAggregatePacks).Concat(pairPacks))
         {
             entry ??= [];
             pack.Index = entry.Count;
