@@ -2131,13 +2131,13 @@ public static class MetadataResolver
                     => rawType == null ? "<null>"
                     : $"{rawType}; kind={rawType.Type}; originalBits=0x{rawType.OriginalBits:X8}; "
                       + $"decodedBits=0x{rawType.Bits:X8}; datapoint=0x{rawType.Datapoint:X}; "
-                      + $"union=0x{rawType.Data.Dummy:X}; xorBits=0x{(rawType.Bits ^ (uint)LibMC2IL.BinaryStructures.Il2CppRegistrationIndexObfuscation.XorKey):X8}";
+                      + $"union=0x{rawType.Data.Dummy:X}; xorBits=0x{(rawType.Bits ^ 0x1F1F1F1Fu):X8}";
 
                 var rawParameterTypes = string.Join(" || ",
                     rawDefinitionParameters.Select((rawType, index) => $"{index}:{DescribeFfnovaRawType(rawType)}"));
                 var rawClassArguments = string.Join(" || ", rawGenericClassArguments.Select(DescribeFfnovaRawType));
                 var rawMethodArguments = string.Join(" || ", rawGenericMethodArguments.Select(DescribeFfnovaRawType));
-                var genericDefinitions = concrete?.BaseMethodContext.GenericParameters.Count > 0
+                var genericDefinitions = concrete != null && concrete.BaseMethodContext.GenericParameters.Count > 0
                     ? string.Join(", ", concrete.BaseMethodContext.GenericParameters.Select(parameter =>
                         $"{parameter.Name}[kind={parameter.Type},index={parameter.Index}]"))
                     : "<none>";
