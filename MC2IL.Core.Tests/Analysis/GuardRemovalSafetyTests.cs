@@ -526,4 +526,51 @@ public class GuardRemovalSafetyTests
         Assert.That(graph.Instructions.Any(i => i.OpCode == OpCode.ConditionalJump), Is.EqualTo(!remove));
     }
 
+    [Test]
+    public void RecognizesOnlyThePinnedFreeFire2018ArmV7ClassInitHelperFingerprint()
+    {
+        const string encoded =
+            "71Ay9gOvkv0Lz1L9H1+//qAfy/odHw/8wh8fFW+/m/2AEIX+Hh9P/BgfHwUeH7/8RO9g6o8Alf4fH078zB8fFYAAhf4eH0785uDgFWMcgPoA72DqRO9g6h8fkP/rXh70gBCF/h4fT/wYHx8FHh+//ETvYOqPAJX+Hx9O/JofHxWAAIX+Hh9O/Obg4BUA72Dqc2+b/UTvYOqAEIj+Hh9P/BgfHwUeH7/8RO9g6o8AmP4fH078Yh8fFYAAiP4eH0785uDgFQDvYOpE72Dq8+Dg9UTvYOoeH7/8G5+C+h8PiPqAMIj+Hh9N/hkfHwVE72DqjzCY/h8fTfwaHx8VgDCI/h4fTf7m4OAVAO9g6kTvYOru4OD1ex2A+kTvYOofH5D/r14e9B8fv/wPH5L6Fx+//qOG4PQfH0/8HB8fFQ8vkv0fD7/8Hz+//Krh4PQeH7/8Hw+F+oAwhf4eH03+GR8fBUTvYOqPMJX+Hx9N/BofHxWAMIX+Hh9N/ubg4BUA72DqRO9g6u7g4PUfH7/8RO9g6h8/ifobL4n6gFCp/hxvOv8dTzv/GG+K/hYfHwVE72DqHw+//o9guf4fH0j8GB8fFYBQqf4dbzv/HE86/xpviP7p4OAVAO9g6kTvYOr04OD1RO9g6g8fgvofH0/8TB8fFRcfv/5Mh+D0Hw+//hcfkv0fP7/8KVAf9Bc/gvoTH5L9RACQ/R3CH/QXH5L9iEYe5Q8PgvoTH4L6m3Mf9B8Pv/wfP7/8u3cf9BMfkv2QRh7lIR8f9W8egPpE72DqHx+Q/wPPVP3vUKL3fV4e9UsegPpE72DqHx+Q/0FeHvRnX5v9lqAf9IAwq/4ebzz/Hz89/xg/jf4XHx8FRO9g6o8wu/4fH038Nx8fFYAwq/4fbz3/Hj88/x0/iP7o4OAVAO9g6kTvYOqAEIX+Hh9P/BgfHwUeD7/8RO9g6o4wlf4fH038HB8fFYAQhf4eH0/85uDgFQDvYOofH0/8RO9g6gwfHwUeX7/8Hh+//B8Pv/x6oB/0gBCF/h4fT/wZHx8FRO9g6osAlf4fH078HB8fFYAQhf4eH0/85uDgFQDvYOofH0/8RO9g6vHg4BUfHx/1RO9g6gPPVP3vkKL34ODg9R9fv/4TH5L9VkYe5R0fH/UfX7/+Fx+S/VpGHuUbH7/+EP+//tY55/UQ/7/+wajk9ccHghzfCIIcS3d6P2tmb3o/dnF2a3Z+c3Zlem0/eXBtPzg6bDg/a3dtemg/fnE/emd8em9rdnBxMR8fH2cJghyPCYIc";
+        var bytes = Convert.FromBase64String(encoded);
+
+        Assert.That(bytes, Has.Length.EqualTo(1044));
+        Assert.That(MetadataInitGuardRemover.MatchesArmV7ClassInitHelperFingerprint(bytes), Is.True);
+
+        bytes[512] ^= 0x01;
+        Assert.That(MetadataInitGuardRemover.MatchesArmV7ClassInitHelperFingerprint(bytes), Is.False);
+        Assert.That(MetadataInitGuardRemover.MatchesArmV7ClassInitHelperFingerprint(bytes.AsSpan(1)), Is.False);
+    }
+
+    [Test]
+    public void RecognizesR0OnlyClassInitCallOnlyForExactHelperAndSameIl2CppClass()
+    {
+        var klass = Local("klass");
+        var result = Local("classInitResult");
+        var staticFields = Local("staticFields");
+        var cctorFinished = Local("cctorFinished");
+        var otherClass = Local("otherClass");
+        var definitions = new Dictionary<LocalVariable, Instruction>();
+
+        var actual = new Instruction(0, OpCode.Call,
+            Imm(0x00775150), result, klass, staticFields, cctorFinished);
+        Assert.That(MetadataInitGuardRemover.IsVerifiedArmV7ClassInitHelperCall(
+            actual, klass, definitions), Is.True,
+            "The verified helper uses r0 only; native r1/r2 scratch values are not helper arguments.");
+
+        var wrongClass = new Instruction(0, OpCode.Call,
+            Imm(0x00775150), result, otherClass, staticFields, cctorFinished);
+        Assert.That(MetadataInitGuardRemover.IsVerifiedArmV7ClassInitHelperCall(
+            wrongClass, klass, definitions), Is.False);
+
+        var wrongTarget = new Instruction(0, OpCode.Call,
+            Imm(0x00775154), result, klass, staticFields, cctorFinished);
+        Assert.That(MetadataInitGuardRemover.IsVerifiedArmV7ClassInitHelperCall(
+            wrongTarget, klass, definitions), Is.False);
+
+        var voidCall = new Instruction(0, OpCode.CallVoid,
+            Imm(0x00775150), klass, staticFields, cctorFinished);
+        Assert.That(MetadataInitGuardRemover.IsVerifiedArmV7ClassInitHelperCall(
+            voidCall, klass, definitions), Is.True);
+    }
+
 }
