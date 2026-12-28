@@ -27,7 +27,7 @@ public static class MetadataInitGuardRemover
     private const ulong ArmV7RuntimeMetadataInitializerAddress = 0x00765E50;
     private const int ArmV7RuntimeMetadataInitializerLength = 124;
     private const string ArmV7RuntimeMetadataInitializerSha256 =
-        "A86A320A50A3F5CC479044A51116D470EF8642F09ED9823295E42718700BEC B1".Replace(" ", "");
+        "A86A320A50A3F5CC479044A51116D470EF8642F09ED9823295E42718700BECB1";
 
     // Byte holding Il2CppClass's bitfield, of which bit 0 is initialized_and_no_error.
     // TODO this is almost certainly not correct on every version... but which?
@@ -520,7 +520,7 @@ public static class MetadataInitGuardRemover
     {
         if (method.AppContext.InstructionSet is not ArmV7InstructionSet
             || method.AppContext.MetadataVersion != 24.1f
-            || !HasArmV7RuntimeMetadataInitializerFingerprint(method.AppContext.Binary))
+            || !HasArmV7RuntimeMetadataInitializerFingerprint(method))
             return;
 
         foreach (var instruction in method.ControlFlowGraph!.Instructions)
@@ -541,15 +541,23 @@ public static class MetadataInitGuardRemover
         }
     }
 
-    internal static bool HasArmV7RuntimeMetadataInitializerFingerprint(MC2IL.Core.BinarySlice binary)
+    private static bool HasArmV7RuntimeMetadataInitializerFingerprint(MethodAnalysisContext method)
     {
-        if (binary == null
-            || !binary.TryMapVirtualAddressToRaw(ArmV7RuntimeMetadataInitializerAddress, out var rawOffset)
+        var binary = method.AppContext.Binary;
+        if (!binary.TryMapVirtualAddressToRaw(ArmV7RuntimeMetadataInitializerAddress, out var rawOffset)
             || rawOffset < 0
-            || rawOffset > binary.Length - ArmV7RuntimeMetadataInitializerLength)
+            || rawOffset > binary.RawLength - ArmV7RuntimeMetadataInitializerLength)
             return false;
 
         var raw = binary.GetRawBinaryContent().Slice((int)rawOffset, ArmV7RuntimeMetadataInitializerLength);
+        return MatchesArmV7RuntimeMetadataInitializerFingerprint(raw);
+    }
+
+    internal static bool MatchesArmV7RuntimeMetadataInitializerFingerprint(ReadOnlySpan<byte> raw)
+    {
+        if (raw.Length != ArmV7RuntimeMetadataInitializerLength)
+            return false;
+
         Span<byte> decoded = stackalloc byte[ArmV7RuntimeMetadataInitializerLength];
         for (var i = 0; i < decoded.Length; i++)
             decoded[i] = (byte)(raw[i] ^ 0x1F);
