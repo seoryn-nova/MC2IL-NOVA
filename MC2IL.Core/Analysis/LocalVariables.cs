@@ -1331,8 +1331,8 @@ public static class LocalVariables
         Dictionary<LocalVariable, Instruction?> definitions,
         ISILControlFlowGraph graph)
     {
-        if (phi.Operands[0] is not LocalVariable { Type: { } destinationType }
-            || !CanJoinReferenceTypes(destinationType))
+        if (phi.Operands[0] is not LocalVariable { Type: { } phiReferenceType }
+            || !CanJoinReferenceTypes(phiReferenceType))
             return false;
 
         var phiBlock = graph.Blocks.FirstOrDefault(block => block.Instructions.Contains(phi));
