@@ -184,4 +184,54 @@ public class MethodInfoArgumentSelectionTests
             Is.True);
     }
 
+    [Test]
+    public void PostSsaReturnTypeMismatchRestoresOriginalNativeCall()
+    {
+        var booleanMethod = _assembly.Types
+            .SelectMany(type => type.Methods)
+            .First(method => method.ReturnType?.FullName == "System.Boolean");
+        var actualResult = new LocalVariable(
+            "actualResult", new Register(null, "r0"),
+            _context.SystemTypes.SystemInt32Type);
+        var call = new Instruction(30, OpCode.Call,
+            new Immediate(0x0079DE20), actualResult);
+        call.CapturedStackArgumentOperandIndices[0x20] = 2;
+
+        call.CaptureOriginalUnresolvedCall();
+        call.SetOperand(0, booleanMethod);
+        call.SetOperands(booleanMethod, actualResult);
+        Assert.That(call.CapturedStackArgumentOperandIndices, Is.Empty);
+
+        var rejected = MetadataResolver.RevalidatePostSsaCallReturnTypes(
+            _caller, new() { call });
+
+        Assert.That(rejected, Is.EqualTo(1));
+        Assert.That(call.Operands[0], Is.TypeOf<Immediate>());
+        Assert.That(((Immediate)call.Operands[0]).UnsignedValue, Is.EqualTo(0x0079DE20));
+        Assert.That(call.Operands[1], Is.SameAs(actualResult));
+        Assert.That(call.CapturedStackArgumentOperandIndices[0x20], Is.EqualTo(2));
+        Assert.That(_caller.AnalysisWarnings.Any(warning =>
+            warning.Contains("POST_SSA_CALL_RETURN_REJECTED", StringComparison.Ordinal)), Is.True);
+    }
+
+    [Test]
+    public void PostSsaReturnTypeValidationKeepsMatchingAndHiddenBufferCalls()
+    {
+        var booleanMethod = _assembly.Types
+            .SelectMany(type => type.Methods)
+            .First(method => method.ReturnType?.FullName == "System.Boolean");
+        var booleanResult = new LocalVariable(
+            "booleanResult", new Register(null, "r0"), booleanMethod.ReturnType!);
+        var matchingCall = new Instruction(31, OpCode.Call,
+            new Immediate(0x0079DE20), booleanResult);
+        matchingCall.CaptureOriginalUnresolvedCall();
+        matchingCall.SetOperand(0, booleanMethod);
+
+        var rejected = MetadataResolver.RevalidatePostSsaCallReturnTypes(
+            _caller, new() { matchingCall });
+
+        Assert.That(rejected, Is.Zero);
+        Assert.That(matchingCall.Operands[0], Is.SameAs(booleanMethod));
+    }
+
 }
