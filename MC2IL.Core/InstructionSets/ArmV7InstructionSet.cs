@@ -859,6 +859,21 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
                         return;
                     }
                     break;
+                case ArmInstructionId.ARM_INS_VNMUL:
+                    if (Dest() is { } negativeProduct
+                        && Read(1) is { } negativeLeft
+                        && Read(2) is { } negativeRight)
+                    {
+                        // VNMUL performs a floating-point multiply and negates the
+                        // result. Preserve single/double precision through both ISIL ops.
+                        var product = Reg("armVnMulProduct" + _result.Count);
+                        var precision = new FloatingPointPrecision(
+                            negativeProduct.Name.StartsWith("d", StringComparison.Ordinal));
+                        Add(OpCode.Multiply, product, negativeLeft, negativeRight, precision);
+                        Add(OpCode.Negate, negativeProduct, product, precision);
+                        return;
+                    }
+                    break;
                 case ArmInstructionId.ARM_INS_VNEG:
                     if (Dest() is { } negated && Read(1) is { } fp)
                     {
