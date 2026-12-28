@@ -621,7 +621,8 @@ public class GuardRemovalSafetyTests
         Assert.That(graph.Instructions.Contains(helperCall), Is.EqualTo(!removeGuard));
         Assert.That(graph.Instructions.Contains(finishedLoad), Is.EqualTo(!removeGuard));
         Assert.That(graph.Instructions.Any(i => i.OpCode == OpCode.ConditionalJump), Is.EqualTo(!removeGuard));
-        Assert.That(graph.Instructions.Contains(flagLoad), Is.EqualTo(!removeGuard));
+        Assert.That(flagLoad.OpCode, Is.EqualTo(removeGuard ? OpCode.Nop : OpCode.Move),
+            "The proven guard-only has_cctor byte load must become a NOP; unrelated loads are not discarded.");
         Assert.That(graph.Instructions.Contains(postGuardStaticFieldRead), Is.True,
             "The class pointer is still required to access static_fields after the guard.");
     }
