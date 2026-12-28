@@ -46,6 +46,7 @@ public class Instruction : IOperand
     private List<IOperand>? _originalUnresolvedCallOperands;
     private OpCode? _originalUnresolvedCallOpCode;
     private Dictionary<int, int>? _originalUnresolvedCapturedStackArguments;
+    internal IOperand? OriginalUnresolvedCallTarget => _originalUnresolvedCallOperands?.FirstOrDefault();
 
     internal void CaptureOriginalUnresolvedCall()
     {
