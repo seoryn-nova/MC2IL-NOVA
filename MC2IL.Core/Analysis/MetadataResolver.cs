@@ -24,6 +24,7 @@ public static class MetadataResolver
             "COW.RoomCreateRuleDataManager::GetFirstMapConfig"
             or "COW.RoomCreateRuleDataManager::GetCSShopWeaponList"
             or "COW.RoomCreateRuleDataManager::GetDropListConfigList"
+            or "COW.RoomCreateRuleDataManager::LoadRoomCreateCSShop"
             or "COW.UIModelCustomRoom::InitDefaultCSSettingFromConfig"
             or "COW.CSSharedItemDataManager::FindBattleFlagConfigDataByID"
             or "COW.CSSharedItemDataManager::FindBattleFlagConfigDataByLinkID"
