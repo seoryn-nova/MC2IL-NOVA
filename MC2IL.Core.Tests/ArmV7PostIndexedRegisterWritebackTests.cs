@@ -26,7 +26,10 @@ public class ArmV7PostIndexedRegisterWritebackTests
         disassembler.EnableInstructionDetails = true;
         var native = disassembler.Iterate(bytes, 0x00C2E3C0).ToArray();
 
-        Assert.That(native, Has.Length.EqualTo(1));
+        // These real instructions are EQ-predicated. Keep a following unconditional
+        // NOP in the fixture so the lifter has a valid in-method fallthrough label.
+        Assert.That(native, Has.Length.EqualTo(2));
+        Assert.That(native[1].Id, Is.EqualTo(ArmInstructionId.ARM_INS_NOP));
         return (native[0], new ArmV7InstructionSet.Lifter(method, native.ToList()).Lift().ToArray());
     }
 
@@ -35,7 +38,7 @@ public class ArmV7PostIndexedRegisterWritebackTests
     {
         // Exact Free Fire 1.62.2 bytes from PlayerAttributes::GetSpeedByType:
         // 0x00C2E3C0: strdeq r0, r1, [r0], -ip
-        var (native, lifted) = Lift("FC010000");
+        var (native, lifted) = Lift("FC01000000F020E3");
 
         Assert.That(native.Id, Is.EqualTo(ArmInstructionId.ARM_INS_STRD));
         Assert.That(native.Details.WriteBack, Is.True);
@@ -75,7 +78,7 @@ public class ArmV7PostIndexedRegisterWritebackTests
     {
         // Exact Free Fire 1.62.2 bytes from PlayerAttributes::GetSpeedByType:
         // 0x00C2E3D0: strheq r0, [r0], -r8
-        var (native, lifted) = Lift("B8030000");
+        var (native, lifted) = Lift("B803000000F020E3");
 
         Assert.That(native.Id, Is.EqualTo(ArmInstructionId.ARM_INS_STRH));
         Assert.That(native.Details.WriteBack, Is.True);
