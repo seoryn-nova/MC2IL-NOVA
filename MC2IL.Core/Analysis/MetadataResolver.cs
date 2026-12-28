@@ -999,6 +999,10 @@ public static class MetadataResolver
         }
 
         var changed = ResolvePhiIndexedFieldLoads(method, instructions);
+        if (method.AppContext.Binary.is32Bit
+            && method.FullName == "COW.RoomCreateRuleDataManager::GetDropListConfigList")
+            changed |= ResolveArmV7PhiFieldAddressLoads(method, instructions);
+
         Dictionary<LocalVariable, (LocalVariable Base, long Offset)>? fieldAddresses = null;
 
         foreach (var instruction in instructions)
@@ -1318,6 +1322,217 @@ public static class MetadataResolver
         }
 
         return changed;
+    }
+
+    // Free Fire 1.62.2 GetDropListConfigList keeps the address of one of two
+    // List<T> instance fields (this + 0x20 / this + 0x24), merges those addresses
+    // through a native register phi, and finally loads the selected field value.
+    // Do not model every 32-bit Add as a pointer: accept only this exact method,
+    // a proven RoomCreateRuleDataManager receiver, and offsets backed by unique
+    // instance-field metadata. Emit a value phi of FieldReference operands instead.
+    internal static bool ResolveArmV7PhiFieldAddressLoads(
+        MethodAnalysisContext method, List<Instruction> instructions)
+    {
+        if (method.FullName != "COW.RoomCreateRuleDataManager::GetDropListConfigList"
+            || method.DeclaringType == null
+            || method.ControlFlowGraph == null)
+            return false;
+
+        var phiDefinitions = new Dictionary<LocalVariable, (Instruction Phi, Block Block)>();
+        var instructionBlocks = new Dictionary<Instruction, Block>();
+        foreach (var block in method.ControlFlowGraph.Blocks)
+        {
+            foreach (var instruction in block.Instructions)
+            {
+                instructionBlocks[instruction] = block;
+                if (instruction is { OpCode: OpCode.Phi, Operands: [LocalVariable destination, ..] })
+                    phiDefinitions[destination] = (instruction, block);
+            }
+        }
+
+        if (phiDefinitions.Count == 0)
+            return false;
+
+        var definitions = new Dictionary<LocalVariable, Instruction>();
+        var multiplyDefined = new HashSet<LocalVariable>();
+        foreach (var instruction in instructions)
+        {
+            if (instruction.Destination is not LocalVariable destination)
+                continue;
+            if (!definitions.TryAdd(destination, instruction))
+                multiplyDefined.Add(destination);
+        }
+        foreach (var destination in multiplyDefined)
+            definitions.Remove(destination);
+
+        var usedNumbers = new HashSet<int>(method.Locals.Select(local => local.Register.Number));
+        var nextNumber = 0;
+        var changed = false;
+
+        foreach (var load in instructions.ToArray())
+        {
+            if (load is not
+                {
+                    OpCode: OpCode.Move,
+                    MemoryAccessSize: { } accessSize,
+                    Operands: [LocalVariable destination,
+                        MemoryOperand { Base: LocalVariable address, Index: null, Scale: 0, Addend: 0 }]
+                }
+                || !phiDefinitions.TryGetValue(address, out var selection)
+                || !instructionBlocks.TryGetValue(load, out var loadBlock)
+                || !ReferenceEquals(selection.Block, loadBlock)
+                || selection.Phi.Operands.Count != selection.Block.Predecessors.Count + 1)
+                continue;
+
+            LocalVariable? commonBase = null;
+            TypeAnalysisContext? commonFieldType = null;
+            var selectedFields = new List<FieldAnalysisContext>(selection.Block.Predecessors.Count);
+            var safe = true;
+
+            for (var input = 1; input < selection.Phi.Operands.Count; input++)
+            {
+                if (selection.Phi.Operands[input] is not LocalVariable incoming
+                    || !TryResolveArmV7FieldAddress(incoming, definitions, method.DeclaringType,
+                        new HashSet<LocalVariable>(), out var baseLocal, out var field))
+                {
+                    safe = false;
+                    break;
+                }
+
+                if (commonBase != null && !ReferenceEquals(commonBase, baseLocal)
+                    || commonFieldType != null && !IsSameType(commonFieldType, field.FieldType))
+                {
+                    safe = false;
+                    break;
+                }
+
+                commonBase ??= baseLocal;
+                commonFieldType ??= field.FieldType;
+                selectedFields.Add(field);
+            }
+
+            var pointerSize = method.AppContext.Binary.PointerSizeBytes;
+            var fieldSizeMatches = commonFieldType != null
+                && (commonFieldType.IsValueType
+                    ? TypeSizes.UnboxedSize(commonFieldType, pointerSize) == accessSize
+                    : pointerSize == accessSize);
+            var destinationTypeMatches = commonFieldType != null
+                && (destination.Type == null || IsSameType(destination.Type, commonFieldType));
+
+            if (!safe || commonBase == null || commonFieldType == null
+                || selectedFields.Count != selection.Block.Predecessors.Count
+                || !fieldSizeMatches || !destinationTypeMatches)
+                continue;
+
+            while (!usedNumbers.Add(nextNumber))
+                nextNumber++;
+            var selectedValue = new LocalVariable($"phiField{nextNumber}",
+                new Register(nextNumber, $"phiField{nextNumber}"), commonFieldType);
+            method.Locals.Add(selectedValue);
+
+            var fieldReads = selectedFields
+                .Select(field => (IOperand)new FieldReference(field, commonBase, field.Offset))
+                .ToList();
+            var valuePhi = new Instruction(-1, OpCode.Phi, [selectedValue, .. fieldReads]);
+            var insertAt = selection.Block.Instructions.FindIndex(instruction => instruction.OpCode != OpCode.Phi);
+            selection.Block.Instructions.Insert(
+                insertAt < 0 ? selection.Block.Instructions.Count : insertAt, valuePhi);
+
+            load.SetOperands(destination, selectedValue);
+            load.MemoryAccessSize = null;
+            load.OperandWidth = null;
+            changed = true;
+        }
+
+        return changed;
+    }
+
+    private static bool TryResolveArmV7FieldAddress(
+        LocalVariable local,
+        IReadOnlyDictionary<LocalVariable, Instruction> definitions,
+        TypeAnalysisContext declaringType,
+        HashSet<LocalVariable> visiting,
+        out LocalVariable baseLocal,
+        out FieldAnalysisContext field)
+    {
+        baseLocal = null!;
+        field = null!;
+
+        if (!visiting.Add(local))
+            return false;
+
+        try
+        {
+            if (local.Type != null && IlGenerator.IsManagedReference(local.Type))
+            {
+                if (!ReferenceEquals(local.Type, declaringType)
+                    || !local.IsThis)
+                    return false;
+
+                baseLocal = local;
+                return false;
+            }
+
+            if (!definitions.TryGetValue(local, out var definition))
+                return false;
+
+            if (definition is { OpCode: OpCode.Add, OperandWidth: 32,
+                    Operands: [_, LocalVariable source, Immediate offset] }
+                && offset.Value is >= 0 and <= int.MaxValue
+                && TryResolveArmV7Receiver(source, definitions, declaringType,
+                    new HashSet<LocalVariable>(), out var receiver)
+                && FindUniqueInstanceFieldAtOffset(declaringType, (int)offset.Value) is { } resolvedField)
+            {
+                baseLocal = receiver;
+                field = resolvedField;
+                return true;
+            }
+
+            if (definition is { OpCode: OpCode.Move, Operands: [_, LocalVariable sourceLocal] })
+                return TryResolveArmV7FieldAddress(sourceLocal, definitions, declaringType,
+                    visiting, out baseLocal, out field);
+
+            return false;
+        }
+        finally
+        {
+            visiting.Remove(local);
+        }
+    }
+
+    private static bool TryResolveArmV7Receiver(
+        LocalVariable local,
+        IReadOnlyDictionary<LocalVariable, Instruction> definitions,
+        TypeAnalysisContext declaringType,
+        HashSet<LocalVariable> visiting,
+        out LocalVariable receiver)
+    {
+        receiver = null!;
+        if (!visiting.Add(local))
+            return false;
+
+        try
+        {
+            if (ReferenceEquals(local.Type, declaringType) && IlGenerator.IsManagedReference(local.Type))
+            {
+                receiver = local;
+                return true;
+            }
+
+            if (!definitions.TryGetValue(local, out var definition))
+                return false;
+
+            if (definition is { OpCode: OpCode.Move, Operands: [_, LocalVariable source] })
+                return TryResolveArmV7Receiver(source, definitions, declaringType, visiting, out receiver);
+
+            // This targeted rewrite deliberately does not follow arithmetic or phis for
+            // the object base. Only a direct copy of the current manager instance qualifies.
+            return false;
+        }
+        finally
+        {
+            visiting.Remove(local);
+        }
     }
 
     private static FieldAnalysisContext? FindUniqueInstanceFieldAtOffset(TypeAnalysisContext owner, int offset)
