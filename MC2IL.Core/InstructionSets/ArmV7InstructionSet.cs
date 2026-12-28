@@ -410,9 +410,26 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
                     || candidate.Id == ArmInstructionId.Invalid
                     || candidate.Details.ConditionCode != condition
                     || candidate.Details.ConditionCode is ArmConditionCode.ARM_CC_AL or ArmConditionCode.Invalid
-                    || candidate.Id == ArmInstructionId.ARM_INS_B
-                    || IsControlFlowInstruction(candidate))
+                    || candidate.Id == ArmInstructionId.ARM_INS_B)
                     break;
+
+                if (IsControlFlowInstruction(candidate))
+                {
+                    // A predicated return/tail transfer can safely close the same predicate
+                    // group as the immediately preceding predicated data instructions.
+                    // Example from Free Fire 1.62.2:
+                    //   ldreq r0, [r5, #0x34]
+                    //   popeq {r4,r5,fp,pc}
+                    // If these are guarded separately, the intermediate CFG merges r0 from
+                    // the "return a List<T>" path with the "keep Il2CppClass*" path. The
+                    // second guard then sees a false List<T>/Il2CppClass phi and emits raw
+                    // pointer reads. One guard around both instructions preserves the fact
+                    // that the load's value is only consumed on the return path.
+                    if (candidate.Details.ConditionCode == condition
+                        && IsConditionalReturnOrTailTransfer(candidate))
+                        end++;
+                    break;
+                }
 
                 end++;
 
@@ -426,6 +443,24 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
             // If the run reaches the end of the decoded body, preserve the original one-instruction
             // lowering rather than creating an unresolved grouped branch target.
             return end < native.Count ? end : start + 1;
+        }
+
+        private static bool IsConditionalReturnOrTailTransfer(ArmInstruction instruction)
+        {
+            var operands = instruction.Details.Operands;
+            if (instruction.Id == ArmInstructionId.ARM_INS_BX)
+                return operands.FirstOrDefault() is { Type: ArmOperandType.Register };
+
+            if (instruction.Id is ArmInstructionId.ARM_INS_POP
+                or ArmInstructionId.ARM_INS_LDM
+                or ArmInstructionId.ARM_INS_LDMIB
+                or ArmInstructionId.ARM_INS_LDMDA
+                or ArmInstructionId.ARM_INS_LDMDB)
+                return operands.Any(operand =>
+                    operand is { Type: ArmOperandType.Register, Register.Name: "pc" });
+
+            return operands.FirstOrDefault() is
+                { Type: ArmOperandType.Register, Register.Name: "pc" };
         }
 
         private static bool IsControlFlowInstruction(ArmInstruction instruction)
