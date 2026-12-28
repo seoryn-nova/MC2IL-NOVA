@@ -1478,6 +1478,7 @@ public static class MetadataResolver
                 && TryResolveArmV7Receiver(source, definitions, declaringType,
                     new HashSet<LocalVariable>(), out var receiver)
                 && FindUniqueInstanceFieldAtOffset(declaringType, (int)offset.Value) is { } resolvedField
+                && ReferenceEquals(resolvedField.DeclaringType, declaringType)
                 && resolvedField.Name is "m_DropListConfigList" or "m_DropListConfigListCS")
             {
                 baseLocal = receiver;
@@ -1540,7 +1541,8 @@ public static class MetadataResolver
 
         try
         {
-            if (ReferenceEquals(local.Type, declaringType) && IlGenerator.IsManagedReference(local.Type))
+            if (local.IsThis && ReferenceEquals(local.Type, declaringType)
+                && IlGenerator.IsManagedReference(local.Type))
             {
                 receiver = local;
                 return true;
