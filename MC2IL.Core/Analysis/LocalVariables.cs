@@ -912,9 +912,19 @@ public static class LocalVariables
     // call result on the other. A 32-bit native operation is enough to recover the accumulator's
     // managed Int32 when the known operand is signed Int32. Otherwise every operand must have the
     // same promoted integer type; mixed signedness and pointer arithmetic stay unresolved.
-    private static bool PropagateIntegerArithmetic(Instruction instruction, MethodAnalysisContext method)
+    internal static bool PropagateIntegerArithmetic(Instruction instruction, MethodAnalysisContext method)
     {
-        if (instruction.Operands[0] is not LocalVariable { Type: null } destination)
+        if (instruction.Operands[0] is not LocalVariable destination)
+            return false;
+
+        // A 32-bit ARM register can hold different values at different SSA versions.
+        // If the destination already carries an ordinary managed reference type but
+        // this arithmetic instruction has fully proven integer inputs, the old type
+        // is stale (typically a register-reuse/phi artifact) and must not survive the
+        // write. Never override synthetic runtime handles or pointer/byref types.
+        var destinationTypeIsStaleReference = destination.Type is { } priorType
+            && IsRefinableStaleArithmeticReference(priorType);
+        if (destination.Type != null && !destinationTypeIsStaleReference)
             return false;
 
         TypeAnalysisContext? resultType = null;
@@ -961,8 +971,27 @@ public static class LocalVariables
             && (instruction.OperandWidth != 32 || resultType.FullName != "System.Int32"))
             return false;
 
+        if (destinationTypeIsStaleReference)
+        {
+            // A stale reference type is refined only when every non-constant input
+            // has a proven integral type. An unknown input may still be a pointer,
+            // so retain the conservative old type in that case.
+            if (hasUnknownLocal)
+                return false;
+
+            destination.Type = resultType;
+            return true;
+        }
+
         return SetTypeIfUnknown(destination, resultType);
     }
+
+    private static bool IsRefinableStaleArithmeticReference(TypeAnalysisContext type) =>
+        !type.IsValueType
+        && type is not (ByRefTypeAnalysisContext or PointerTypeAnalysisContext
+            or PinnedTypeAnalysisContext or RuntimeClassTypeAnalysisContext
+            or StaticFieldStorageTypeAnalysisContext or RuntimeMethodInfoAnalysisContext
+            or RuntimeFieldInfoAnalysisContext);
 
     // Logical operations on boolean flags stay boolean. Without this edge, negated/composed
     // branch conditions lose their type, become object locals, and decompile as numeric 0/1.
