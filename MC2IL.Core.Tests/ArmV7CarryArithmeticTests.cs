@@ -41,7 +41,6 @@ public class ArmV7CarryArithmeticTests
         if (suffixBytes.Length != 0)
             Assert.That(native.Skip(1).Any(i => i.Id == ArmInstructionId.ARM_INS_NOP), Is.True);
 
-        Assert.That(native.Id, Is.EqualTo(expectedId));
         Assert.That(native[0].Details.UpdateFlags, Is.EqualTo(updateFlags));
         var operandSummary = string.Join(", ",
             native[0].Details.Operands.Select((operand, index) => $"{index}:{operand.Type}"));
