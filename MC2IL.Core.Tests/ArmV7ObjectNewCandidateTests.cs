@@ -1,4 +1,6 @@
 using System.Linq;
+using Gee.External.Capstone;
+using Gee.External.Capstone.Arm;
 using MC2IL.Core.Il2CppApiFunctions;
 using NUnit.Framework;
 
@@ -62,4 +64,36 @@ public class ArmV7ObjectNewCandidateTests
             ArmV7KeyFunctionAddresses.SelectCorroboratedObjectNewCandidate(insufficient),
             Is.Zero);
     }
+    [Test]
+    public void RequiresAllocatorResultToFlowThroughConstructorAndInstanceFieldStore()
+    {
+        // A32: BL 0x2000; MOV r5,r0; MOV r0,r5; BL 0x3000; STR r5,[r4,#12].
+        var bytes = Convert.FromHexString("FE0300EB0050A0E10500A0E1FB0700EB0C5084E5");
+        using var disassembler = CapstoneDisassembler.CreateArmDisassembler(ArmDisassembleMode.Arm);
+        disassembler.EnableInstructionDetails = true;
+        var body = disassembler.Iterate(bytes, 0x1000).ToList();
+
+        Assert.That(body, Has.Count.EqualTo(5));
+        Assert.That(
+            ArmV7KeyFunctionAddresses.CountObjectNewConstructionPatterns(body, 0x1000, 0x2000),
+            Is.EqualTo(1));
+        Assert.That(
+            ArmV7KeyFunctionAddresses.CountObjectNewConstructionPatterns(body, 0x1000, 0x3000),
+            Is.Zero);
+    }
+
+    [Test]
+    public void RejectsAllocatorCallWithoutConstructorOrFieldStore()
+    {
+        // A32: BL 0x2000; MOV r5,r0; NOP; NOP; NOP.
+        var bytes = Convert.FromHexString("FE0300EB0050A0E100F020E300F020E300F020E3");
+        using var disassembler = CapstoneDisassembler.CreateArmDisassembler(ArmDisassembleMode.Arm);
+        disassembler.EnableInstructionDetails = true;
+        var body = disassembler.Iterate(bytes, 0x1000).ToList();
+
+        Assert.That(
+            ArmV7KeyFunctionAddresses.CountObjectNewConstructionPatterns(body, 0x1000, 0x2000),
+            Is.Zero);
+    }
+
 }
