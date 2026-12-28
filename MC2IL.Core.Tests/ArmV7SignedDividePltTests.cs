@@ -20,7 +20,7 @@ public class ArmV7SignedDividePltTests
         Assert.That(helper, Has.Length.EqualTo(220));
         Assert.That(
             ArmV7InstructionSet.MatchesFreeFire1622SignedDividePltFingerprint(
-                0x01E24964, 0x0057F0A0, 24.1f, plt, 0x007EECD4, helper),
+                0x01E24964, 0x01E24BB0, 0x0057F0A0, 24.1f, plt, 0x007EECD4, helper),
             Is.True);
     }
 
@@ -32,19 +32,23 @@ public class ArmV7SignedDividePltTests
 
         Assert.That(
             ArmV7InstructionSet.MatchesFreeFire1622SignedDividePltFingerprint(
-                0x01E24964, 0x0057F0A4, 24.1f, plt, 0x007EECD4, helper),
+                0x01E24964, 0x01E24BB0, 0x0057F0A4, 24.1f, plt, 0x007EECD4, helper),
             Is.False);
         Assert.That(
             ArmV7InstructionSet.MatchesFreeFire1622SignedDividePltFingerprint(
-                0x01E24968, 0x0057F0A0, 24.1f, plt, 0x007EECD4, helper),
+                0x01E24968, 0x01E24BB0, 0x0057F0A0, 24.1f, plt, 0x007EECD4, helper),
             Is.False);
         Assert.That(
             ArmV7InstructionSet.MatchesFreeFire1622SignedDividePltFingerprint(
-                0x01E24964, 0x0057F0A0, 24.0f, plt, 0x007EECD4, helper),
+                0x01E24964, 0x01E24BB4, 0x0057F0A0, 24.1f, plt, 0x007EECD4, helper),
             Is.False);
         Assert.That(
             ArmV7InstructionSet.MatchesFreeFire1622SignedDividePltFingerprint(
-                0x01E24964, 0x0057F0A0, 24.1f, plt, 0x007EECD0, helper),
+                0x01E24964, 0x01E24BB0, 0x0057F0A0, 24.0f, plt, 0x007EECD4, helper),
+            Is.False);
+        Assert.That(
+            ArmV7InstructionSet.MatchesFreeFire1622SignedDividePltFingerprint(
+                0x01E24964, 0x01E24BB0, 0x0057F0A0, 24.1f, plt, 0x007EECD0, helper),
             Is.False);
 
         plt[0] ^= 1;
@@ -67,7 +71,7 @@ public class ArmV7SignedDividePltTests
             Is.False);
         Assert.That(
             ArmV7InstructionSet.MatchesFreeFire1622SignedDividePltFingerprint(
-                0x01E24964, 0x0057F0A0, 24.1f, plt, 0x007EECD4, helper.AsSpan(1)),
+                0x01E24964, 0x01E24BB0, 0x0057F0A0, 24.1f, plt, 0x007EECD4, helper.AsSpan(1)),
             Is.False);
     }
 }
