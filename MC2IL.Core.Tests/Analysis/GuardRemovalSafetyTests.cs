@@ -692,6 +692,9 @@ public class GuardRemovalSafetyTests
         Assert.That(MetadataInitGuardRemover.IsEquivalentStaticFieldReload(
             slowLoad, guardBlock, mergeBlock, new HashSet<Block> { slowBlock }, definitions, klass), Is.True,
             $"The two static_fields reads should resolve to the same class owner. Preds={string.Join(",", mergeBlock.Predecessors.Select(block => block.ID))}; guard={guardBlock.ID}; slow={slowBlock.ID}; phi={string.Join(" | ", phi.Operands)}");
+        Assert.That(MetadataInitGuardRemover.IsVerifiedArmV7ClassInitHelperCall(
+            helperCall, klass, definitions), Is.True,
+            "The slow-path call must match the fingerprinted R0-only Class::Init helper and exact class pointer.");
 
         MetadataInitGuardRemover.RemoveArmV7CctorGuards(
             graph, hasCctorFlagOffset: 0xBF, cctorFinishedOffset: 0x70,
