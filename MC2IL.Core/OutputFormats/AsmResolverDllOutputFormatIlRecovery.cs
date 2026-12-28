@@ -150,6 +150,29 @@ public class AsmResolverDllOutputFormatIlRecovery : AsmResolverDllOutputFormat
             else
             {
                 IlGenerator.GenerateIl(methodContext, methodDefinition);
+
+                // Targeted trace for the real Free Fire 1.62.2 battle-flag lookup.
+                // Capture emitted CIL before the analysis context is released so a stack
+                // category mismatch can be traced to its exact producer/consumer sequence.
+                var semanticTraceTarget = Environment.GetEnvironmentVariable("MC2IL_FFNOVA_SEMANTIC_TRACE_TARGET");
+                if (string.Equals(Environment.GetEnvironmentVariable("MC2IL_FFNOVA_CIL_TRACE"), "1", StringComparison.Ordinal)
+                    && string.Equals(methodContext.FullName, semanticTraceTarget, StringComparison.Ordinal))
+                {
+                    var cilInstructions = methodDefinition.CilMethodBody.Instructions;
+                    Logger.InfoNewline(
+                        $"FFNOVA_CIL_TRACE_BEGIN Method={methodContext.FullNameWithSignature} "
+                        + $"Native=0x{methodContext.UnderlyingPointer:X8} Return={methodContext.ReturnType?.FullName} "
+                        + $"InstructionCount={cilInstructions.Count}",
+                        "FFNOVA_CIL_TRACE");
+                    for (var cilIndex = 0; cilIndex < cilInstructions.Count; cilIndex++)
+                        Logger.InfoNewline(
+                            $"FFNOVA_CIL_TRACE #{cilIndex:D4} {cilInstructions[cilIndex]}",
+                            "FFNOVA_CIL_TRACE");
+                    Logger.InfoNewline(
+                        $"FFNOVA_CIL_TRACE_END Method={methodContext.FullName}",
+                        "FFNOVA_CIL_TRACE");
+                }
+
                 Interlocked.Increment(ref SuccessfulMethodCount);
 
                 var notImplementedCount = methodContext.ConvertedIsil.Count(
