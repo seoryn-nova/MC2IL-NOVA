@@ -2179,7 +2179,7 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
         }
 
         private static bool TryReadArmV7Bytes(
-            BinarySlice binary, ulong address, int length, out byte[] bytes)
+            LibMC2IL.Il2CppBinary binary, ulong address, int length, out byte[] bytes)
         {
             bytes = Array.Empty<byte>();
             if (length <= 0
