@@ -3049,11 +3049,12 @@ public static class MetadataResolver
 
             var originalTarget = instruction.OriginalUnresolvedCallTarget;
             var restored = instruction.RestoreOriginalUnresolvedCall();
+            var expectedReturnType = targetMethod.ReturnType?.FullName ?? "<void>";
             method.AddWarning(
                 $"POST_SSA_CALL_RETURN_REJECTED Target={originalTarget ?? (IOperand)targetMethod}; "
                 + $"Method={targetMethod.FullNameWithSignature}; "
                 + $"ActualResult={actualReturnType.FullName}; "
-                + $"ExpectedResult={targetMethod.ReturnType?.FullName ?? \"<void>\"}; "
+                + $"ExpectedResult={expectedReturnType}; "
                 + $"RestoredNativeCall={restored}.");
             rejected++;
         }
