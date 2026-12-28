@@ -1622,7 +1622,16 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
             var baseName = memory.Base?.Name;
             var indexName = memory.Index?.Name;
             var writeback = instruction.Details.WriteBack;
-            if (writeback && (baseName == null || indexName is not (null or "" or "invalid")
+            var indexedPreWriteback = writeback
+                && id == ArmInstructionId.ARM_INS_LDRH
+                && ops.Length == 2
+                && baseName is not (null or "" or "invalid" or "sp")
+                && indexName is not (null or "" or "invalid")
+                && !ops[1].IsSubtracted
+                && memory.Scale is 1 or 2 or 4 or 8
+                && (GetArmRegisterIndex(baseName) != GetArmRegisterIndex(reg.Name));
+            if (writeback && (baseName == null
+                || indexName is not (null or "" or "invalid") && !indexedPreWriteback
                 || ops.Length > 2 && ops[2].Type != ArmOperandType.Immediate))
                 return false;
             var post = writeback && ops.Length > 2;
@@ -1680,8 +1689,39 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
 
             if (writeback && baseName != null && (baseName != "sp" || post))
             {
-                if (baseName == "sp") Add(OpCode.ShiftStack, new Immediate(delta));
-                else Integer(OpCode.Add, Reg(baseName), Reg(baseName), new Immediate(delta));
+                if (baseName == "sp")
+                {
+                    Add(OpCode.ShiftStack, new Immediate(delta));
+                }
+                else if (indexedPreWriteback)
+                {
+                    // ARMv7 pre-indexed register writeback updates Rn by Rm<<shift
+                    // after the memory access. The real 1.62.2 LDRH sample uses
+                    // LDRH r2, [r5, r1]!, with distinct base/destination registers.
+                    IOperand offset = Reg(indexName!);
+                    var shift = memory.Scale switch { 1 => 0, 2 => 1, 4 => 2, 8 => 3, _ => -1 };
+                    if (shift < 0)
+                        return false;
+                    if (shift != 0)
+                    {
+                        var scaledOffset = Reg("armLdrhWritebackOffset" + _result.Count);
+                        Integer(OpCode.ShiftLeft, scaledOffset, offset, new Immediate(shift));
+                        offset = scaledOffset;
+                    }
+
+                    if (delta != 0)
+                    {
+                        var combinedOffset = Reg("armLdrhWritebackCombined" + _result.Count);
+                        Integer(OpCode.Add, combinedOffset, offset, new Immediate(delta));
+                        offset = combinedOffset;
+                    }
+
+                    Integer(OpCode.Add, Reg(baseName), Reg(baseName), offset);
+                }
+                else
+                {
+                    Integer(OpCode.Add, Reg(baseName), Reg(baseName), new Immediate(delta));
+                }
             }
             return true;
         }
