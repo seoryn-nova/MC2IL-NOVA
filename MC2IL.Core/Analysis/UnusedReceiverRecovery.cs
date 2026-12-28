@@ -89,14 +89,15 @@ internal static class UnusedReceiverRecovery
                 if (instruction.IsCall)
                     return false; // A call before the overwrite may consume the incoming R0.
 
-                var destinationIndex = instruction.DestinationOperandIndex;
+                var destination = instruction.Destination;
                 for (var index = 0; index < instruction.Operands.Count; index++)
                 {
                     // ARMv7 register SSA values are represented as LocalVariables
                     // whose backing register names carry versions (for example r0_v67).
-                    // The destination is a definition, not a read of the incoming R0.
-                    if (index == destinationIndex
-                        && instruction.Destination is Register or LocalVariable)
+                    // Compare the actual destination operand by identity; not every
+                    // instruction shape uses the same destination operand index.
+                    if (destination is Register or LocalVariable
+                        && ReferenceEquals(instruction.Operands[index], destination))
                         continue;
                     if (ReadsArmV7Receiver(instruction.Operands[index]))
                         return false;
