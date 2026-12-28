@@ -2,6 +2,7 @@ using System;
 using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Linq;
+using System.Security.Cryptography;
 using MC2IL.Core.Graphs;
 using MC2IL.Core.InstructionSets;
 using MC2IL.Core.ISIL;
@@ -20,6 +21,13 @@ public static class MetadataInitGuardRemover
     private const string ClassInitExport = "il2cpp_runtime_class_init_export";
     private const string ClassInitActual = "il2cpp_runtime_class_init_actual";
     private const string ClassInitCodegen = "il2cpp_codegen_runtime_class_init";
+    // Exact Unity 2018.4 / IL2CPP metadata 24.1 ARMv7 runtime-metadata
+    // initializer used by the pinned Free Fire 1.62.2 binary. The helper is
+    // stored with a byte-wise XOR 0x1F transform in .text.
+    private const ulong ArmV7RuntimeMetadataInitializerAddress = 0x00765E50;
+    private const int ArmV7RuntimeMetadataInitializerLength = 124;
+    private const string ArmV7RuntimeMetadataInitializerSha256 =
+        "A86A320A50A3F5CC479044A51116D470EF8642F09ED9823295E42718700BEC B1".Replace(" ", "");
 
     // Byte holding Il2CppClass's bitfield, of which bit 0 is initialized_and_no_error.
     // TODO this is almost certainly not correct on every version... but which?
@@ -57,7 +65,10 @@ public static class MetadataInitGuardRemover
         // has_cctor lives in bit 1 of byte 0xBF and cctor_finished is at 0x70.
         // Metadata 24.5 uses the later offsets 0xBB / 0x74. Keep these layouts separate.
         if (armV7Unity2018Layout)
+        {
             RemoveArmV7CctorGuards(method, hasCctorFlagOffset: 0xBF, cctorFinishedOffset: 0x70);
+            RewriteArmV7RuntimeMetadataInitializerCalls(method);
+        }
         if (armV7ClassLayout245)
             RemoveArmV7CctorGuards(method, hasCctorFlagOffset: 0xBB, cctorFinishedOffset: 0x74);
         Run(cfg, flagOffsets, keepBareCalls: supportsClassReloads || armV7Unity2018Layout || armV7ClassLayout245, dominance: method.DominatorInfo,
@@ -503,6 +514,48 @@ public static class MetadataInitGuardRemover
             && IsArm64Call(BinaryPrimitives.ReadUInt32LittleEndian(body[40..]));
 
         static bool IsArm64Call(uint instruction) => (instruction & 0xFC000000) == 0x94000000;
+    }
+
+    private static void RewriteArmV7RuntimeMetadataInitializerCalls(MethodAnalysisContext method)
+    {
+        if (method.AppContext.InstructionSet is not ArmV7InstructionSet
+            || method.AppContext.MetadataVersion != 24.1f
+            || !HasArmV7RuntimeMetadataInitializerFingerprint(method.AppContext.Binary))
+            return;
+
+        foreach (var instruction in method.ControlFlowGraph!.Instructions)
+        {
+            if (instruction.OpCode != OpCode.Call
+                || instruction.Operands.FirstOrDefault() is not Immediate { Value: var target }
+                || target != (long)ArmV7RuntimeMetadataInitializerAddress)
+                continue;
+
+            // This helper resolves the native metadata token supplied in r0 and
+            // initializes its runtime metadata slot. At the managed level, the
+            // corresponding TypeAnalysisContext is already present as the call's
+            // handle operand, and normal CLR type/static-field resolution replaces
+            // the native process-global metadata slot.
+            var operands = instruction.Operands.ToArray();
+            operands[0] = new StringLiteral(InitializeRuntimeMetadata);
+            instruction.SetOperands(operands);
+        }
+    }
+
+    internal static bool HasArmV7RuntimeMetadataInitializerFingerprint(MC2IL.Core.BinarySlice binary)
+    {
+        if (binary == null
+            || !binary.TryMapVirtualAddressToRaw(ArmV7RuntimeMetadataInitializerAddress, out var rawOffset)
+            || rawOffset < 0
+            || rawOffset > binary.Length - ArmV7RuntimeMetadataInitializerLength)
+            return false;
+
+        var raw = binary.GetRawBinaryContent().Slice((int)rawOffset, ArmV7RuntimeMetadataInitializerLength);
+        Span<byte> decoded = stackalloc byte[ArmV7RuntimeMetadataInitializerLength];
+        for (var i = 0; i < decoded.Length; i++)
+            decoded[i] = (byte)(raw[i] ^ 0x1F);
+
+        var digest = Convert.ToHexString(SHA256.HashData(decoded));
+        return string.Equals(digest, ArmV7RuntimeMetadataInitializerSha256, StringComparison.Ordinal);
     }
 
     // Rewrite any metadata init calls we didn't remove into movs.
