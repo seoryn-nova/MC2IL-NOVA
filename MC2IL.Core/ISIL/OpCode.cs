@@ -160,5 +160,8 @@ public enum OpCode
     IsInstance,
 
     /// <summary>Stores op 3 or op 4 into op 1 according to the boolean op 2.</summary>
-    Select
+    Select,
+
+    /// <summary>Rebuilds a blittable ARMv7 aggregate from its raw 32-bit AAPCS argument words.</summary>
+    PackRawAggregate
 }
