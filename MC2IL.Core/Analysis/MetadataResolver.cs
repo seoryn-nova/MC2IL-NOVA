@@ -2424,12 +2424,12 @@ public static class MetadataResolver
 
             var traceFfnovaMethodInfo =
                 method.FullName == "COW.TDMLikeShopConfigDataManager::GetTDMLikeConfigName"
-                    && callTarget is Immediate { UnsignedValue: 0x01F1387C }
+                    && callTarget is Immediate { UnsignedValue: 0x01F1387C or 0x01389BC0 }
                 || method.FullName == "COW.UIModelCustomRoom::InitDefaultCSSettingFromConfig"
                     && callTarget is Immediate { UnsignedValue: 0x01D054C8 };
-            var traceTargetAddress = method.FullName == "COW.TDMLikeShopConfigDataManager::GetTDMLikeConfigName"
-                ? 0x01F1387CUL
-                : 0x01D054C8UL;
+            var traceTargetAddress = callTarget is Immediate { UnsignedValue: var traceAddress }
+                ? traceAddress
+                : 0UL;
             if (traceFfnovaMethodInfo)
             {
                 var candidates = method.AppContext.MethodsByAddress.TryGetValue(traceTargetAddress, out var targetCandidates)
