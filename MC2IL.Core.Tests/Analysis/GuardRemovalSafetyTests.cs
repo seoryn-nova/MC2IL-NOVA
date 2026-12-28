@@ -1,5 +1,6 @@
 using System.Collections.Generic;
 using System.Linq;
+using System;
 using MC2IL.Core.Analysis;
 using MC2IL.Core.Graphs;
 using MC2IL.Core.ISIL;
@@ -464,4 +465,25 @@ public class GuardRemovalSafetyTests
         Assert.That(branch.OpCode, Is.EqualTo(remove ? OpCode.Jump : OpCode.ConditionalJump));
         Assert.That(phi.Operands.Count, Is.EqualTo(remove ? 2 : 3));
     }
+    [Test]
+    public void RecognizesOnlyThePinnedFreeFire2018ArmV7MetadataInitializerFingerprint()
+    {
+        const string encoded =
+            "D1My9hevkv0Pz1L9fw+A+n8/gPoeD4D4HT+A+N8PjvoeD53/Hz+//J8ervgbD476Fz+S+hs/kvoTP5L6Gz+S/YXg4PQfH7/8+nEe9BfPVP0Pk6L3H1+//h8fv/z/cR70Gx+//hD/v/5/e+f1EP+//mrq5PWPFoEclxaBHA==";
+        var bytes = Convert.FromBase64String(encoded);
+
+        Assert.That(bytes, Has.Length.EqualTo(124));
+        Assert.That(
+            MetadataInitGuardRemover.MatchesArmV7RuntimeMetadataInitializerFingerprint(bytes),
+            Is.True);
+
+        bytes[40] ^= 0x01;
+        Assert.That(
+            MetadataInitGuardRemover.MatchesArmV7RuntimeMetadataInitializerFingerprint(bytes),
+            Is.False);
+        Assert.That(
+            MetadataInitGuardRemover.MatchesArmV7RuntimeMetadataInitializerFingerprint(bytes.AsSpan(1)),
+            Is.False);
+    }
+
 }
