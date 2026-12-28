@@ -678,6 +678,10 @@ public class GuardRemovalSafetyTests
             new(0, OpCode.Return, selectedValue),
         ]);
 
+        // Production analysis merges a non-terminating call block with its
+        // single-predecessor fallthrough block before class-init guard removal.
+        graph.MergeCallBlocks();
+
         var mergeBlock = graph.Blocks.Single(block => block.Instructions.Contains(merge));
         var guardBlock = graph.Blocks.Single(block => block.Instructions.Contains(flagBranch));
         var slowBlock = graph.Blocks.Single(block => block.Instructions.Contains(slowLoad));
