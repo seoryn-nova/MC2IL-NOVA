@@ -24,7 +24,7 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
     private const string FreeFire1622SignedDivideBodySha256 =
         "515A570BC3116E1E10C989E92352A967A515A57143988297F554D5B66CB7574E";
     private static readonly byte[] FreeFire1622SignedDividePltBytes =
-        Convert.FromHexString("3BC68FE262CA8CE20CF0BCE5");
+        Convert.FromBase64String("O8aP4mLKjOIM8Lzl");
 
     internal static bool MatchesFreeFire1622SignedDividePltFingerprint(
         ulong callAddress, float metadataVersion, ReadOnlySpan<byte> pltBytes,
@@ -2174,9 +2174,9 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
         }
 
         private static bool TryReadArmV7Bytes(
-            BinarySlice binary, ulong address, int length, out ReadOnlySpan<byte> bytes)
+            BinarySlice binary, ulong address, int length, out byte[] bytes)
         {
-            bytes = default;
+            bytes = Array.Empty<byte>();
             if (length <= 0
                 || !binary.TryMapVirtualAddressToRaw(address, out var raw)
                 || raw < 0
@@ -2185,7 +2185,7 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
                 || rawLast != raw + length - 1)
                 return false;
 
-            bytes = binary.GetRawBinaryContent().Slice((int)raw, length);
+            bytes = binary.GetRawBinaryContent().Slice((int)raw, length).ToArray();
             return true;
         }
 
