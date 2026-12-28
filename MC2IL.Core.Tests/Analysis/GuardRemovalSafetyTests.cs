@@ -639,6 +639,7 @@ public class GuardRemovalSafetyTests
         var finished = Local("cctorFinished");
         var isFinished = Local("isFinished");
         var helperResult = Local("classInitResult");
+        var slowClassMetadata = Local("slowClassMetadata");
         var fastStaticFields = Local("fastStaticFields");
         var slowStaticFields = Local("slowStaticFields");
         var selectedStaticFields = Local("selectedStaticFields");
@@ -653,8 +654,9 @@ public class GuardRemovalSafetyTests
             new MemoryOperand(klass, null, 0x70)) { MemoryAccessSize = 4 };
         var helperCall = new Instruction(0, OpCode.Call,
             Imm(0x00775150), helperResult, klass, finished);
+        var slowClassLoad = new Instruction(0, OpCode.Move, slowClassMetadata, ownerType);
         var slowLoad = new Instruction(0, OpCode.Move, slowStaticFields,
-            new MemoryOperand(klass, null, 0x5C)) { MemoryAccessSize = 4 };
+            new MemoryOperand(slowClassMetadata, null, 0x5C)) { MemoryAccessSize = 4 };
         var flagBranch = new Instruction(0, OpCode.ConditionalJump, merge, flagIsZero);
         var finishedBranch = new Instruction(0, OpCode.ConditionalJump, merge, isFinished);
 
@@ -669,6 +671,7 @@ public class GuardRemovalSafetyTests
             new(0, OpCode.CheckNotEqual, isFinished, finished, Imm(0)),
             finishedBranch,
             helperCall,
+            slowClassLoad,
             slowLoad,
             new(0, OpCode.Jump, merge),
             merge,
