@@ -294,7 +294,12 @@ public class ArmV7KeyFunctionAddresses : BaseKeyFunctionAddresses
     {
         base.AttemptInstructionAnalysisToFillGaps();
 
-        if (!_appContext.Binary.is32Bit || _appContext.MetadataVersion != 24.1f)
+        // Prefer the export/thunk-based address if the standard resolver already
+        // found it. The metadata/constructor detector is a fallback for stripped
+        // Unity 2018 ARMv7 codegen symbols only.
+        if (il2cpp_codegen_object_new != 0
+            || !_appContext.Binary.is32Bit
+            || _appContext.MetadataVersion != 24.1f)
             return;
 
         var evidence = new List<(ulong MethodPointer, ulong[] CallTargets)>();
