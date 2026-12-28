@@ -2419,7 +2419,7 @@ public static class MetadataResolver
             }
             else
             {
-                methodInfo = GetMethodInfoArgument(instruction, definitions);
+                methodInfo = GetMethodInfoArgument(method, instruction, definitions);
             }
 
             var traceFfnovaMethodInfo =
@@ -3015,18 +3015,42 @@ public static class MetadataResolver
         return null;
     }
 
-    private static RuntimeMethodInfoAnalysisContext? GetMethodInfoArgument(Instruction call,
+    private static RuntimeMethodInfoAnalysisContext? GetMethodInfoArgument(
+        MethodAnalysisContext caller,
+        Instruction call,
         IReadOnlyDictionary<LocalVariable, Instruction> definitions)
     {
         var firstArg = call.OpCode == OpCode.CallVoid ? 1 : 2;
+        var candidates = new List<RuntimeMethodInfoAnalysisContext>();
 
+        // ARMv7 call sites can carry two MethodInfo values at once:
+        // the concrete target MethodRef (often in r2) and the current caller's
+        // MethodInfo (often in r3). The latter is not the callee hidden argument.
+        // Collect in ABI/register scan order, then prefer a non-caller candidate.
         for (var i = call.Operands.Count - 1; i >= firstArg; i--)
+            if (ResolveMethodInfo(call.Operands[i], definitions, []) is { } candidate)
+                candidates.Add(candidate);
+
+        return SelectMethodInfoArgument(candidates, caller);
+    }
+
+    internal static RuntimeMethodInfoAnalysisContext? SelectMethodInfoArgument(
+        IEnumerable<RuntimeMethodInfoAnalysisContext> candidates,
+        MethodAnalysisContext caller)
+    {
+        RuntimeMethodInfoAnalysisContext? callerFallback = null;
+        foreach (var candidate in candidates)
         {
-            if (ResolveMethodInfo(call.Operands[i], definitions, []) is { } methodInfo)
-                return methodInfo;
+            if (!ReferenceEquals(candidate.RepresentedMethod, caller))
+                return candidate;
+
+            // Preserve recursive/self calls when the caller MethodInfo is the only
+            // runtime method handle available. Prefer a distinct callee handle whenever
+            // one is present; the AAPCS32 hidden-slot equality check below remains final.
+            callerFallback ??= candidate;
         }
 
-        return null;
+        return callerFallback;
     }
 
     internal static void RecoverDelegateTargets(MethodAnalysisContext method)
