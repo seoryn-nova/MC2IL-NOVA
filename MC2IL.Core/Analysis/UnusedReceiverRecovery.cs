@@ -21,6 +21,25 @@ internal static class UnusedReceiverRecovery
         var verified = new Dictionary<MethodAnalysisContext, bool>();
         foreach (var call in method.ControlFlowGraph!.Instructions)
         {
+            if (armV7 != null && method.Name == "GetShopConfigRes"
+                && call.IsCall && call.Operands.FirstOrDefault() is MethodAnalysisContext probeTarget
+                && probeTarget.Name == "GetTDMLikeConfigName")
+            {
+                var probeReceiverIndex = call.OpCode == OpCode.CallVoid ? 1 : 2;
+                var probeReceiver = call.Operands.Count > probeReceiverIndex
+                    ? call.Operands[probeReceiverIndex]
+                    : null;
+                System.Console.Error.WriteLine(
+                    $"[FFNOVA_UNUSED_RECEIVER] caller={method.FullName}; target={probeTarget.FullName}; " +
+                    $"targetPtr=0x{probeTarget.UnderlyingPointer:X8}; rawBytes={probeTarget.RawBytes.Length}; " +
+                    $"op={call.OpCode}; nullCheckReceiver={call.NullCheckReceiver}; " +
+                    $"receiverIndex={probeReceiverIndex}; receiver={probeReceiver}; " +
+                    $"receiverType={(probeReceiver as LocalVariable)?.Type?.FullName ?? "<non-local>"}; " +
+                    $"isStatic={probeTarget.IsStatic}; isVirtual={probeTarget.IsVirtual}; " +
+                    $"declaringType={probeTarget.DeclaringType?.FullName}; callerThisType={type.FullName}; " +
+                    $"sameOrAssignable={type.IsAssignableTo(probeTarget.DeclaringType!) || MetadataResolver.IsSameType(type, probeTarget.DeclaringType!)}");
+            }
+
             if (!call.IsCall || call.NullCheckReceiver || call.Operands[0] is not MethodAnalysisContext
                 { IsStatic: false, IsVirtual: false, DeclaringType: { IsValueType: false } owner } target
                 || target.Name is ".ctor" or ".cctor"
@@ -62,13 +81,20 @@ internal static class UnusedReceiverRecovery
         }
     }
 
-    internal static bool IgnoresArmV7Receiver(ISILControlFlowGraph graph)
+    internal static bool IgnoresArmV7Receiver(ISILControlFlowGraph graph) =>
+        IgnoresArmV7Receiver(graph, out _);
+
+    private static bool IgnoresArmV7Receiver(ISILControlFlowGraph graph, out string rejection)
     {
+        rejection = "all reachable paths avoid reads of the incoming R0";
         // A split entry block may have more than one successor after stack/CFG
         // normalization. The worklist below proves every reachable path separately;
         // do not reject the method solely because the entry has multiple edges.
         if (graph.EntryBlock.Successors.Count == 0)
+        {
+            rejection = "entry block has no successors";
             return false;
+        }
 
         var pending = new Queue<Block>();
         var seen = new HashSet<Block>();
@@ -84,10 +110,16 @@ internal static class UnusedReceiverRecovery
             {
                 if (instruction.OpCode is OpCode.Invalid or OpCode.NotImplemented or OpCode.Interrupt
                     or OpCode.IndirectJump or OpCode.IndirectCall)
+                {
+                    rejection = $"unsupported control-flow instruction {instruction}";
                     return false;
+                }
 
                 if (instruction.IsCall)
+                {
+                    rejection = $"call before R0 overwrite: {instruction}";
                     return false; // A call before the overwrite may consume the incoming R0.
+                }
 
                 var destination = instruction.Destination;
                 for (var index = 0; index < instruction.Operands.Count; index++)
@@ -100,7 +132,10 @@ internal static class UnusedReceiverRecovery
                         && ReferenceEquals(instruction.Operands[index], destination))
                         continue;
                     if (ReadsArmV7Receiver(instruction.Operands[index]))
+                    {
+                        rejection = $"incoming R0 read before overwrite: {instruction}; operand={index}:{instruction.Operands[index]}";
                         return false;
+                    }
                 }
 
                 var destinationRegister = instruction.Destination switch
@@ -132,7 +167,16 @@ internal static class UnusedReceiverRecovery
         try
         {
             var graph = new ISILControlFlowGraph(armV7.GetIsilFromMethod(target));
-            return IgnoresArmV7Receiver(graph);
+            var proof = IgnoresArmV7Receiver(graph, out var rejection);
+            if (target.Name == "GetTDMLikeConfigName"
+                && target.DeclaringType?.FullName == "COW.TDMLikeShopConfigDataManager")
+            {
+                System.Console.Error.WriteLine(
+                    $"[FFNOVA_UNUSED_RECEIVER_PROOF] target={target.FullName}; ptr=0x{target.UnderlyingPointer:X8}; " +
+                    $"entrySuccessors={graph.EntryBlock.Successors.Count}; blocks={graph.Blocks.Count}; " +
+                    $"proof={proof}; reason={rejection}");
+            }
+            return proof;
         }
         catch (System.Exception)
         {
