@@ -1521,12 +1521,23 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
                 : displacement;
             var accessOffset = postIndexed ? 0L : displacement;
             var baseIndex = GetArmRegisterIndex(baseName);
-            // Post-indexed stores read their source registers before applying base writeback.
-            // Free Fire 1.62.2 contains STRD r0,r1,[r0],-ip in PlayerAttributes.
-            // Keep loads that overwrite their own base unsupported rather than guessing.
+            // A32 LDRD permits Rn == Rt for pre/post-indexed forms, but Rn
+            // must not equal Rt2 and Rm must differ from both destination registers.
+            // The base snapshot below preserves the original address; writeback is
+            // emitted after both loads, matching the architectural operation.
+            // Free Fire 1.62.2 Player::UpdateBuffBehaivor contains:
+            //   LDRD r0,r1,[r0],-r8
+            //   LDRD r0,r1,[r0],-ip
             if (writeBack && load && baseName != "sp"
-                && (baseIndex == firstRegisterIndex || baseIndex == secondRegisterIndex))
+                && baseIndex == secondRegisterIndex)
                 return false;
+            if (load && postIndexedRegister)
+            {
+                var offsetRegisterIndex = GetArmRegisterIndex(operands[3].Register.Name);
+                if (offsetRegisterIndex == firstRegisterIndex
+                    || offsetRegisterIndex == secondRegisterIndex)
+                    return false;
+            }
             if (postIndexedRegister && baseName == "sp")
                 return false;
 
