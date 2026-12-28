@@ -1703,11 +1703,50 @@ public static class MetadataResolver
             changed = true;
         }
 
-        if (!changed)
+        if (changed)
+        {
+            cfg.RemoveUnreachableBlocks();
+            cfg.MergeCallBlocks();
+        }
+
+        // The late Throw rewrite removes the final consumer of some register phis
+        // that still carry the has_cctor byte loaded from Il2CppClass+0xBF. Prune
+        // those phis first, then discard only an exact class-init byte load whose
+        // result has no remaining consumer anywhere in the CFG.
+        RemoveDeadArmV7ClassInitFlagLoads(method);
+    }
+
+    internal static void RemoveDeadArmV7ClassInitFlagLoads(MethodAnalysisContext method)
+    {
+        if (method.AppContext.InstructionSet is not ArmV7InstructionSet
+            || method.AppContext.MetadataVersion != 24.1f)
             return;
 
-        cfg.RemoveUnreachableBlocks();
-        cfg.MergeCallBlocks();
+        var cfg = method.ControlFlowGraph!;
+        DeadCodeEliminator.Run(cfg);
+
+        var discardable = new HashSet<Instruction>();
+        foreach (var instruction in cfg.Instructions)
+        {
+            if (instruction is not
+                {
+                    OpCode: OpCode.Move,
+                    MemoryAccessSize: 1,
+                    Operands: [LocalVariable result, MemoryOperand
+                        { Base: LocalVariable classLocal, Index: null, Scale: 0, Addend: 0xBF }]
+                }
+                || classLocal.Type is not RuntimeClassTypeAnalysisContext)
+                continue;
+
+            var hasConsumer = cfg.Instructions.Any(consumer => consumer != instruction
+                && DeadCodeEliminator.UsedLocals(consumer)
+                    .Any(used => ReferenceEquals(used, result)));
+            if (!hasConsumer)
+                discardable.Add(instruction);
+        }
+
+        if (discardable.Count != 0)
+            DeadCodeEliminator.Run(cfg, discardable);
     }
 
     private static bool TryResolveProvenNullReceiverThrow(
