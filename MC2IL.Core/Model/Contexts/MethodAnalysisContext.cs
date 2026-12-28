@@ -583,9 +583,21 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
     }
 
     internal bool ShouldTraceFfnovaSemantic
-        => string.Equals(Environment.GetEnvironmentVariable("MC2IL_FFNOVA_SEMANTIC_TRACE"), "1", StringComparison.Ordinal)
-            && (DeclaringType?.FullName is "COW.UISutoritoMainController" or "COW.UIWeaponSkinLobbyMainController")
-            && (Name is "SetSpineView" or "OnUIInit" or "RefreshEquipBtn");
+    {
+        get
+        {
+            if (!string.Equals(Environment.GetEnvironmentVariable("MC2IL_FFNOVA_SEMANTIC_TRACE"), "1", StringComparison.Ordinal))
+                return false;
+
+            var explicitTarget = Environment.GetEnvironmentVariable("MC2IL_FFNOVA_SEMANTIC_TRACE_TARGET");
+            if (!string.IsNullOrWhiteSpace(explicitTarget)
+                && string.Equals(FullName, explicitTarget, StringComparison.Ordinal))
+                return true;
+
+            return (DeclaringType?.FullName is "COW.UISutoritoMainController" or "COW.UIWeaponSkinLobbyMainController")
+                && (Name is "SetSpineView" or "OnUIInit" or "RefreshEquipBtn");
+        }
+    }
 
     internal void TraceFfnovaCallTargets(string stage, bool focusedOnly = false)
     {
@@ -640,11 +652,23 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
             $"FFNOVA_SEMANTIC_TRACE_PARAMETERS Stage={stage} "
             + string.Join(" | ", ParameterOperands.Select((operand, index) => $"{index}:{operand}")),
             "FFNOVA_TRACE");
+        var blockIds = new Dictionary<Instruction, int>();
+        if (ControlFlowGraph != null)
+            foreach (var block in ControlFlowGraph.Blocks)
+                foreach (var instruction in block.Instructions)
+                    blockIds[instruction] = block.ID;
+
         var index = 0;
         foreach (var instruction in snapshot)
+        {
+            var nativeAddress = instruction.NativeAddress is { } address
+                ? $" NativeAddress=0x{address:X8}"
+                : string.Empty;
+            var blockId = blockIds.TryGetValue(instruction, out var id) ? $" Block={id}" : string.Empty;
             Logger.InfoNewline(
-                $"FFNOVA_SEMANTIC_TRACE Stage={stage} #{index++:D4} {instruction}",
+                $"FFNOVA_SEMANTIC_TRACE Stage={stage} #{index++:D4}{nativeAddress}{blockId} OperandWidth={instruction.OperandWidth?.ToString() ?? "<infer>"} MemoryAccessSize={instruction.MemoryAccessSize?.ToString() ?? "<infer>"} {instruction}",
                 "FFNOVA_TRACE");
+        }
         foreach (var warning in AnalysisWarnings)
             Logger.InfoNewline($"FFNOVA_SEMANTIC_TRACE_WARNING Stage={stage} {warning}", "FFNOVA_TRACE");
         Logger.InfoNewline($"FFNOVA_SEMANTIC_TRACE_END Stage={stage} Method={FullNameWithSignature}", "FFNOVA_TRACE");
