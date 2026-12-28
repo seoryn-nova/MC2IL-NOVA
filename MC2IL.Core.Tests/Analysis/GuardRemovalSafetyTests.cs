@@ -486,4 +486,43 @@ public class GuardRemovalSafetyTests
             Is.False);
     }
 
+    [TestCase(true, true)]
+    [TestCase(false, false)]
+    public void RemovesOnlyFingerprintVerifiedArmV7MetadataInitializerGuard(
+        bool helperFingerprintVerified, bool remove)
+    {
+        const long methodInitFlagAddress = 0x0413711A;
+        var flag = Local("metadataInitFlag");
+        var condition = Local("metadataInitCondition");
+        var result = Local("metadataInitResult");
+        var merge = new Instruction(0, OpCode.Return);
+        var call = new Instruction(0, OpCode.Call,
+            Imm(0x00765E50), result, Imm(0x1FFC));
+        var flagLoad = new Instruction(0, OpCode.Move, flag,
+            new MemoryOperand(null, null, methodInitFlagAddress)) { MemoryAccessSize = 1 };
+        var flagStore = new Instruction(0, OpCode.Move,
+            new MemoryOperand(null, null, methodInitFlagAddress), Imm(1)) { MemoryAccessSize = 1 };
+        var graph = Build([
+            flagLoad,
+            new(0, OpCode.CheckNotEqual, condition, flag, Imm(0)),
+            new(0, OpCode.ConditionalJump, merge, condition),
+            call,
+            flagStore,
+            new(0, OpCode.Jump, merge),
+            merge,
+        ]);
+
+        var rewritten = MetadataInitGuardRemover.RewriteArmV7RuntimeMetadataInitializerCalls(
+            graph, helperFingerprintVerified);
+        Assert.That(rewritten, Is.EqualTo(helperFingerprintVerified ? 1 : 0));
+        Assert.That(call.Operands[0] is StringLiteral, Is.EqualTo(helperFingerprintVerified));
+
+        MetadataInitGuardRemover.Run(graph, 0xE0);
+
+        Assert.That(graph.Instructions.Contains(call), Is.EqualTo(!remove));
+        Assert.That(graph.Instructions.Contains(flagLoad), Is.EqualTo(!remove));
+        Assert.That(graph.Instructions.Contains(flagStore), Is.EqualTo(!remove));
+        Assert.That(graph.Instructions.Any(i => i.OpCode == OpCode.ConditionalJump), Is.EqualTo(!remove));
+    }
+
 }
