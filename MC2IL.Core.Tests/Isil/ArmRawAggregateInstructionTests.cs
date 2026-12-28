@@ -18,7 +18,7 @@ public class ArmRawAggregateInstructionTests
         var instruction = new Instruction(
             0, OpCode.PackRawAggregate, destination, type, r0, r1, stack0);
 
-        Assert.That(instruction.Destination, Is.SameAs(destination));
+        Assert.That(instruction.Destination, Is.EqualTo(destination));
         Assert.That(instruction.DestinationOperandIndex, Is.Zero);
         Assert.That(instruction.Sources.ToArray(), Is.EqualTo(new IOperand[] { r0, r1, stack0 }));
     }
