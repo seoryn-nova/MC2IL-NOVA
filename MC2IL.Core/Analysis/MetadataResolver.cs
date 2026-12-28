@@ -1392,8 +1392,8 @@ public static class MetadataResolver
             for (var input = 1; input < selection.Phi.Operands.Count; input++)
             {
                 if (selection.Phi.Operands[input] is not LocalVariable incoming
-                    || !TryResolveArmV7FieldAddress(incoming, definitions, method.DeclaringType,
-                        new HashSet<LocalVariable>(), out var baseLocal, out var field))
+                    || !TryResolveArmV7FieldAddress(incoming, definitions, method.ControlFlowGraph!,
+                        method.DeclaringType, new HashSet<LocalVariable>(), out var baseLocal, out var field))
                 {
                     safe = false;
                     break;
@@ -1450,6 +1450,7 @@ public static class MetadataResolver
     private static bool TryResolveArmV7FieldAddress(
         LocalVariable local,
         IReadOnlyDictionary<LocalVariable, Instruction> definitions,
+        ISILControlFlowGraph controlFlowGraph,
         TypeAnalysisContext declaringType,
         HashSet<LocalVariable> visiting,
         out LocalVariable baseLocal,
@@ -1485,12 +1486,12 @@ public static class MetadataResolver
             }
 
             if (definition is { OpCode: OpCode.Move, Operands: [_, LocalVariable sourceLocal] })
-                return TryResolveArmV7FieldAddress(sourceLocal, definitions, declaringType,
+                return TryResolveArmV7FieldAddress(sourceLocal, definitions, controlFlowGraph, declaringType,
                     visiting, out baseLocal, out field);
 
             if (definition.OpCode == OpCode.Phi)
             {
-                var block = method.ControlFlowGraph!.Blocks.FirstOrDefault(candidate =>
+                var block = controlFlowGraph.Blocks.FirstOrDefault(candidate =>
                     candidate.Instructions.Contains(definition));
                 if (block == null || definition.Operands.Count != block.Predecessors.Count + 1)
                     return false;
@@ -1500,7 +1501,7 @@ public static class MetadataResolver
                 for (var input = 1; input < definition.Operands.Count; input++)
                 {
                     if (definition.Operands[input] is not LocalVariable incoming
-                        || !TryResolveArmV7FieldAddress(incoming, definitions, declaringType,
+                        || !TryResolveArmV7FieldAddress(incoming, definitions, controlFlowGraph, declaringType,
                             visiting, out var incomingBase, out var incomingField)
                         || mergedBase != null && !ReferenceEquals(mergedBase, incomingBase)
                         || mergedField != null && !ReferenceEquals(mergedField, incomingField))
