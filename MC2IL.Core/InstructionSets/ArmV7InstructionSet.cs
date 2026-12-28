@@ -495,7 +495,9 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
             var ops = instruction.Details.Operands;
             var pc = unchecked((uint)((instruction.Address + (_thumb ? 4 : 8)) & (_thumb ? ~3L : ~0L)));
             var id = instruction.Id;
-            IOperand? Read(int i) => i < ops.Length ? ReadOperand(ops[i], pc) : null;
+            IOperand? Read(int i) => i < ops.Length
+                ? ReadOperand(ops[i], pc, instruction.Details.UpdateFlags)
+                : null;
             Register? Dest(int i = 0) => i < ops.Length && ops[i].Type == ArmOperandType.Register ? Reg(ops[i].Register.Name) : null;
 
             // Handle the common NEON immediate/vector-memory forms before the scalar
@@ -1659,7 +1661,7 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
             return true;
         }
 
-        private IOperand? ReadOperand(ArmOperand operand, uint pc)
+        private IOperand? ReadOperand(ArmOperand operand, uint pc, bool updateCarryFlags = false)
         {
             if (operand.Type == ArmOperandType.Immediate) return new Immediate(operand.Immediate);
             if (operand.Type == ArmOperandType.FloatingPoint) return new FloatLiteral((float)operand.FloatingPoint);
@@ -1667,7 +1669,79 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
             {
                 IOperand value = operand.Register.Name == "pc" ? new Immediate(pc) : Reg(operand.Register.Name);
                 if (operand.ShiftOperation == ArmShiftOperation.Invalid) return value;
-                var shift = operand.ShiftOperation switch
+
+                var operation = operand.ShiftOperation;
+                if (operation is ArmShiftOperation.ARM_SFT_RRX or ArmShiftOperation.ARM_SFT_RRX_REG)
+                {
+                    // RRX is (C : Rm[31:1]); the old carry must be read before
+                    // the shifter carry-out overwrites it for an S-form instruction.
+                    var low = Reg("armRrxLow" + _result.Count);
+                    var high = Reg("armRrxHigh" + _result.Count);
+                    var shifted = Reg("armRrxResult" + _result.Count);
+                    Integer(OpCode.ShiftRightUnsigned, low, value, new Immediate(1));
+                    Integer(OpCode.ShiftLeft, high, Carry, new Immediate(31));
+                    Integer(OpCode.Or, shifted, low, high);
+                    if (updateCarryFlags)
+                        Integer(OpCode.And, Carry, value, new Immediate(1));
+                    return shifted;
+                }
+
+                if (operation is ArmShiftOperation.ARM_SFT_ROR or ArmShiftOperation.ARM_SFT_ROR_REG)
+                {
+                    IOperand shiftAmount;
+                    var registerShift = operation == ArmShiftOperation.ARM_SFT_ROR_REG;
+                    Register? lowEightBits = null;
+                    if (registerShift)
+                    {
+                        if (operand.ShiftRegister == null)
+                            return null;
+                        shiftAmount = Reg(operand.ShiftRegister.Name);
+                        lowEightBits = Reg("armRorAmount8" + _result.Count);
+                        Integer(OpCode.And, lowEightBits, shiftAmount, new Immediate(0xFF));
+                    }
+                    else
+                    {
+                        if (operand.ShiftValue < 0)
+                            return null;
+                        shiftAmount = new Immediate(operand.ShiftValue);
+                    }
+
+                    var amount = Reg("armRorAmount" + _result.Count);
+                    Integer(OpCode.And, amount, shiftAmount, new Immediate(31));
+                    var inverse = Reg("armRorInverse" + _result.Count);
+                    Integer(OpCode.Subtract, inverse, new Immediate(32), amount);
+                    Integer(OpCode.And, inverse, inverse, new Immediate(31));
+
+                    var right = Reg("armRorRight" + _result.Count);
+                    var left = Reg("armRorLeft" + _result.Count);
+                    var shiftedResult = Reg("armRorResult" + _result.Count);
+                    Integer(OpCode.ShiftRightUnsigned, right, value, amount);
+                    Integer(OpCode.ShiftLeft, left, value, inverse);
+                    Integer(OpCode.Or, shiftedResult, right, left);
+
+                    if (updateCarryFlags)
+                    {
+                        var carryCandidate = Reg("armRorCarry" + _result.Count);
+                        Integer(OpCode.ShiftRightUnsigned, carryCandidate, shiftedResult, new Immediate(31));
+                        Integer(OpCode.And, carryCandidate, carryCandidate, new Immediate(1));
+                        if (registerShift)
+                        {
+                            // A register-specified zero rotate leaves C unchanged. Any
+                            // non-zero low byte updates C to bit 31 of the rotated value,
+                            // including multiples of 32.
+                            var hasRotation = Reg("armRorHasAmount" + _result.Count);
+                            Add(OpCode.CheckNotEqual, hasRotation, lowEightBits!, new Immediate(0)).OperandWidth = 32;
+                            Add(OpCode.Select, Carry, hasRotation, carryCandidate, Carry).OperandWidth = 32;
+                        }
+                        else if (operand.ShiftValue != 0)
+                        {
+                            Move(Carry, carryCandidate);
+                        }
+                    }
+                    return shiftedResult;
+                }
+
+                var shift = operation switch
                 {
                     ArmShiftOperation.ARM_SFT_LSL or ArmShiftOperation.ARM_SFT_LSL_REG => OpCode.ShiftLeft,
                     ArmShiftOperation.ARM_SFT_LSR or ArmShiftOperation.ARM_SFT_LSR_REG => OpCode.ShiftRightUnsigned,
@@ -1677,20 +1751,64 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
                 if (shift == null) return null;
 
                 IOperand shiftAmount;
-                if (operand.ShiftOperation is ArmShiftOperation.ARM_SFT_ASR_REG or ArmShiftOperation.ARM_SFT_LSL_REG or ArmShiftOperation.ARM_SFT_LSR_REG)
+                if (operation is ArmShiftOperation.ARM_SFT_ASR_REG
+                    or ArmShiftOperation.ARM_SFT_LSL_REG
+                    or ArmShiftOperation.ARM_SFT_LSR_REG)
                 {
-                    var shiftRegister = operand.ShiftRegister;
-                    if (shiftRegister == null) return null;
-                    shiftAmount = Reg(shiftRegister.Name);
+                    if (operand.ShiftRegister == null) return null;
+                    shiftAmount = Reg(operand.ShiftRegister.Name);
                 }
                 else
                 {
-                    if (operand.ShiftValue < 0 || operand.ShiftValue >= 32) return null;
-                    shiftAmount = new Immediate(operand.ShiftValue);
+                    var immediateShift = operand.ShiftValue;
+                    if (immediateShift < 0)
+                        return null;
+
+                    if (operation == ArmShiftOperation.ARM_SFT_LSR && immediateShift is 0 or 32)
+                    {
+                        var zero = Reg("armLsr32Result" + _result.Count);
+                        Move(zero, new Immediate(0));
+                        if (updateCarryFlags)
+                        {
+                            var carry = Reg("armLsr32Carry" + _result.Count);
+                            Integer(OpCode.ShiftRightUnsigned, carry, value, new Immediate(31));
+                            Integer(OpCode.And, Carry, carry, new Immediate(1));
+                        }
+                        return zero;
+                    }
+
+                    if (operation == ArmShiftOperation.ARM_SFT_ASR && immediateShift is 0 or 32)
+                    {
+                        var signFilled = Reg("armAsr32Result" + _result.Count);
+                        Integer(OpCode.ShiftRight, signFilled, value, new Immediate(31));
+                        if (updateCarryFlags)
+                        {
+                            var carry = Reg("armAsr32Carry" + _result.Count);
+                            Integer(OpCode.ShiftRightUnsigned, carry, value, new Immediate(31));
+                            Integer(OpCode.And, Carry, carry, new Immediate(1));
+                        }
+                        return signFilled;
+                    }
+
+                    if (immediateShift >= 32)
+                        return null;
+                    shiftAmount = new Immediate(immediateShift);
                 }
 
                 var shifted = Reg("armShift" + _result.Count);
                 Integer(shift.Value, shifted, value, shiftAmount);
+                if (updateCarryFlags && operation is ArmShiftOperation.ARM_SFT_LSL
+                    or ArmShiftOperation.ARM_SFT_LSR or ArmShiftOperation.ARM_SFT_ASR)
+                {
+                    var amount = operand.ShiftValue;
+                    if (amount > 0 && amount < 32)
+                    {
+                        var bitIndex = operation == ArmShiftOperation.ARM_SFT_LSL ? 32 - amount : amount - 1;
+                        var carry = Reg("armShiftCarry" + _result.Count);
+                        Integer(OpCode.ShiftRightUnsigned, carry, value, new Immediate(bitIndex));
+                        Integer(OpCode.And, Carry, carry, new Immediate(1));
+                    }
+                }
                 return shifted;
             }
             if (operand.Type != ArmOperandType.Memory) return null;
@@ -1732,7 +1850,6 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
             return baseName is null or "pc" or "invalid" ? null
                 : new MemoryOperand(Reg(baseName), indexName == null ? null : Reg(indexName), memory.Displacement, scale);
         }
-
         private IOperand? ReadConstant(long address, int width, bool floating)
         {
             var binary = method.AppContext.Binary;
