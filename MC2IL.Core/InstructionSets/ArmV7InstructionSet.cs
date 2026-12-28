@@ -392,7 +392,7 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
             return _result;
         }
 
-        private int GetPredicatedGroupEndExclusive(int start, HashSet<long> branchTargets)
+        internal int GetPredicatedGroupEndExclusive(int start, HashSet<long> branchTargets)
         {
             var first = native[start];
             var condition = first.Details.ConditionCode;
