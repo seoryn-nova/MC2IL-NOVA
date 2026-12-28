@@ -627,4 +627,74 @@ public class GuardRemovalSafetyTests
             "The class pointer is still required to access static_fields after the guard.");
     }
 
+    [Test]
+    public void FingerprintedArmV7ClassInitMayDiscardOnlyEquivalentStaticFieldsReload()
+    {
+        var appContext = TestGameLoader.LoadSimple2019Game();
+        var ownerType = appContext.AllTypes.First();
+        var klass = Local("klass");
+        var flag = Local("hasCctor");
+        var masked = Local("masked");
+        var flagIsZero = Local("flagIsZero");
+        var finished = Local("cctorFinished");
+        var isFinished = Local("isFinished");
+        var helperResult = Local("classInitResult");
+        var fastStaticFields = Local("fastStaticFields");
+        var slowStaticFields = Local("slowStaticFields");
+        var selectedStaticFields = Local("selectedStaticFields");
+        var selectedValue = Local("selectedValue");
+        var merge = new Instruction(0, OpCode.Nop);
+
+        var fastLoad = new Instruction(0, OpCode.Move, fastStaticFields,
+            new MemoryOperand(klass, null, 0x5C)) { MemoryAccessSize = 4 };
+        var flagLoad = new Instruction(0, OpCode.Move, flag,
+            new MemoryOperand(klass, null, 0xBF)) { MemoryAccessSize = 1 };
+        var finishedLoad = new Instruction(0, OpCode.Move, finished,
+            new MemoryOperand(klass, null, 0x70)) { MemoryAccessSize = 4 };
+        var helperCall = new Instruction(0, OpCode.Call,
+            Imm(0x00775150), helperResult, klass, finished);
+        var slowLoad = new Instruction(0, OpCode.Move, slowStaticFields,
+            new MemoryOperand(klass, null, 0x5C)) { MemoryAccessSize = 4 };
+
+        var graph = Build([
+            new(0, OpCode.Move, klass, ownerType),
+            fastLoad,
+            flagLoad,
+            new(0, OpCode.And, masked, flag, Imm(2)),
+            new(0, OpCode.CheckEqual, flagIsZero, masked, Imm(0)),
+            new(0, OpCode.ConditionalJump, merge, flagIsZero),
+            finishedLoad,
+            new(0, OpCode.CheckNotEqual, isFinished, finished, Imm(0)),
+            new(0, OpCode.ConditionalJump, merge, isFinished),
+            helperCall,
+            slowLoad,
+            new(0, OpCode.Jump, merge),
+            merge,
+            new(0, OpCode.Return, selectedValue),
+        ]);
+
+        var mergeBlock = graph.Blocks.Single(block => block.Instructions.Contains(merge));
+        var phi = new Instruction(0, OpCode.Phi, selectedStaticFields);
+        phi.AddOperands(mergeBlock.Predecessors.Select(predecessor =>
+            (IOperand)(predecessor.Instructions.Contains(slowLoad) ? slowStaticFields : fastStaticFields)));
+        mergeBlock.Instructions.Insert(0, phi);
+        var selectedLoad = new Instruction(0, OpCode.Move, selectedValue,
+            new MemoryOperand(selectedStaticFields, null, 8)) { MemoryAccessSize = 4 };
+        mergeBlock.Instructions.Insert(1, selectedLoad);
+
+        MetadataInitGuardRemover.RemoveArmV7CctorGuards(
+            graph, hasCctorFlagOffset: 0xBF, cctorFinishedOffset: 0x70,
+            classInitHelperFingerprintVerified: true);
+
+        Assert.That(graph.Instructions.Any(instruction => instruction.OpCode == OpCode.ConditionalJump), Is.False);
+        Assert.That(graph.Instructions.Contains(helperCall), Is.False);
+        Assert.That(graph.Instructions.Contains(finishedLoad), Is.False);
+        Assert.That(graph.Instructions.Contains(slowLoad), Is.False);
+        Assert.That(graph.Instructions.Contains(fastLoad), Is.True);
+        Assert.That(graph.Instructions.Contains(selectedLoad), Is.True);
+        Assert.That(phi.Operands.Count, Is.EqualTo(2),
+            "The slow-edge phi input must be removed while the equivalent fast-edge static_fields pointer remains.");
+        Assert.That(mergeBlock.Predecessors.Count, Is.EqualTo(1));
+    }
+
 }
