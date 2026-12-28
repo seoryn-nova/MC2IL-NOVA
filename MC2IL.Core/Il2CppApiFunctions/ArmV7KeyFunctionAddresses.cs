@@ -149,6 +149,111 @@ public class ArmV7KeyFunctionAddresses : BaseKeyFunctionAddresses
         ("COW", "TDMLikeShopConfigDataManager", 0x01062D40, 192),
     ];
 
+    internal static int CountObjectNewConstructionPatterns(
+        IReadOnlyList<ArmInstruction> body, ulong methodVa, ulong candidateTarget)
+    {
+        var patternCount = 0;
+        for (var callIndex = 0; callIndex < body.Count; callIndex++)
+        {
+            var allocationCall = body[callIndex];
+            if (allocationCall.Id is not (ArmInstructionId.ARM_INS_BL or ArmInstructionId.ARM_INS_BLX)
+                || GetTarget(allocationCall, methodVa) != candidateTarget
+                || allocationCall.Details.ConditionCode != ArmConditionCode.ARM_CC_AL)
+                continue;
+
+            // il2cpp_codegen_object_new(class) returns the fresh object in R0.
+            // Generated C++ saves that pointer in a callee-saved register before
+            // loading it back into R0 for the concrete instance .ctor call.
+            string? allocatedRegister = null;
+            var saveIndex = -1;
+            for (var index = callIndex + 1; index < Math.Min(body.Count, callIndex + 5); index++)
+            {
+                var instruction = body[index];
+                if (instruction.Id != ArmInstructionId.ARM_INS_MOV
+                    || instruction.Details.ConditionCode != ArmConditionCode.ARM_CC_AL
+                    || instruction.Details.Operands.Length < 2)
+                    continue;
+
+                var operands = instruction.Details.Operands;
+                if (operands[0].Type == ArmOperandType.Register
+                    && operands[1].Type == ArmOperandType.Register
+                    && CanonicalRegister(operands[0].Register.Name) is { Length: > 0 } destination
+                    && destination != "r0"
+                    && CanonicalRegister(operands[1].Register.Name) == "r0")
+                {
+                    allocatedRegister = destination;
+                    saveIndex = index;
+                    break;
+                }
+            }
+
+            if (allocatedRegister == null)
+                continue;
+
+            var reloadedForConstructor = false;
+            var constructorCallIndex = -1;
+            for (var index = saveIndex + 1; index < Math.Min(body.Count, saveIndex + 17); index++)
+            {
+                var instruction = body[index];
+                if (instruction.Details.ConditionCode != ArmConditionCode.ARM_CC_AL)
+                    continue;
+
+                if (instruction.Id == ArmInstructionId.ARM_INS_MOV
+                    && instruction.Details.Operands.Length >= 2
+                    && instruction.Details.Operands[0].Type == ArmOperandType.Register
+                    && CanonicalRegister(instruction.Details.Operands[0].Register.Name) == "r0"
+                    && instruction.Details.Operands[1].Type == ArmOperandType.Register
+                    && CanonicalRegister(instruction.Details.Operands[1].Register.Name) == allocatedRegister)
+                {
+                    reloadedForConstructor = true;
+                    continue;
+                }
+
+                if (reloadedForConstructor
+                    && instruction.Id is ArmInstructionId.ARM_INS_BL or ArmInstructionId.ARM_INS_BLX
+                    && GetTarget(instruction, methodVa) is var constructorTarget
+                    && constructorTarget != 0
+                    && constructorTarget != candidateTarget)
+                {
+                    constructorCallIndex = index;
+                    break;
+                }
+            }
+
+            if (constructorCallIndex < 0)
+                continue;
+
+            // The initialized object is subsequently persisted into an instance
+            // field. This distinguishes an allocator/constructor sequence from
+            // unrelated metadata helpers or generic method bodies.
+            var stored = false;
+            for (var index = constructorCallIndex + 1; index < Math.Min(body.Count, constructorCallIndex + 7); index++)
+            {
+                var instruction = body[index];
+                if (instruction.Id != ArmInstructionId.ARM_INS_STR
+                    || instruction.Details.ConditionCode != ArmConditionCode.ARM_CC_AL
+                    || instruction.Details.WriteBack
+                    || instruction.Details.Operands.Length < 2)
+                    continue;
+
+                var operands = instruction.Details.Operands;
+                if (operands[0].Type == ArmOperandType.Register
+                    && CanonicalRegister(operands[0].Register.Name) == allocatedRegister
+                    && operands[1].Type == ArmOperandType.Memory
+                    && CanonicalRegister(operands[1].Memory.Base?.Name) is not ("r13" or "r15"))
+                {
+                    stored = true;
+                    break;
+                }
+            }
+
+            if (stored)
+                patternCount++;
+        }
+
+        return patternCount;
+    }
+
     internal static ulong SelectCorroboratedObjectNewCandidate(
         IEnumerable<(ulong MethodPointer, ulong[] CallTargets)> evidence)
     {
@@ -210,16 +315,22 @@ public class ArmV7KeyFunctionAddresses : BaseKeyFunctionAddresses
             }
 
             var body = ArmV7Utils.Decode(_appContext, method.MethodPointer, bytes);
-            var targets = body
+            var candidateTargets = body
                 .Where(instruction => instruction.Id is ArmInstructionId.ARM_INS_BL or ArmInstructionId.ARM_INS_BLX)
                 .Select(instruction => GetTarget(instruction, method.MethodPointer))
                 .Where(target => target != 0)
+                .Distinct()
+                .ToArray();
+            var verifiedTargets = candidateTargets
+                .SelectMany(target => Enumerable.Repeat(
+                    target, CountObjectNewConstructionPatterns(body, method.MethodPointer, target)))
                 .ToArray();
 
-            evidence.Add((method.MethodPointer, targets));
+            evidence.Add((method.MethodPointer, verifiedTargets));
             Logger.VerboseNewline(
                 $"ARMv7 object-new anchor {typeName}::.ctor at 0x{pointer:X}: " +
-                $"{targets.Length} direct calls from a {bytes.Length}-byte unwind-bounded body.");
+                $"{verifiedTargets.Length} allocation/constructor/field-store pattern(s) " +
+                $"from {bytes.Length}-byte unwind-bounded body.");
         }
 
         var candidate = SelectCorroboratedObjectNewCandidate(evidence);
