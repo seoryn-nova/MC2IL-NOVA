@@ -290,6 +290,36 @@ public class ArmV7KeyFunctionAddresses : BaseKeyFunctionAddresses
         return ranked[0].Key;
     }
 
+    internal static bool CanAcceptOpaqueObjectNewCandidate(
+        ulong candidate, int independentAnchorCount, int constructionPatternCount,
+        int decodedInstructionCount, string? firstMnemonic, bool fileBacked)
+    {
+        // A stripped/virtualized helper may not decode as ARM instructions.
+        // Accept it only when the direct caller data-flow independently proves
+        // allocator -> concrete constructor -> owner-field store at least four
+        // times across two different metadata-resolved constructor bodies.
+        return candidate != 0
+            && independentAnchorCount >= 2
+            && constructionPatternCount >= 4
+            && decodedInstructionCount == 1
+            && string.Equals(firstMnemonic, ".byte", StringComparison.OrdinalIgnoreCase)
+            && fileBacked;
+    }
+
+    private bool IsFileBackedObjectNewTarget(ulong candidate)
+    {
+        var address = candidate & ~1UL;
+        var binary = _appContext.Binary;
+        if (address > ulong.MaxValue - 3
+            || !binary.TryMapVirtualAddressToRaw(address, out var rawStart)
+            || rawStart < 0
+            || rawStart > binary.RawLength - 4
+            || !binary.TryMapVirtualAddressToRaw(address + 3, out var rawEnd))
+            return false;
+
+        return rawEnd == rawStart + 3;
+    }
+
     protected override void AttemptInstructionAnalysisToFillGaps()
     {
         base.AttemptInstructionAnalysisToFillGaps();
@@ -357,18 +387,48 @@ public class ArmV7KeyFunctionAddresses : BaseKeyFunctionAddresses
 
         var helperBody = ArmV7Utils.GetArmV7MethodBodyAtVirtualAddress(
             _appContext, candidate, managed: false, count: 16);
-        if (helperBody.Count < 4)
+        var corroboratingAnchors = evidence
+            .Where(item => item.CallTargets.Contains(candidate))
+            .ToArray();
+        var constructionPatterns = corroboratingAnchors
+            .Sum(item => item.CallTargets.Count(target => target == candidate));
+        var firstMnemonic = helperBody.FirstOrDefault()?.Mnemonic;
+        var fileBacked = IsFileBackedObjectNewTarget(candidate);
+        var opaqueButCorroborated = CanAcceptOpaqueObjectNewCandidate(
+            candidate,
+            corroboratingAnchors.Length,
+            constructionPatterns,
+            helperBody.Count,
+            firstMnemonic,
+            fileBacked);
+
+        if (helperBody.Count < 4 && !opaqueButCorroborated)
         {
             Logger.WarnNewline(
-                $"Rejected ARMv7 object-new candidate 0x{candidate:X}: target body decoded only {helperBody.Count} instructions.");
+                $"Rejected ARMv7 object-new candidate 0x{candidate:X}: decoded={helperBody.Count}; " +
+                $"firstMnemonic={firstMnemonic ?? "<none>"}; anchors={corroboratingAnchors.Length}; " +
+                $"allocationConstructorFieldStores={constructionPatterns}; fileBacked={fileBacked}.");
             return;
         }
 
         il2cpp_codegen_object_new = candidate;
-        Logger.InfoNewline(
-            $"[MC2IL_ARMV7_OBJECT_NEW] Resolved il2cpp_codegen_object_new=0x{candidate:X} " +
-            $"from {evidence.Count} unwind-bounded Free Fire 1.62.2 constructor anchors " +
-            $"and {helperBody.Count} decoded target instructions.");
+        if (opaqueButCorroborated)
+        {
+            Logger.InfoNewline(
+                $"[MC2IL_ARMV7_OBJECT_NEW_OPAQUE_ACCEPTED] Resolved il2cpp_codegen_object_new=0x{candidate:X}; " +
+                $"target bytes are not directly decodable, but exact caller semantics prove " +
+                $"{constructionPatterns} allocation/constructor/field-store patterns across " +
+                $"{corroboratingAnchors.Length} independent unwind-bounded constructor bodies; " +
+                "the four-byte target is file-backed.");
+        }
+        else
+        {
+            Logger.InfoNewline(
+                $"[MC2IL_ARMV7_OBJECT_NEW] Resolved il2cpp_codegen_object_new=0x{candidate:X} " +
+                $"from {corroboratingAnchors.Length} unwind-bounded Free Fire 1.62.2 constructor anchors " +
+                $"and {constructionPatterns} allocation/constructor/field-store patterns; " +
+                $"target body decoded {helperBody.Count} instructions.");
+        }
     }
 
     protected override ulong GetObjectIsInstFromSystemType()
