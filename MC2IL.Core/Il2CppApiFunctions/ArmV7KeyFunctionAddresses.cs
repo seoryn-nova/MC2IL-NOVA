@@ -141,6 +141,111 @@ public class ArmV7KeyFunctionAddresses : BaseKeyFunctionAddresses
         return [];
     }
 
+    private static readonly (string Namespace, string Type, ulong Pointer, int BodyBytes)[] ObjectNewAnchors =
+    [
+        ("COW", "RoomCreateRuleDataManager", 0x01049244, 920),
+        ("COW", "UIModelCustomRoom", 0x01E245D0, 636),
+        ("COW", "CSSharedItemDataManager", 0x00A1CC78, 584),
+        ("COW", "TDMLikeShopConfigDataManager", 0x01062D40, 192),
+    ];
+
+    internal static ulong SelectCorroboratedObjectNewCandidate(
+        IEnumerable<(ulong MethodPointer, ulong[] CallTargets)> evidence)
+    {
+        var votes = new Dictionary<ulong, HashSet<ulong>>();
+        var totals = new Dictionary<ulong, int>();
+        foreach (var (methodPointer, callTargets) in evidence)
+        {
+            foreach (var target in callTargets.Where(target => target != 0).Distinct())
+            {
+                if (!votes.TryGetValue(target, out var callers))
+                    votes.Add(target, callers = []);
+                callers.Add(methodPointer);
+                totals[target] = totals.GetValueOrDefault(target) + callTargets.Count(item => item == target);
+            }
+        }
+
+        var ranked = votes
+            .Where(pair => pair.Value.Count >= 2 && totals[pair.Key] >= 4)
+            .OrderByDescending(pair => pair.Value.Count)
+            .ThenByDescending(pair => totals[pair.Key])
+            .ThenBy(pair => pair.Key)
+            .ToArray();
+
+        if (ranked.Length == 0)
+            return 0;
+        if (ranked.Length > 1
+            && ranked[0].Value.Count == ranked[1].Value.Count
+            && totals[ranked[0].Key] == totals[ranked[1].Key])
+            return 0;
+
+        return ranked[0].Key;
+    }
+
+    protected override void AttemptInstructionAnalysisToFillGaps()
+    {
+        base.AttemptInstructionAnalysisToFillGaps();
+
+        if (!_appContext.Binary.is32Bit || _appContext.MetadataVersion != 24.1f)
+            return;
+
+        var evidence = new List<(ulong MethodPointer, ulong[] CallTargets)>();
+        foreach (var (typeNamespace, typeName, pointer, expectedBytes) in ObjectNewAnchors)
+        {
+            var type = ReflectionCache.GetType(typeName, typeNamespace);
+            var method = type?.Methods?.FirstOrDefault(candidate =>
+                candidate.Name == ".ctor" && candidate.MethodPointer == pointer);
+            if (method == null)
+                continue;
+
+            var bytes = ArmV7Utils.TryGetMethodBodyBytesFast(
+                _appContext, method.MethodPointer, isCAGen: false);
+            if (bytes.Length != expectedBytes)
+            {
+                Logger.VerboseNewline(
+                    $"Skipping object-new anchor {typeName}::.ctor at 0x{pointer:X}: " +
+                    $"expected {expectedBytes} bytes, recovered {bytes.Length}.");
+                continue;
+            }
+
+            var body = ArmV7Utils.Decode(_appContext, method.MethodPointer, bytes);
+            var targets = body
+                .Where(instruction => instruction.Id is ArmInstructionId.ARM_INS_BL or ArmInstructionId.ARM_INS_BLX)
+                .Select(instruction => GetTarget(instruction, method.MethodPointer))
+                .Where(target => target != 0)
+                .ToArray();
+
+            evidence.Add((method.MethodPointer, targets));
+            Logger.VerboseNewline(
+                $"ARMv7 object-new anchor {typeName}::.ctor at 0x{pointer:X}: " +
+                $"{targets.Length} direct calls from a {bytes.Length}-byte unwind-bounded body.");
+        }
+
+        var candidate = SelectCorroboratedObjectNewCandidate(evidence);
+        if (candidate == 0)
+        {
+            Logger.VerboseNewline(
+                $"ARMv7 il2cpp_codegen_object_new not identified: no target was called " +
+                $"at least four times across two independent pinned constructor bodies.");
+            return;
+        }
+
+        var helperBody = ArmV7Utils.GetArmV7MethodBodyAtVirtualAddress(
+            _appContext, candidate, managed: false, count: 16);
+        if (helperBody.Count < 4)
+        {
+            Logger.WarnNewline(
+                $"Rejected ARMv7 object-new candidate 0x{candidate:X}: target body decoded only {helperBody.Count} instructions.");
+            return;
+        }
+
+        il2cpp_codegen_object_new = candidate;
+        Logger.InfoNewline(
+            $"[MC2IL_ARMV7_OBJECT_NEW] Resolved il2cpp_codegen_object_new=0x{candidate:X} " +
+            $"from {evidence.Count} unwind-bounded Free Fire 1.62.2 constructor anchors " +
+            $"and {helperBody.Count} decoded target instructions.");
+    }
+
     protected override ulong GetObjectIsInstFromSystemType()
     {
         Logger.Verbose("\tTrying to use System.Type::IsInstanceOfType to find il2cpp::vm::Object::IsInst...");
