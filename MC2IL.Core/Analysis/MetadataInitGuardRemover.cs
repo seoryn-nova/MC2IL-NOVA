@@ -1490,7 +1490,7 @@ public static class MetadataInitGuardRemover
 
     // A local computed inside a discarded region must not become an uninitialized value in the
     // surviving method. Merge-phi inputs from discarded edges are removed by Excise itself.
-    private static bool HasEscapingValues(ISILControlFlowGraph cfg, HashSet<Block> region, Block merge)
+    internal static bool HasEscapingValues(ISILControlFlowGraph cfg, HashSet<Block> region, Block merge)
     {
         var definitions = new HashSet<LocalVariable>(region.SelectMany(block => block.Instructions)
             .Select(instruction => instruction.Destination).OfType<LocalVariable>());
