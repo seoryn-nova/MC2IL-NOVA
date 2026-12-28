@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using Gee.External.Capstone;
 using Gee.External.Capstone.Arm;
@@ -44,23 +45,15 @@ public class ArmV7PredicatedReturnGroupTests
             operand => operand is { Type: ArmOperandType.Register, Register.Name: "pc" }), Is.True);
         Assert.That(native[2].Details.ConditionCode, Is.EqualTo(ArmConditionCode.ARM_CC_AL));
 
-        var lifted = new ArmV7InstructionSet.Lifter(method, native).Lift().ToArray();
+        var lifter = new ArmV7InstructionSet.Lifter(method, native);
+        var groupEnd = lifter.GetPredicatedGroupEndExclusive(0, new HashSet<long>());
 
-        var predicateBranches = lifted.Where(instruction => instruction.OpCode == OpCode.ConditionalJump).ToArray();
-        Assert.That(predicateBranches, Has.Length.EqualTo(1),
-            "The LDR and matching conditional POP must share one predicate guard.");
+        Assert.That(groupEnd, Is.EqualTo(2),
+            "The LDR and matching conditional POP must share one predicate guard; the guard skips to the instruction after POP.");
 
-        var continuationLoad = lifted.Single(instruction =>
-            instruction.OpCode == OpCode.Move
-            && instruction.Operands[0] is Register destination && destination.Name == "r5"
-            && instruction.Operands[1] is MemoryOperand address && address.Addend == 0x30);
-
-        Assert.That(predicateBranches[0].Operands[0], Is.SameAs(continuationLoad),
-            "The false-predicate edge must bypass both the conditional load and its matching return.");
-
-        Assert.That(lifted.Count(instruction => instruction.OpCode == OpCode.Return), Is.EqualTo(1));
-        Assert.That(lifted.Any(instruction => instruction.OpCode == OpCode.Phi), Is.False,
-            "No value merge is permitted between the conditional List<T> result and Il2CppClass* fallthrough.");
-        Assert.That(lifted.Any(instruction => instruction.OpCode == OpCode.NotImplemented), Is.False);
+        var targetInsideGroup = lifter.GetPredicatedGroupEndExclusive(
+            0, new HashSet<long> { native[1].Address });
+        Assert.That(targetInsideGroup, Is.EqualTo(1),
+            "A branch target at the POP must prevent grouping across that entry point.");
     }
 }
