@@ -761,6 +761,19 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
                         return;
                     }
                     break;
+                case ArmInstructionId.ARM_INS_ADC:
+                case ArmInstructionId.ARM_INS_SBC:
+                case ArmInstructionId.ARM_INS_RSC:
+                    if (Dest() is { } carryResult && Read(1) is { } carryLeft && Read(2) is { } carryRight)
+                    {
+                        var subtract = id is ArmInstructionId.ARM_INS_SBC or ArmInstructionId.ARM_INS_RSC;
+                        var reverse = id == ArmInstructionId.ARM_INS_RSC;
+                        if (reverse)
+                            (carryLeft, carryRight) = (carryRight, carryLeft);
+                        LiftAddWithCarry(carryResult, carryLeft, carryRight, subtract, instruction.Details.UpdateFlags);
+                        return;
+                    }
+                    break;
                 case ArmInstructionId.ARM_INS_VABS:
                     if (Dest() is { } absolute && Read(1) is { } absoluteInput)
                     {
@@ -1893,6 +1906,64 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
             if (subtract)
                 Add(OpCode.CheckGreaterOrEqualUnsigned, Carry, left, right).OperandWidth = 32;
             else Add(OpCode.CheckLessUnsigned, Carry, result, left).OperandWidth = 32;
+        }
+
+        private void LiftAddWithCarry(
+            Register destination,
+            IOperand left,
+            IOperand right,
+            bool subtract,
+            bool updateFlags)
+        {
+            // AAPSR.C is a one-bit predicate: ADC adds C; SBC/RSC subtract 1-C.
+            // Select converts that predicate to an integer 0/1 without treating it
+            // as a signed or pointer value.
+            var temporaryIndex = _result.Count;
+            var carryWord = Reg("armCarryWord" + temporaryIndex);
+            Add(OpCode.Select, carryWord, Carry,
+                new Immediate(subtract ? 0 : 1),
+                new Immediate(subtract ? 1 : 0)).OperandWidth = 32;
+
+            var partial = Reg("armCarryPartial" + temporaryIndex);
+            var value = Reg("armCarryResult" + temporaryIndex);
+            var arithmetic = subtract ? OpCode.Subtract : OpCode.Add;
+            Integer(arithmetic, partial, left, right);
+            Integer(arithmetic, value, partial, carryWord);
+            Move(destination, value).OperandWidth = 32;
+
+            if (!updateFlags)
+                return;
+
+            var leftRightXor = Reg("armCarryLeftRightXor" + temporaryIndex);
+            var leftResultXor = Reg("armCarryLeftResultXor" + temporaryIndex);
+            var overflowBits = Reg("armCarryOverflowBits" + temporaryIndex);
+            Integer(OpCode.Xor, leftRightXor, left, right);
+            Integer(OpCode.Xor, leftResultXor, left, value);
+
+            if (subtract)
+            {
+                Integer(OpCode.And, overflowBits, leftRightXor, leftResultXor);
+                var noBorrowBeforeCarry = Reg("armCarryNoBorrow1" + temporaryIndex);
+                var noBorrowAfterCarry = Reg("armCarryNoBorrow2" + temporaryIndex);
+                Add(OpCode.CheckGreaterOrEqualUnsigned, noBorrowBeforeCarry, left, right).OperandWidth = 32;
+                Add(OpCode.CheckGreaterOrEqualUnsigned, noBorrowAfterCarry, partial, carryWord).OperandWidth = 32;
+                Add(OpCode.And, Carry, noBorrowBeforeCarry, noBorrowAfterCarry);
+            }
+            else
+            {
+                var sameSign = Reg("armCarrySameSign" + temporaryIndex);
+                Add(OpCode.Not, sameSign, leftRightXor);
+                Integer(OpCode.And, overflowBits, sameSign, leftResultXor);
+                var carryFromFirstAdd = Reg("armCarryOut1" + temporaryIndex);
+                var carryFromSecondAdd = Reg("armCarryOut2" + temporaryIndex);
+                Add(OpCode.CheckLessUnsigned, carryFromFirstAdd, partial, left).OperandWidth = 32;
+                Add(OpCode.CheckLessUnsigned, carryFromSecondAdd, value, partial).OperandWidth = 32;
+                Add(OpCode.Or, Carry, carryFromFirstAdd, carryFromSecondAdd);
+            }
+
+            Add(OpCode.CheckLess, Negative, value, new Immediate(0)).OperandWidth = 32;
+            Add(OpCode.CheckEqual, Zero, value, new Immediate(0)).OperandWidth = 32;
+            Add(OpCode.CheckLess, Overflow, overflowBits, new Immediate(0)).OperandWidth = 32;
         }
 
         private void FloatFlags(IOperand left, IOperand right, bool wide)
