@@ -2422,12 +2422,17 @@ public static class MetadataResolver
                 methodInfo = GetMethodInfoArgument(instruction, definitions);
             }
 
-            var traceFfnovaMethodInfo = method.FullName ==
-                "COW.TDMLikeShopConfigDataManager::GetTDMLikeConfigName"
-                && callTarget is Immediate { UnsignedValue: 0x01F1387C };
+            var traceFfnovaMethodInfo =
+                method.FullName == "COW.TDMLikeShopConfigDataManager::GetTDMLikeConfigName"
+                    && callTarget is Immediate { UnsignedValue: 0x01F1387C }
+                || method.FullName == "COW.UIModelCustomRoom::InitDefaultCSSettingFromConfig"
+                    && callTarget is Immediate { UnsignedValue: 0x01D054C8 };
+            var traceTargetAddress = method.FullName == "COW.TDMLikeShopConfigDataManager::GetTDMLikeConfigName"
+                ? 0x01F1387CUL
+                : 0x01D054C8UL;
             if (traceFfnovaMethodInfo)
             {
-                var candidates = method.AppContext.MethodsByAddress.TryGetValue(0x01F1387C, out var targetCandidates)
+                var candidates = method.AppContext.MethodsByAddress.TryGetValue(traceTargetAddress, out var targetCandidates)
                     ? string.Join(" || ", targetCandidates.Take(12).Select(candidate =>
                         $"{candidate.GetType().Name}:{candidate.FullNameWithSignature}; generic={candidate.GenericParameters.Count}; " +
                         $"return={candidate.ReturnType?.FullName}; ptr=0x{candidate.UnderlyingPointer:X8}"))
@@ -2447,8 +2452,7 @@ public static class MetadataResolver
                     $"candidates={candidates}; operands=[{rawOperands}]");
             }
 
-            if (method.FullName == "COW.TDMLikeShopConfigDataManager::GetTDMLikeConfigName"
-                && callTarget is Immediate { UnsignedValue: 0x01F1387C })
+            if (traceFfnovaMethodInfo)
             {
                 var operandMethodInfos = string.Join(" || ", instruction.Operands
                     .Select((operand, index) => (operand, index))
