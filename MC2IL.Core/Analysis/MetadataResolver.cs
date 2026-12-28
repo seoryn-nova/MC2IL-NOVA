@@ -1540,6 +1540,27 @@ public static class MetadataResolver
 
             var keyFunctionAddresses = method.AppContext.GetOrCreateKeyFunctionAddresses();
 
+            if (method.FullName == "COW.RoomCreateRuleDataManager::GetCSShopWeaponList" && target == 0x78F71C)
+            {
+                try
+                {
+                    var thrownType = ThrowHelperRecovery.GetThrownException(method.AppContext, target);
+                    var isExceptionRaiser = ThrowHelperRecovery.IsExceptionRaiser(method.AppContext, target);
+                    var inspected = method.AppContext.InstructionSet.InspectPotentialThrowHelper(method.AppContext, target);
+                    Console.Error.WriteLine(
+                        $"[FFNOVA_THROW_HELPER_PROBE] method={method.FullName}; target=0x{target:X8}; "
+                        + $"exception={thrownType?.FullName ?? "<none>"}; isExceptionRaiser={isExceptionRaiser}; "
+                        + $"vmExceptionRaise=0x{keyFunctionAddresses.il2cpp_vm_exception_raise:X8}; "
+                        + $"dataRefs={string.Join(",", inspected.DataReferences.Select(address => $"0x{address:X8}"))}; "
+                        + $"calls={string.Join(",", inspected.CallTargets.Select(address => $"0x{address:X8}"))}; "
+                        + $"operands={string.Join(" | ", callInstruction.Operands)}");
+                }
+                catch (System.Exception ex)
+                {
+                    Console.Error.WriteLine($"[FFNOVA_THROW_HELPER_PROBE] target=0x{target:X8}; probe-error={ex.GetType().Name}: {ex.Message}");
+                }
+            }
+
             if (keyFunctionAddresses.IsKeyFunctionAddress(target))
             {
                 HandleKeyFunction(method.AppContext, callInstruction, target, keyFunctionAddresses);
