@@ -1398,9 +1398,11 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
             var baseName = memory.Base?.Name;
             var indexName = memory.Index?.Name;
             if (baseName is null or "" or "invalid" or "pc"
-                || indexName is not (null or "" or "invalid")
-                || memory.Scale != 0)
+                || indexName is not (null or "" or "invalid"))
                 return false;
+            // Capstone reports a neutral scale of 1 on some literal ARMv7
+            // memory operands even when there is no index register. With no
+            // index, the scale field has no address-generation effect.
 
             var writeBack = instruction.Details.WriteBack;
             var postIndexed = writeBack && operands.Length > 3;
