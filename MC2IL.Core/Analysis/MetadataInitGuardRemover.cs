@@ -1271,7 +1271,7 @@ public static class MetadataInitGuardRemover
         return true;
     }
 
-    private static bool TryCollectRegion(ISILControlFlowGraph cfg, Block guard, Block initEntry, Block merge,
+    internal static bool TryCollectRegion(ISILControlFlowGraph cfg, Block guard, Block initEntry, Block merge,
         bool allowMetadataInitWithoutStore, long? metadataFlagAddress, Func<Block, int, IOperand, bool>? isInitializedFlagValue,
         out HashSet<Block> region, bool allowStaticFieldReloads = false,
         Func<Instruction, bool>? additionalClassInitCall = null,
