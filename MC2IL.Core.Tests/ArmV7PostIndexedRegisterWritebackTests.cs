@@ -134,4 +134,51 @@ public class ArmV7PostIndexedRegisterWritebackTests
             "No guessed memory stores may be emitted for an architecturally UNPREDICTABLE STRD pair.");
     }
 
+    [TestCase("D8020000", "r8")]
+    [TestCase("DC070000", "ip")]
+    public void LdrdPostIndexedRegisterOffsetAllowsBaseToAliasFirstDestination(
+        string bytes, string offsetRegister)
+    {
+        // Exact Free Fire 1.62.2 bytes from Player::UpdateBuffBehaivor:
+        // LDRD r0,r1,[r0],-r8 and LDRD r0,r1,[r0],-ip.
+        // A32 permits Rn == Rt here; Rn must differ from Rt2, and Rm
+        // must differ from both Rt and Rt2. Writeback occurs after both loads.
+        var (native, lifted) = Lift(bytes);
+
+        Assert.That(native.Id, Is.EqualTo(ArmInstructionId.ARM_INS_LDRD));
+        Assert.That(native.Details.WriteBack, Is.True);
+        Assert.That(native.Details.Operands, Has.Length.EqualTo(4));
+        Assert.That(native.Details.Operands[0].Register.Name, Is.EqualTo("r0"));
+        Assert.That(native.Details.Operands[1].Register.Name, Is.EqualTo("r1"));
+        Assert.That(native.Details.Operands[2].Memory.Base.Name, Is.EqualTo("r0"));
+        Assert.That(native.Details.Operands[3].Register.Name, Is.EqualTo(offsetRegister));
+        Assert.That(native.Details.Operands[3].IsSubtracted, Is.True);
+        Assert.That(lifted.Any(i => i.OpCode == OpCode.NotImplemented), Is.False);
+
+        var offsetSnapshot = lifted.First(i => i.OpCode == OpCode.Move
+            && i.Operands[0] is Register destination
+            && destination.Name.StartsWith("armDoublewordWritebackOffset", StringComparison.Ordinal));
+        Assert.That(((Register)offsetSnapshot.Operands[1]).Name, Is.EqualTo(offsetRegister));
+
+        var baseSnapshot = lifted.First(i => i.OpCode == OpCode.Move
+            && i.Operands[0] is Register destination
+            && destination.Name.StartsWith("armDoublewordBase", StringComparison.Ordinal));
+        var loads = lifted.Where(i => i.OpCode == OpCode.Move && i.Operands[1] is MemoryOperand).ToArray();
+        Assert.That(loads, Has.Length.EqualTo(2));
+        Assert.That(((Register)loads[0].Operands[0]).Name, Is.EqualTo("r0"));
+        Assert.That(((Register)loads[1].Operands[0]).Name, Is.EqualTo("r1"));
+        var low = (MemoryOperand)loads[0].Operands[1];
+        var high = (MemoryOperand)loads[1].Operands[1];
+        Assert.That(((Register)low.Base!).Name, Is.EqualTo(((Register)baseSnapshot.Operands[0]).Name));
+        Assert.That(((Register)high.Base!).Name, Is.EqualTo(((Register)baseSnapshot.Operands[0]).Name));
+        Assert.That(low.Addend, Is.Zero);
+        Assert.That(high.Addend, Is.EqualTo(4));
+        Assert.That(loads.All(i => i.MemoryAccessSize == 4 && i.OperandWidth == 32), Is.True);
+
+        var writeback = lifted.First(i => i.OpCode == OpCode.Subtract
+            && i.Operands[0] is Register destination && destination.Name == "r0");
+        Assert.That(((Register)writeback.Operands[1]).Name, Is.EqualTo(((Register)baseSnapshot.Operands[0]).Name));
+        Assert.That(((Register)writeback.Operands[2]).Name, Is.EqualTo(((Register)offsetSnapshot.Operands[0]).Name));
+    }
+
 }
