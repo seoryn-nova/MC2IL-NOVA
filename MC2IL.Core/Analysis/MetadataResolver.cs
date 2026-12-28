@@ -1668,6 +1668,48 @@ public static class MetadataResolver
         cfg.MergeCallBlocks();
     }
 
+    internal static void ResolveProvenNullReceiverThrows(MethodAnalysisContext method)
+    {
+        if (method.AppContext.InstructionSet is not ArmV7InstructionSet)
+            return;
+
+        var cfg = method.ControlFlowGraph!;
+        var keyFunctions = method.AppContext.GetOrCreateKeyFunctionAddresses();
+        var changed = false;
+
+        // The early ResolveCalls pass runs before receiver types have converged. Optimized
+        // ARMv7 null-check helpers can therefore be missed even though their incoming edge
+        // proves null. Retry only after ResolveTypesAndFields has established object types.
+        // The same exact per-call CFG proof is reused; this pass does not infer by address.
+        foreach (var block in cfg.Blocks.ToArray())
+        {
+            if (block.BlockType is not (BlockType.Call or BlockType.TailCall)
+                || block.Instructions.LastOrDefault() is not { IsCall: true } call
+                || call.Operands[0] is not Immediate target)
+                continue;
+
+            var address = target.UnsignedValue;
+            if (keyFunctions.IsKeyFunctionAddress(address)
+                || method.AppContext.MethodsByAddress.ContainsKey(address)
+                || method.AppContext.MethodsByAddress.ContainsKey(address & ~1UL))
+                continue;
+
+            if (!TryResolveProvenNullReceiverThrow(method, block, call, out var exceptionType))
+                continue;
+
+            call.OpCode = OpCode.Throw;
+            call.SetOperands(exceptionType);
+            cfg.MarkThrowAsTerminator(call);
+            changed = true;
+        }
+
+        if (!changed)
+            return;
+
+        cfg.RemoveUnreachableBlocks();
+        cfg.MergeCallBlocks();
+    }
+
     private static bool TryResolveProvenNullReceiverThrow(
         MethodAnalysisContext method,
         Block callBlock,
