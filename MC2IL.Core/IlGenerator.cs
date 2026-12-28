@@ -3387,8 +3387,16 @@ public static class IlGenerator
                 instructions.Add(CilOpCodes.Ldc_I4_0);
                 instructions.Add(CilOpCodes.Conv_I);
                 break;
+            case TypeAnalysisContext type when expectedType?.FullName == "System.RuntimeTypeHandle":
+                // A native IL2CPP generic/type token is already a managed RuntimeTypeHandle
+                // when the callee expects that value type (for example
+                // Type.GetTypeFromHandle). Materialize the ldtoken directly; wrapping it
+                // in GetTypeFromHandle here would instead push System.Type and corrupt the
+                // caller's evaluation-stack category.
+                instructions.Add(CilOpCodes.Ldtoken, type.ToTypeSignature().ToTypeDefOrRef());
+                break;
             case TypeAnalysisContext type:
-                //typeof(T)
+                // Materialize typeof(T) as a System.Type object for ordinary Type consumers.
                 var corLibScope = module.CorLibTypeFactory.CorLibScope;
                 var typeFromHandle = corLibScope
                     .CreateTypeReference("System", "Type")
