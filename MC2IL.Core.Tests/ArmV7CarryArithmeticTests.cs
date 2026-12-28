@@ -17,7 +17,7 @@ public class ArmV7CarryArithmeticTests
         public override ulong UnderlyingPointer => 0x1000;
     }
 
-    private static (ArmInstruction Native, Instruction[] Lifted) Lift(string hex)
+    private static (System.Collections.Generic.List<ArmInstruction> Native, Instruction[] Lifted) Lift(string hex)
     {
         var bytes = Convert.FromHexString(hex);
         var method = new SyntheticMethod { RawBytes = new MC2IL.Core.BinarySlice(bytes) };
@@ -42,11 +42,11 @@ public class ArmV7CarryArithmeticTests
             Assert.That(native.Skip(1).Any(i => i.Id == ArmInstructionId.ARM_INS_NOP), Is.True);
 
         Assert.That(native.Id, Is.EqualTo(expectedId));
-        Assert.That(native.Details.UpdateFlags, Is.EqualTo(updateFlags));
+        Assert.That(native[0].Details.UpdateFlags, Is.EqualTo(updateFlags));
         var operandSummary = string.Join(", ",
-            native.Details.Operands.Select((operand, index) => $"{index}:{operand.Type}"));
+            native[0].Details.Operands.Select((operand, index) => $"{index}:{operand.Type}"));
         Assert.That(code.Any(i => i.OpCode == OpCode.Select), Is.True,
-            $"Decoded {native.Mnemonic} {operandSummary}; lifted opcodes: {string.Join(",", code.Select(i => i.OpCode))}.");
+            $"Decoded {native[0].Mnemonic} {operandSummary}; lifted opcodes: {string.Join(",", code.Select(i => i.OpCode))}.");
         Assert.That(code.Any(i => i.OpCode == (expectedId == ArmInstructionId.ARM_INS_ADC
             ? OpCode.Add : OpCode.Subtract)), Is.True);
         Assert.That(code.Any(i => i.OpCode == OpCode.NotImplemented), Is.False);
