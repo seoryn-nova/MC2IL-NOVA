@@ -38,9 +38,11 @@ public class ArmV7RawAggregateTests
         // The generated CIL method already has this typed value parameter. Its
         // incoming ABI lanes must not replace it with an uninitialized raw-register pack.
         var operands = new ArmV7InstructionSet().GetParameterOperandsFromMethod(method);
-        Assert.That(operands, Has.Count.EqualTo(1));
+        Assert.That(operands, Has.Count.EqualTo(2)); // Typed aggregate and hidden native MethodInfo*.
         Assert.That(operands[0], Is.TypeOf<Register>());
         Assert.That(((Register)operands[0]).Name, Is.EqualTo("ARG_ARMV7_RAW_AGGREGATE_0"));
+        Assert.That(operands[1], Is.EqualTo(new Register(null, "stack_0")),
+            "A 16-byte aggregate consumes r0-r3, so the hidden MethodInfo* follows on the incoming stack.");
     }
 
     [Test]
