@@ -68,7 +68,7 @@ internal sealed class ArmV7CallingConventionResolver : BaseCallingConventionReso
                 bindPairLanes?.Invoke(argument, type, low, high);
                 return argument;
             },
-            (type, lanes, index) =>
+            bindRawAggregate: (type, lanes, index) =>
             {
                 var argument = new Register(null, $"ARG_ARMV7_RAW_AGGREGATE_{index}");
                 bindRawAggregateLanes?.Invoke(argument, type, lanes);
