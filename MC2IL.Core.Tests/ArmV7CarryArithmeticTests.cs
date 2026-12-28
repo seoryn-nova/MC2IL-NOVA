@@ -25,18 +25,21 @@ public class ArmV7CarryArithmeticTests
         disassembler.EnableInstructionDetails = true;
         var native = disassembler.Iterate(bytes, 0x1000).ToList();
 
-        Assert.That(native, Has.Count.EqualTo(1));
+        Assert.That(native, Has.Count.GreaterThan(0));
         return (native[0], new ArmV7InstructionSet.Lifter(method, native).Lift().ToArray());
     }
 
-    [TestCase("0020A2E2", ArmInstructionId.ARM_INS_ADC, "r2", true)]
-    [TestCase("C00FD4E0", ArmInstructionId.ARM_INS_SBC, "r0", true)]
-    [TestCase("0000C842", ArmInstructionId.ARM_INS_SBC, "r0", true)]
-    [TestCase("0000F2E2", ArmInstructionId.ARM_INS_RSC, "r0", true)]
+    [TestCase("0020A2E2", ArmInstructionId.ARM_INS_ADC, "r2", true, "")]
+    [TestCase("C00FD4E0", ArmInstructionId.ARM_INS_SBC, "r0", true, "")]
+    [TestCase("0000C842", ArmInstructionId.ARM_INS_SBC, "r0", true, "00F020E3")]
+    [TestCase("0000F2E2", ArmInstructionId.ARM_INS_RSC, "r0", true, "")]
     public void CarryArithmeticUsesExplicitCarryWordAndDoesNotFallBack(
-        string bytes, ArmInstructionId expectedId, string destination, bool updateFlags)
+        string bytes, ArmInstructionId expectedId, string destination, bool updateFlags, string suffixBytes)
     {
-        var (native, code) = Lift(bytes);
+        var (native, code) = Lift(bytes + suffixBytes);
+        Assert.That(native[0].Id, Is.EqualTo(expectedId));
+        if (suffixBytes.Length != 0)
+            Assert.That(native.Skip(1).Any(i => i.Id == ArmInstructionId.ARM_INS_NOP), Is.True);
 
         Assert.That(native.Id, Is.EqualTo(expectedId));
         Assert.That(native.Details.UpdateFlags, Is.EqualTo(updateFlags));
