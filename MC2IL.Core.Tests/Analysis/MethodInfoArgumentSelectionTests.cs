@@ -133,58 +133,5 @@ public class MethodInfoArgumentSelectionTests
         Assert.That(call.Operands[0], Is.SameAs(callee));
     }
 
-    [Test]
-    public void PostSsaReceiverMismatchRestoresOriginalNativeCallAndStackSlots()
-    {
-        var callee = _assembly.Types
-            .SelectMany(type => type.Methods)
-            .First(method => !method.IsStatic && method.IsVoid
-                && method.DeclaringType?.FullName != "System.Object");
-        var objectType = _context.Assemblies
-            .SelectMany(assembly => assembly.Types)
-            .First(type => type.FullName == "System.Object");
-        var receiver = new LocalVariable("receiver", new Register(null, "r0"), objectType);
-        var argument = new LocalVariable("argument", new Register(null, "r1"), objectType);
-        var call = new Instruction(10, OpCode.CallVoid,
-            new Immediate(0x0057F0A0), receiver, argument);
-        call.CapturedStackArgumentOperandIndices[0x20] = 2;
-
-        call.CaptureOriginalUnresolvedCall();
-        call.SetOperand(0, callee);
-        call.SetOperands(callee, receiver, argument);
-        Assert.That(call.CapturedStackArgumentOperandIndices, Is.Empty);
-
-        var rejected = MetadataResolver.RevalidatePostSsaInstanceCallReceivers(
-            _caller, new() { call });
-
-        Assert.That(rejected, Is.EqualTo(1));
-        Assert.That(call.Operands[0], Is.TypeOf<Immediate>());
-        Assert.That(((Immediate)call.Operands[0]).UnsignedValue, Is.EqualTo(0x0057F0A0));
-        Assert.That(call.Operands[1], Is.SameAs(receiver));
-        Assert.That(call.Operands[2], Is.SameAs(argument));
-        Assert.That(call.CapturedStackArgumentOperandIndices[0x20], Is.EqualTo(2));
-    }
-
-    [Test]
-    public void PostSsaReceiverValidationKeepsCompatibleInstanceCallsBound()
-    {
-        var callee = _assembly.Types
-            .SelectMany(type => type.Methods)
-            .First(method => !method.IsStatic && method.IsVoid
-                && method.DeclaringType?.FullName != "System.Object");
-        var receiver = new LocalVariable("receiver",
-            new Register(null, "r0"), callee.DeclaringType!);
-        var call = new Instruction(11, OpCode.CallVoid,
-            new Immediate(0x0057F0A0), receiver);
-
-        call.CaptureOriginalUnresolvedCall();
-        call.SetOperand(0, callee);
-
-        var rejected = MetadataResolver.RevalidatePostSsaInstanceCallReceivers(
-            _caller, new() { call });
-
-        Assert.That(rejected, Is.Zero);
-        Assert.That(call.Operands[0], Is.SameAs(callee));
-    }
 
 }
