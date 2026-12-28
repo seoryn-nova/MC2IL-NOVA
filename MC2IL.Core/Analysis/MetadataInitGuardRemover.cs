@@ -1031,6 +1031,17 @@ public static class MetadataInitGuardRemover
         var merge = initEntry == first ? second : first;
         Excise(cfg, guard, initEntry, merge, region);
 
+        // A recognized metadata-initializer flag is a one-time native cache guard.
+        // Once its matching initialization region has been replaced with the managed
+        // metadata handle, the byte read is dead too. Discard it only when its loaded
+        // value is used exclusively by the guard block; arbitrary shared byte reads
+        // must remain observable.
+        if (metadataFlagAddress.HasValue && flagLoad?.Destination is LocalVariable metadataFlagValue
+            && cfg.Instructions.Where(instruction => instruction != flagLoad
+                && instruction.Operands.Any(operand => ReferenceEquals(operand, metadataFlagValue)))
+                .All(instruction => cfg.FindBlockByInstruction(instruction) == guard))
+            discardedGuardLoads.Add(flagLoad);
+
         // These reads can be discarded only for the class pointer consumed by the recognized
         // initializer. The same offsets can occur in ordinary managed objects.
         if (flagLoad?.Operands[1] is MemoryOperand
