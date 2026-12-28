@@ -759,14 +759,31 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
                 case ArmInstructionId.ARM_INS_ADC:
                 case ArmInstructionId.ARM_INS_SBC:
                 case ArmInstructionId.ARM_INS_RSC:
-                    if (Dest() is { } carryResult && Read(1) is { } carryLeft && Read(2) is { } carryRight)
+                    if (Dest() is { } carryResult)
                     {
-                        var subtract = id is ArmInstructionId.ARM_INS_SBC or ArmInstructionId.ARM_INS_RSC;
-                        var reverse = id == ArmInstructionId.ARM_INS_RSC;
-                        if (reverse)
-                            (carryLeft, carryRight) = (carryRight, carryLeft);
-                        LiftAddWithCarry(carryResult, carryLeft, carryRight, subtract, instruction.Details.UpdateFlags);
-                        return;
+                        IOperand? carryLeft;
+                        IOperand? carryRight;
+                        if (ops.Length == 2 && id != ArmInstructionId.ARM_INS_RSC)
+                        {
+                            // Thumb-1 ADC/SBC have an implicit first source equal to Rd.
+                            carryLeft = Read(0);
+                            carryRight = Read(1);
+                        }
+                        else
+                        {
+                            carryLeft = Read(1);
+                            carryRight = Read(2);
+                        }
+
+                        if (carryLeft != null && carryRight != null)
+                        {
+                            var subtract = id is ArmInstructionId.ARM_INS_SBC or ArmInstructionId.ARM_INS_RSC;
+                            var reverse = id == ArmInstructionId.ARM_INS_RSC;
+                            if (reverse)
+                                (carryLeft, carryRight) = (carryRight, carryLeft);
+                            LiftAddWithCarry(carryResult, carryLeft, carryRight, subtract, instruction.Details.UpdateFlags);
+                            return;
+                        }
                     }
                     break;
                 case ArmInstructionId.ARM_INS_VABS:
