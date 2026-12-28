@@ -140,11 +140,11 @@ internal static class UnusedReceiverRecovery
 
                 var destinationRegister = instruction.Destination switch
                 {
-                    Register register => register.Name,
-                    LocalVariable local => local.Register.Name,
-                    _ => null
+                    Register register => register,
+                    LocalVariable local => local.Register,
+                    _ => (Register?)null
                 };
-                if (destinationRegister != null && IsArmV7R0(destinationRegister))
+                if (destinationRegister.HasValue && IsArmV7R0(destinationRegister.Value))
                 {
                     overwritten = true;
                     break;
@@ -187,25 +187,17 @@ internal static class UnusedReceiverRecovery
 
     private static bool ReadsArmV7Receiver(IOperand? operand) => operand switch
     {
-        Register register => IsArmV7R0(register.Name),
-        LocalVariable local => IsArmV7R0(local.Register.Name),
+        Register register => IsArmV7R0(register),
+        LocalVariable local => IsArmV7R0(local.Register),
         MemoryOperand memory => ReadsArmV7Receiver(memory.Base) || ReadsArmV7Receiver(memory.Index),
         AddressOf address => ReadsArmV7Receiver(address.Target),
         _ => false
     };
 
-    private static bool IsArmV7R0(string name)
-    {
-        if (string.Equals(name, "R0", System.StringComparison.OrdinalIgnoreCase))
-            return true;
-
-        // The raw ARMv7 lifter names register-backed SSA locals r0_vN.
-        // Accept only a numeric version suffix so unrelated names are not treated
-        // as aliases of the incoming receiver.
-        return name.Length > 4
-            && name.StartsWith("r0_v", System.StringComparison.OrdinalIgnoreCase)
-            && name.Skip(4).All(char.IsDigit);
-    }
+    // Register.Name stores the architectural register ("R0"); SSA version is
+    // a separate Register.Version value and must not be folded into the name.
+    private static bool IsArmV7R0(Register register) =>
+        string.Equals(register.Name, "R0", System.StringComparison.OrdinalIgnoreCase);
 
     private static bool IgnoresReceiver(MethodAnalysisContext target, NewArmV8InstructionSet arm64)
     {
