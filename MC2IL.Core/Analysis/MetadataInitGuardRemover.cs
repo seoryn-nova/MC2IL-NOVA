@@ -1385,7 +1385,7 @@ public static class MetadataInitGuardRemover
         }
     }
 
-    private static bool IsEquivalentStaticFieldReload(Instruction reload, Block guard, Block merge,
+    internal static bool IsEquivalentStaticFieldReload(Instruction reload, Block guard, Block merge,
         HashSet<Block> region, Dictionary<LocalVariable, Instruction> definitions,
         IOperand? expectedClass = null)
     {
