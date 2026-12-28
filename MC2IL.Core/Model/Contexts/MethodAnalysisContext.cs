@@ -547,6 +547,14 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         if (postSsaIntegerRefinements > 0)
             TraceFfnovaSemantic($"POST_SSA_INTEGER_REFINEMENT count={postSsaIntegerRefinements}");
 
+        // Some A32 instance methods provably never read incoming R0 before replacing it.
+        // Their native caller may therefore leave an integer in R0 while placing the real
+        // managed arguments in R1/R2. Correct that receiver while the unique direct-call
+        // binding is still available, before the conservative post-SSA validator restores
+        // the original raw call on a receiver-type mismatch.
+        UnusedReceiverRecovery.Run(this);
+        TraceFfnovaCallTargets("PRE_POST_SSA_UNUSED_RECEIVER_RECOVERY");
+
         var rejectedPostSsaReceivers = MetadataResolver.RevalidatePostSsaInstanceCallReceivers(this);
         if (rejectedPostSsaReceivers > 0)
             TraceFfnovaSemantic($"POST_SSA_CALL_RECEIVER_REJECTED count={rejectedPostSsaReceivers}");
