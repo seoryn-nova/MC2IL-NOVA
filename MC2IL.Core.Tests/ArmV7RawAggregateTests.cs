@@ -44,6 +44,48 @@ public class ArmV7RawAggregateTests
     }
 
     [Test]
+    public void EntryLifterSeedsPairAndAggregateLanesFromTypedCilArguments()
+    {
+        var app = CreateAppContext();
+        var timeSpan = app.Assemblies.SelectMany(assembly => assembly.Types)
+            .FirstOrDefault(type => type.FullName == "System.TimeSpan");
+        Assert.That(timeSpan, Is.Not.Null);
+
+        var method = new InjectedMethodAnalysisContext(
+            app.SystemTypes.SystemObjectType,
+            "AcceptPairAndAggregate",
+            app.SystemTypes.SystemVoidType,
+            MethodAttributes.Public | MethodAttributes.Static,
+            [app.SystemTypes.SystemUInt64Type, timeSpan!])
+        {
+            RawBytes = new MC2IL.Core.BinarySlice(Convert.FromHexString("00F020E3"))
+        };
+
+        var lifted = new ArmV7InstructionSet().GetIsilFromMethod(method);
+        var unpacks = lifted.Where(i => i.OpCode == OpCode.UnpackParameterWord).ToArray();
+
+        var pair = unpacks.Where(i =>
+            i.Operands[1] is Register source
+            && source.Name == "ARG_ARMV7_PAIR_0").ToArray();
+        Assert.That(pair, Has.Length.EqualTo(2));
+        Assert.That(((Register)pair[0].Operands[0]).Name, Is.EqualTo("r0"));
+        Assert.That(((Immediate)pair[0].Operands[2]).Value, Is.Zero);
+        Assert.That(((Register)pair[1].Operands[0]).Name, Is.EqualTo("r1"));
+        Assert.That(((Immediate)pair[1].Operands[2]).Value, Is.EqualTo(4));
+
+        var aggregate = unpacks.Where(i =>
+            i.Operands[1] is Register source
+            && source.Name == "ARG_ARMV7_RAW_AGGREGATE_0").ToArray();
+        var wordCount = ArmV7CallingConventionResolver.GetRawAggregateWordCount(timeSpan!, 4);
+        Assert.That(aggregate, Has.Length.EqualTo(wordCount));
+        var expectedDestinations = new[] { "r2", "r3", "stack_0", "stack_4" };
+        Assert.That(aggregate.Select(i => ((Register)i.Operands[0]).Name),
+            Is.EqualTo(expectedDestinations.Take(wordCount)));
+        Assert.That(aggregate.Select(i => ((Immediate)i.Operands[2]).Value),
+            Is.EqualTo(Enumerable.Range(0, wordCount).Select(i => (long)i * 4)));
+    }
+
+    [Test]
     public void SequentialPrimitiveValueTypeIsRecoveredFromAapcsWordLanes()
     {
         var app = CreateAppContext();
