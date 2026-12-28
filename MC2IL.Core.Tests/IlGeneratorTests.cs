@@ -762,9 +762,13 @@ public class IlGeneratorTests
 
         var module = new ModuleDefinition("UnknownNativeCall.dll",
             new AssemblyReference("mscorlib", new Version(4, 0, 0, 0)));
-        var callerType = new TypeDefinition("Tests", "UnknownNativeCall",
+        var objectDefinition = new TypeDefinition("System", "Object",
             TypeAttributes.Public | TypeAttributes.Class);
+        var callerType = new TypeDefinition("Tests", "UnknownNativeCall",
+            TypeAttributes.Public | TypeAttributes.Class, objectDefinition);
+        module.TopLevelTypes.Add(objectDefinition);
         module.TopLevelTypes.Add(callerType);
+        systemTypes.SystemObjectType.PutExtraData("AsmResolverType", objectDefinition);
         var methodDefinition = new MethodDefinition(
             "Invoke",
             MethodAttributes.Public | MethodAttributes.Static,
