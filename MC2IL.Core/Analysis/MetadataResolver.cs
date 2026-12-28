@@ -66,6 +66,7 @@ public static class MetadataResolver
                 || !resolver.HasRawArgumentLayout(instruction, method.AppContext))
                 continue;
 
+            instruction.CaptureOriginalUnresolvedCall();
             instruction.SetOperand(0, resolved);
             resolver.RemapRawArguments(instruction, resolved, method);
         }
@@ -2694,6 +2695,52 @@ public static class MetadataResolver
                 || IsSameMethodInstantiation(candidate, representedMethod));
 
         return false;
+    }
+
+    /// <summary>
+    /// Final receiver validation after ARM register types have converged and SSA copies
+    /// have been coalesced. An early MethodInfo/native-address binding is not trustworthy
+    /// if its receiver later becomes a known, incompatible managed type. Restore the exact
+    /// pre-binding native call so the output remains blocked instead of emitting wrong C#.
+    /// </summary>
+    internal static int RevalidatePostSsaInstanceCallReceivers(MethodAnalysisContext method)
+    {
+        var rejected = 0;
+        foreach (var instruction in method.ControlFlowGraph!.Instructions)
+        {
+            if (!instruction.IsCall
+                || instruction.Operands.FirstOrDefault() is not MethodAnalysisContext targetMethod
+                || targetMethod.IsStatic
+                || targetMethod.DeclaringType == null)
+                continue;
+
+            var firstArgument = instruction.OpCode == OpCode.CallVoid ? 1 : 2;
+            var returnsViaHiddenBuffer =
+                targetMethod.AppContext.InstructionSet.CallingConventionResolver?.ReturnsViaHiddenBuffer(targetMethod) == true;
+            var receiverIndex = firstArgument + (returnsViaHiddenBuffer ? 1 : 0);
+            if (receiverIndex < 0 || receiverIndex >= instruction.Operands.Count)
+                continue;
+
+            var receiver = instruction.Operands[receiverIndex] switch
+            {
+                LocalVariable local => local,
+                AddressOf { Target: LocalVariable addressed } => addressed,
+                _ => null
+            };
+            if (receiver?.Type is not { } receiverType
+                || IsReceiverTypeCompatible(receiverType, targetMethod.DeclaringType))
+                continue;
+
+            var originalTarget = instruction.OriginalUnresolvedCallTarget;
+            var restored = instruction.RestoreOriginalUnresolvedCall();
+            method.AddWarning(
+                $"POST_SSA_CALL_RECEIVER_REJECTED Target={originalTarget ?? (IOperand)targetMethod}; "
+                + $"Method={targetMethod.FullNameWithSignature}; Receiver={receiverType.FullName}; "
+                + $"Expected={targetMethod.DeclaringType.FullName}; RestoredNativeCall={restored}.");
+            rejected++;
+        }
+
+        return rejected;
     }
 
     private static bool IsReceiverTypeCompatible(TypeAnalysisContext actualType, TypeAnalysisContext expectedType)
