@@ -196,6 +196,196 @@ public class ArmV7KeyFunctionAddresses : BaseKeyFunctionAddresses
 
 
 
+    /// <summary>
+    /// Some stripped ARMv7 IL2CPP builds omit the exported il2cpp_object_new
+    /// symbol. Recover the generated-code object allocator from a managed
+    /// constructor that repeatedly allocates an object and immediately invokes
+    /// a constructor on the returned pointer.
+    /// </summary>
+    protected override void AttemptInstructionAnalysisToFillGaps()
+    {
+        base.AttemptInstructionAnalysisToFillGaps();
+
+        if (il2cpp_object_new != 0 || il2cpp_vm_object_new != 0 || il2cpp_codegen_object_new != 0)
+            return;
+
+        // This anchor is present in the Free Fire 1.62.2 metadata profile. A
+        // single allocator candidate must explain multiple independent newobj
+        // sequences in the actual managed constructor body.
+        var anchorType = ReflectionCache.GetType("RoomCreateRuleDataManager", "COW");
+        var constructors = anchorType?.Methods?
+            .Where(method => method.Name == ".ctor" && method.MethodPointer != 0)
+            .ToArray() ?? [];
+
+        var votes = new Dictionary<ulong, Dictionary<ulong, int>>();
+        foreach (var constructor in constructors)
+        {
+            var bytes = ArmV7Utils.TryGetMethodBodyBytesFast(
+                _appContext, constructor.MethodPointer, isCAGen: false);
+            if (bytes.Length == 0)
+                continue;
+
+            var body = ArmV7Utils.Decode(_appContext, constructor.MethodPointer, bytes);
+            for (var index = 1; index < body.Count; index++)
+            {
+                var instruction = body[index];
+                if (instruction.Id is not (ArmInstructionId.ARM_INS_BL or ArmInstructionId.ARM_INS_BLX)
+                    || !IsObjectNewConstructorCallSite(body, index))
+                    continue;
+
+                var target = GetTarget(instruction, constructor.MethodPointer);
+                if (target == 0
+                    || !_appContext.Binary.TryMapVirtualAddressToRaw(target & ~1UL, out var rawTarget)
+                    || rawTarget < 0
+                    || rawTarget >= _appContext.Binary.RawLength)
+                    continue;
+
+                if (!votes.TryGetValue(target, out var callers))
+                {
+                    callers = [];
+                    votes.Add(target, callers);
+                }
+
+                callers.TryGetValue(constructor.MethodPointer, out var count);
+                callers[constructor.MethodPointer] = count + 1;
+            }
+        }
+
+        var ranked = votes
+            .Select(pair => new
+            {
+                Target = pair.Key,
+                Sites = pair.Value.Values.Sum(),
+                Anchors = pair.Value.Count,
+                MaxSitesInOneAnchor = pair.Value.Values.DefaultIfEmpty().Max()
+            })
+            .OrderByDescending(candidate => candidate.Sites)
+            .ThenBy(candidate => candidate.Target)
+            .ToArray();
+
+        if (ranked.Length == 0 || ranked[0].MaxSitesInOneAnchor < 4)
+        {
+            Logger.VerboseNewline(
+                "Could not infer il2cpp_codegen_object_new: no constructor anchor had four corroborating allocation/constructor sequences.",
+                "ArmV7KeyFunctionAddresses");
+            return;
+        }
+
+        if (ranked.Length > 1 && ranked[1].Sites == ranked[0].Sites)
+        {
+            Logger.WarnNewline(
+                $"Ambiguous ARMv7 object-new candidates: 0x{ranked[0].Target:X} and 0x{ranked[1].Target:X} both had {ranked[0].Sites} corroborating sites.",
+                "ArmV7KeyFunctionAddresses");
+            return;
+        }
+
+        il2cpp_codegen_object_new = ranked[0].Target;
+        Logger.InfoNewline(
+            $"[FFNOVA_KEY_FUNCTION_PROFILE] il2cpp_codegen_object_new=0x{il2cpp_codegen_object_new:X}; " +
+            $"anchor=COW.RoomCreateRuleDataManager::.ctor; allocationConstructorSites={ranked[0].Sites}; " +
+            $"anchorMethods={ranked[0].Anchors}.",
+            "ArmV7KeyFunctionAddresses");
+    }
+
+    private static bool IsObjectNewConstructorCallSite(
+        IReadOnlyList<ArmInstruction> body,
+        int callIndex)
+    {
+        if (callIndex <= 0 || !IsClassPointerLoadIntoR0(body[callIndex - 1]))
+            return false;
+
+        string? savedObjectRegister = null;
+        var r0HoldsObject = true;
+        var end = Math.Min(body.Count, callIndex + 10);
+
+        for (var index = callIndex + 1; index < end; index++)
+        {
+            var instruction = body[index];
+            var id = instruction.Id;
+
+            if (id is ArmInstructionId.ARM_INS_BL or ArmInstructionId.ARM_INS_BLX)
+                return r0HoldsObject;
+
+            if (id is ArmInstructionId.ARM_INS_B
+                or ArmInstructionId.ARM_INS_BX
+                or ArmInstructionId.ARM_INS_CBZ
+                or ArmInstructionId.ARM_INS_CBNZ
+                or ArmInstructionId.ARM_INS_POP)
+                return false;
+
+            var condition = instruction.Details.ConditionCode;
+            if (condition is not (ArmConditionCode.ARM_CC_AL or ArmConditionCode.Invalid))
+                return false;
+
+            var operands = instruction.Details.Operands;
+            if (id == ArmInstructionId.ARM_INS_MOV
+                && operands.Length >= 2
+                && operands[0].Type == ArmOperandType.Register
+                && operands[1].Type == ArmOperandType.Register)
+            {
+                var destination = CanonicalRegister(operands[0].Register.Name);
+                var source = CanonicalRegister(operands[1].Register.Name);
+
+                if (destination == "r0")
+                {
+                    r0HoldsObject = savedObjectRegister is not null
+                        && source == savedObjectRegister;
+                    continue;
+                }
+
+                if (source == "r0" && r0HoldsObject)
+                    savedObjectRegister = destination;
+                else if (destination == savedObjectRegister)
+                    savedObjectRegister = null;
+
+                continue;
+            }
+
+            var mnemonic = instruction.Mnemonic;
+            if (mnemonic is "cmp" or "cmn" or "tst" or "teq" or "nop"
+                || mnemonic.StartsWith("str", StringComparison.Ordinal)
+                || mnemonic.StartsWith("stm", StringComparison.Ordinal)
+                || mnemonic.StartsWith("vst", StringComparison.Ordinal)
+                || mnemonic == "push")
+                continue;
+
+            if (operands.Length > 0 && operands[0].Type == ArmOperandType.Register)
+            {
+                var destination = CanonicalRegister(operands[0].Register.Name);
+                if (destination == "r0")
+                    r0HoldsObject = false;
+                if (destination == savedObjectRegister)
+                    savedObjectRegister = null;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsClassPointerLoadIntoR0(ArmInstruction instruction)
+    {
+        if (instruction.Id != ArmInstructionId.ARM_INS_LDR)
+            return false;
+
+        var operands = instruction.Details.Operands;
+        if (operands.Length < 2
+            || operands[0].Type != ArmOperandType.Register
+            || CanonicalRegister(operands[0].Register.Name) != "r0"
+            || operands[1].Type != ArmOperandType.Memory)
+            return false;
+
+        var memory = operands[1].Memory;
+        var baseRegister = CanonicalRegister(memory.Base?.Name);
+        var indexRegister = CanonicalRegister(memory.Index?.Name);
+
+        return baseRegister.Length > 0
+            && baseRegister is not ("r13" or "r15")
+            && (indexRegister.Length == 0 || indexRegister == "invalid")
+            && memory.Displacement == 0;
+    }
+
+
+
     // These methods exist in the Free Fire 1.62.2 metadata profile. The detector
     // accepts a target only when the same call is corroborated by distinct bodies.
     private static readonly (string Namespace, string Type, string Method)[] WriteBarrierAnchors =
