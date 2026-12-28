@@ -1487,6 +1487,36 @@ public static class MetadataResolver
                 return TryResolveArmV7FieldAddress(sourceLocal, definitions, declaringType,
                     visiting, out baseLocal, out field);
 
+            if (definition.OpCode == OpCode.Phi)
+            {
+                var block = method.ControlFlowGraph!.Blocks.FirstOrDefault(candidate =>
+                    candidate.Instructions.Contains(definition));
+                if (block == null || definition.Operands.Count != block.Predecessors.Count + 1)
+                    return false;
+
+                LocalVariable? mergedBase = null;
+                FieldAnalysisContext? mergedField = null;
+                for (var input = 1; input < definition.Operands.Count; input++)
+                {
+                    if (definition.Operands[input] is not LocalVariable incoming
+                        || !TryResolveArmV7FieldAddress(incoming, definitions, declaringType,
+                            visiting, out var incomingBase, out var incomingField)
+                        || mergedBase != null && !ReferenceEquals(mergedBase, incomingBase)
+                        || mergedField != null && !ReferenceEquals(mergedField, incomingField))
+                        return false;
+
+                    mergedBase ??= incomingBase;
+                    mergedField ??= incomingField;
+                }
+
+                if (mergedBase == null || mergedField == null)
+                    return false;
+
+                baseLocal = mergedBase;
+                field = mergedField;
+                return true;
+            }
+
             return false;
         }
         finally
