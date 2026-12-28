@@ -97,4 +97,23 @@ public class ArmV7ObjectNewCandidateTests
             Is.Zero);
     }
 
+
+    [TestCase(0, 2, 4, 1, ".byte", true, false)]
+    [TestCase(0x0079DE20, 1, 4, 1, ".byte", true, false)]
+    [TestCase(0x0079DE20, 2, 3, 1, ".byte", true, false)]
+    [TestCase(0x0079DE20, 2, 4, 0, null, true, false)]
+    [TestCase(0x0079DE20, 2, 4, 2, "udf", true, false)]
+    [TestCase(0x0079DE20, 2, 4, 1, "bx", true, false)]
+    [TestCase(0x0079DE20, 2, 4, 1, ".byte", false, false)]
+    [TestCase(0x0079DE20, 2, 4, 1, ".byte", true, true)]
+    public void OpaqueObjectNewRequiresStrongIndependentCallerEvidence(
+        ulong candidate, int anchors, int patterns, int decoded, string? mnemonic,
+        bool fileBacked, bool expected)
+    {
+        Assert.That(
+            ArmV7KeyFunctionAddresses.CanAcceptOpaqueObjectNewCandidate(
+                candidate, anchors, patterns, decoded, mnemonic, fileBacked),
+            Is.EqualTo(expected));
+    }
+
 }
