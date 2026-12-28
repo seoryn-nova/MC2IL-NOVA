@@ -30,40 +30,51 @@ public class MethodInfoArgumentSelectionTests
     }
 
     [Test]
-    public void PrefersConcreteCalleeMethodInfoOverCallerMethodInfo()
+    public void AcceptsCalleeMethodInfoOnlyAtItsComputedHiddenArgumentSlot()
     {
-        // On the Free Fire ARMv7 call site, scanning operands from the end sees
-        // the caller MethodInfo in r3 before the concrete generic callee MethodInfo
-        // in r2. The callee handle must win; later AAPCS32 slot validation remains
-        // responsible for confirming that it occupies the callee's hidden slot.
-        var callerInfo = new RuntimeMethodInfoAnalysisContext(_caller, _assembly);
         var calleeInfo = new RuntimeMethodInfoAnalysisContext(_callee, _assembly);
 
-        var selected = MetadataResolver.SelectMethodInfoArgument(
-            new[] { callerInfo, calleeInfo }, _caller);
-
-        Assert.That(selected, Is.SameAs(calleeInfo));
-        Assert.That(selected!.RepresentedMethod, Is.SameAs(_callee));
+        Assert.That(
+            MetadataResolver.IsCalleeMethodInfoCandidate(
+                calleeInfo, _caller, candidateOperandIndex: 4,
+                expectedHiddenOperandIndex: 4, hiddenSlotMethodInfo: calleeInfo),
+            Is.True);
     }
 
     [Test]
-    public void KeepsCallerMethodInfoAsFallbackForRecursiveCalls()
+    public void RejectsCallerMethodInfoEvenWhenItsOwnHiddenSlotMatches()
     {
         var callerInfo = new RuntimeMethodInfoAnalysisContext(_caller, _assembly);
 
-        var selected = MetadataResolver.SelectMethodInfoArgument(
-            new[] { callerInfo }, _caller);
-
-        Assert.That(selected, Is.SameAs(callerInfo));
-        Assert.That(selected!.RepresentedMethod, Is.SameAs(_caller));
+        Assert.That(
+            MetadataResolver.IsCalleeMethodInfoCandidate(
+                callerInfo, _caller, candidateOperandIndex: 5,
+                expectedHiddenOperandIndex: 5, hiddenSlotMethodInfo: callerInfo),
+            Is.False);
     }
 
     [Test]
-    public void ReturnsNullWhenNoMethodInfoOperandsAreResolved()
+    public void RejectsMethodInfoOutsideExpectedSlotOrWithDifferentHiddenHandle()
     {
+        var calleeInfo = new RuntimeMethodInfoAnalysisContext(_callee, _assembly);
+        var otherInfo = new RuntimeMethodInfoAnalysisContext(_context.Assemblies
+            .SelectMany(assembly => assembly.Types)
+            .SelectMany(type => type.Methods)
+            .First(method => !ReferenceEquals(method, _caller) && !ReferenceEquals(method, _callee)),
+            _assembly);
+
         Assert.That(
-            MetadataResolver.SelectMethodInfoArgument(
-                Enumerable.Empty<RuntimeMethodInfoAnalysisContext>(), _caller),
-            Is.Null);
+            MetadataResolver.IsCalleeMethodInfoCandidate(
+                calleeInfo, _caller, candidateOperandIndex: 4,
+                expectedHiddenOperandIndex: 5, hiddenSlotMethodInfo: calleeInfo),
+            Is.False);
+
+        Assert.That(
+            MetadataResolver.IsCalleeMethodInfoCandidate(
+                calleeInfo, _caller, candidateOperandIndex: 4,
+                expectedHiddenOperandIndex: 4, hiddenSlotMethodInfo: otherInfo),
+            Is.False);
     }
+
+
 }
