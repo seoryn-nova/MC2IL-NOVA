@@ -1568,7 +1568,7 @@ public static class MetadataResolver
             foreach (var field in type.Fields)
             {
                 if (field.IsStatic || (field.Attributes & FieldAttributes.Literal) != 0
-                    || field.BackingData?.FieldOffset != offset)
+                    || field.Offset != offset)
                     continue;
 
                 if (match != null)
