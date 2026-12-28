@@ -636,6 +636,7 @@ internal sealed class ArmV7CallingConventionResolver : BaseCallingConventionReso
     internal static int GetRawAggregateWordCount(TypeAnalysisContext type, int pointerSize)
     {
         if (!type.IsValueType || type.IsEnumType || type.Definition == null
+            || type.FullName == "System.Decimal"
             || (type.Attributes & TypeAttributes.LayoutMask) != TypeAttributes.SequentialLayout)
             return 0;
 
