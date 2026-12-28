@@ -40,7 +40,10 @@ public class ArmV7CarryArithmeticTests
 
         Assert.That(native.Id, Is.EqualTo(expectedId));
         Assert.That(native.Details.UpdateFlags, Is.EqualTo(updateFlags));
-        Assert.That(code.Any(i => i.OpCode == OpCode.Select), Is.True);
+        var operandSummary = string.Join(", ",
+            native.Details.Operands.Select((operand, index) => $"{index}:{operand.Type}"));
+        Assert.That(code.Any(i => i.OpCode == OpCode.Select), Is.True,
+            $"Decoded {native.Mnemonic} {operandSummary}; lifted opcodes: {string.Join(",", code.Select(i => i.OpCode))}.");
         Assert.That(code.Any(i => i.OpCode == (expectedId == ArmInstructionId.ARM_INS_ADC
             ? OpCode.Add : OpCode.Subtract)), Is.True);
         Assert.That(code.Any(i => i.OpCode == OpCode.NotImplemented), Is.False);
