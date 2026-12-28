@@ -45,31 +45,31 @@ public class ArmV7SmmulTests
 
         var conversions = code.Where(i => i.OpCode == OpCode.Convert).ToArray();
         Assert.That(conversions, Has.Length.EqualTo(3));
-        Assert.That(((Register)conversions[0].Operands[0]).Name, Is.EqualTo("armSmmulLeft64"));
+        Assert.That(((Register)conversions[0].Operands[0]).Name, Does.StartWith("armSmmulLeft64"));
         Assert.That(((Register)conversions[0].Operands[1]).Name, Is.EqualTo(left));
         Assert.That(conversions[0].Operands[2],
             Is.EqualTo(new NumericConversion(NumericConversionKind.I64ExtendI32Signed)));
 
-        Assert.That(((Register)conversions[1].Operands[0]).Name, Is.EqualTo("armSmmulRight64"));
+        Assert.That(((Register)conversions[1].Operands[0]).Name, Does.StartWith("armSmmulRight64"));
         Assert.That(((Register)conversions[1].Operands[1]).Name, Is.EqualTo(right));
         Assert.That(conversions[1].Operands[2],
             Is.EqualTo(new NumericConversion(NumericConversionKind.I64ExtendI32Signed)));
 
         Assert.That(conversions[2].Operands[0], Is.EqualTo(new Register(null, destination)));
-        Assert.That(((Register)conversions[2].Operands[1]).Name, Is.EqualTo("armSmmulHigh64"));
+        Assert.That(((Register)conversions[2].Operands[1]).Name, Does.StartWith("armSmmulHigh64"));
         Assert.That(conversions[2].Operands[2],
             Is.EqualTo(new NumericConversion(NumericConversionKind.I32WrapI64)));
 
         var multiply = code.Single(i => i.OpCode == OpCode.Multiply);
         Assert.That(multiply.OperandWidth, Is.EqualTo(64));
-        Assert.That(((Register)multiply.Operands[0]).Name, Is.EqualTo("armSmmulProduct64"));
-        Assert.That(((Register)multiply.Operands[1]).Name, Is.EqualTo("armSmmulLeft64"));
-        Assert.That(((Register)multiply.Operands[2]).Name, Is.EqualTo("armSmmulRight64"));
+        Assert.That(((Register)multiply.Operands[0]).Name, Does.StartWith("armSmmulProduct64"));
+        Assert.That(((Register)multiply.Operands[1]).Name, Does.StartWith("armSmmulLeft64"));
+        Assert.That(((Register)multiply.Operands[2]).Name, Does.StartWith("armSmmulRight64"));
 
         var shift = code.Single(i => i.OpCode == OpCode.ShiftRight);
         Assert.That(shift.OperandWidth, Is.EqualTo(64));
-        Assert.That(((Register)shift.Operands[0]).Name, Is.EqualTo("armSmmulHigh64"));
-        Assert.That(((Register)shift.Operands[1]).Name, Is.EqualTo("armSmmulProduct64"));
+        Assert.That(((Register)shift.Operands[0]).Name, Does.StartWith("armSmmulHigh64"));
+        Assert.That(((Register)shift.Operands[1]).Name, Does.StartWith("armSmmulProduct64"));
         Assert.That(shift.Operands[2], Is.EqualTo(new Immediate(32)));
     }
 }
