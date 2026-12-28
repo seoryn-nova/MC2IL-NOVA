@@ -134,4 +134,54 @@ public class MethodInfoArgumentSelectionTests
     }
 
 
+    [Test]
+    public void RejectsMethodInfoWhenItsReturnTypeConflictsWithCallDestination()
+    {
+        var booleanMethod = _assembly.Types
+            .SelectMany(type => type.Methods)
+            .First(method => method.ReturnType?.FullName == "System.Boolean");
+        var booleanResult = new LocalVariable(
+            "booleanResult", new Register(null, "r0"), booleanMethod.ReturnType!);
+        var intResult = new LocalVariable(
+            "intResult", new Register(null, "r0"),
+            booleanMethod.AppContext.SystemTypes.SystemInt32Type);
+
+        var compatibleCall = new Instruction(20, OpCode.Call,
+            new Immediate(0x0079DE20), booleanResult);
+        var incompatibleCall = new Instruction(21, OpCode.Call,
+            new Immediate(0x0079DE20), intResult);
+
+        Assert.That(
+            MetadataResolver.IsMethodInfoCompatibleWithCallResult(compatibleCall, booleanMethod),
+            Is.True);
+        Assert.That(
+            MetadataResolver.IsMethodInfoCompatibleWithCallResult(incompatibleCall, booleanMethod),
+            Is.False);
+    }
+
+    [Test]
+    public void RejectsVoidMethodForValueReturningCallButAllowsDiscardedReturn()
+    {
+        var voidMethod = _assembly.Types
+            .SelectMany(type => type.Methods)
+            .First(method => method.IsVoid);
+        var booleanMethod = _assembly.Types
+            .SelectMany(type => type.Methods)
+            .First(method => method.ReturnType?.FullName == "System.Boolean");
+        var result = new LocalVariable(
+            "result", new Register(null, "r0"), booleanMethod.ReturnType!);
+
+        var valueCall = new Instruction(22, OpCode.Call,
+            new Immediate(0x01D054C8), result);
+        var discardedReturnCall = new Instruction(23, OpCode.CallVoid,
+            new Immediate(0x01D054C8));
+
+        Assert.That(
+            MetadataResolver.IsMethodInfoCompatibleWithCallResult(valueCall, voidMethod),
+            Is.False);
+        Assert.That(
+            MetadataResolver.IsMethodInfoCompatibleWithCallResult(discardedReturnCall, booleanMethod),
+            Is.True);
+    }
+
 }
