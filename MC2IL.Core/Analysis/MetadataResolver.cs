@@ -1723,6 +1723,15 @@ public static class MetadataResolver
             return;
 
         var cfg = method.ControlFlowGraph!;
+        var discardable = FindDeadArmV7ClassInitFlagLoads(cfg);
+        if (discardable.Count != 0)
+            DeadCodeEliminator.Run(cfg, discardable);
+    }
+
+    internal static HashSet<Instruction> FindDeadArmV7ClassInitFlagLoads(ISILControlFlowGraph cfg)
+    {
+        // First remove now-unused phis/temporaries after late throw rewrites. A flag load
+        // that only fed a phi on the removed null edge must not look live to this check.
         DeadCodeEliminator.Run(cfg);
 
         var discardable = new HashSet<Instruction>();
@@ -1745,8 +1754,7 @@ public static class MetadataResolver
                 discardable.Add(instruction);
         }
 
-        if (discardable.Count != 0)
-            DeadCodeEliminator.Run(cfg, discardable);
+        return discardable;
     }
 
     private static bool TryResolveProvenNullReceiverThrow(
