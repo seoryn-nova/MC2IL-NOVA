@@ -580,6 +580,12 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
 
         StructReturnFieldRecovery.Run(this);
         StructArgumentFieldRecovery.Run(this);
+
+        // Call trimming and late guard recovery can make class-init byte reads dead
+        // only at this point. Re-check the exact Il2CppClass+0xBF pattern after all
+        // managed-call consumers have been narrowed to their resolved signatures.
+        MetadataResolver.RemoveDeadArmV7ClassInitFlagLoads(this);
+
         DeadCodeEliminator.Run(ControlFlowGraph!, MetadataResolver.FindMethodMetadataReads(this),
             discardUnusedCallResults: true);
 
