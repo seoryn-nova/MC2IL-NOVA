@@ -495,8 +495,13 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
             if (instruction.Id == ArmInstructionId.ARM_INS_B)
                 return true;
 
+            // Every unconditional BX ends linear execution, not only BX lr.
+            // The instruction lifter already maps BX lr to Return and BX of another
+            // register to IndirectTailBranch. Continuing past BX rN/ip causes literal-pool
+            // words after real tail calls to be decoded as instructions, producing false
+            // terminal-predicated NotImplemented markers.
             if (instruction.Id == ArmInstructionId.ARM_INS_BX)
-                return operands.FirstOrDefault() is { Type: ArmOperandType.Register, Register.Name: "lr" };
+                return operands.FirstOrDefault() is { Type: ArmOperandType.Register };
 
             if (instruction.Id == ArmInstructionId.ARM_INS_POP)
                 return operands.Any(operand => operand is { Type: ArmOperandType.Register, Register.Name: "pc" });
