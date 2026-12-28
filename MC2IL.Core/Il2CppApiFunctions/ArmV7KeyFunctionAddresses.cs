@@ -141,12 +141,14 @@ public class ArmV7KeyFunctionAddresses : BaseKeyFunctionAddresses
         return [];
     }
 
-    private static readonly (string Namespace, string Type, ulong Pointer, int BodyBytes)[] ObjectNewAnchors =
+    // Known FF 1.62.2 owner types are resolved from metadata, while constructor
+    // pointers and method extents are read from the exact input binary at runtime.
+    private static readonly (string Namespace, string Type)[] ObjectNewAnchors =
     [
-        ("COW", "RoomCreateRuleDataManager", 0x01049244, 920),
-        ("COW", "UIModelCustomRoom", 0x01E245D0, 636),
-        ("COW", "CSSharedItemDataManager", 0x00A1CC78, 584),
-        ("COW", "TDMLikeShopConfigDataManager", 0x01062D40, 192),
+        ("COW", "RoomCreateRuleDataManager"),
+        ("COW", "UIModelCustomRoom"),
+        ("COW", "CSSharedItemDataManager"),
+        ("COW", "TDMLikeShopConfigDataManager"),
     ];
 
     internal static int CountObjectNewConstructionPatterns(
@@ -296,41 +298,47 @@ public class ArmV7KeyFunctionAddresses : BaseKeyFunctionAddresses
             return;
 
         var evidence = new List<(ulong MethodPointer, ulong[] CallTargets)>();
-        foreach (var (typeNamespace, typeName, pointer, expectedBytes) in ObjectNewAnchors)
+        foreach (var (typeNamespace, typeName) in ObjectNewAnchors)
         {
             var type = ReflectionCache.GetType(typeName, typeNamespace);
-            var method = type?.Methods?.FirstOrDefault(candidate =>
-                candidate.Name == ".ctor" && candidate.MethodPointer == pointer);
-            if (method == null)
-                continue;
+            var constructors = type?.Methods?
+                .Where(candidate => candidate.Name == ".ctor" && candidate.MethodPointer != 0)
+                .ToArray() ?? [];
 
-            var bytes = ArmV7Utils.TryGetMethodBodyBytesFast(
-                _appContext, method.MethodPointer, isCAGen: false);
-            if (bytes.Length != expectedBytes)
+            foreach (var method in constructors)
             {
+                // Use the native method boundary from the pinned binary's unwind data;
+                // do not hardcode an extent or rely on a guessed byte count.
+                var bytes = ArmV7Utils.TryGetMethodBodyBytesFast(
+                    _appContext, method.MethodPointer, isCAGen: false);
+                if (bytes.Length == 0)
+                {
+                    Logger.VerboseNewline(
+                        $"Skipping object-new anchor {typeName}::.ctor at 0x{method.MethodPointer:X}: " +
+                        "no trustworthy native method boundary.");
+                    continue;
+                }
+
+                var body = ArmV7Utils.Decode(_appContext, method.MethodPointer, bytes);
+                var candidateTargets = body
+                    .Where(instruction => instruction.Id is ArmInstructionId.ARM_INS_BL or ArmInstructionId.ARM_INS_BLX)
+                    .Select(instruction => GetTarget(instruction, method.MethodPointer))
+                    .Where(target => target != 0)
+                    .Distinct()
+                    .ToArray();
+                var verifiedTargets = candidateTargets
+                    .SelectMany(target => Enumerable.Repeat(
+                        target, CountObjectNewConstructionPatterns(body, method.MethodPointer, target)))
+                    .ToArray();
+
+                if (verifiedTargets.Length > 0)
+                    evidence.Add((method.MethodPointer, verifiedTargets));
+
                 Logger.VerboseNewline(
-                    $"Skipping object-new anchor {typeName}::.ctor at 0x{pointer:X}: " +
-                    $"expected {expectedBytes} bytes, recovered {bytes.Length}.");
-                continue;
+                    $"ARMv7 object-new anchor {typeName}::.ctor at 0x{method.MethodPointer:X}: " +
+                    $"{verifiedTargets.Length} allocation/constructor/field-store pattern(s) " +
+                    $"from {bytes.Length}-byte unwind-bounded body.");
             }
-
-            var body = ArmV7Utils.Decode(_appContext, method.MethodPointer, bytes);
-            var candidateTargets = body
-                .Where(instruction => instruction.Id is ArmInstructionId.ARM_INS_BL or ArmInstructionId.ARM_INS_BLX)
-                .Select(instruction => GetTarget(instruction, method.MethodPointer))
-                .Where(target => target != 0)
-                .Distinct()
-                .ToArray();
-            var verifiedTargets = candidateTargets
-                .SelectMany(target => Enumerable.Repeat(
-                    target, CountObjectNewConstructionPatterns(body, method.MethodPointer, target)))
-                .ToArray();
-
-            evidence.Add((method.MethodPointer, verifiedTargets));
-            Logger.VerboseNewline(
-                $"ARMv7 object-new anchor {typeName}::.ctor at 0x{pointer:X}: " +
-                $"{verifiedTargets.Length} allocation/constructor/field-store pattern(s) " +
-                $"from {bytes.Length}-byte unwind-bounded body.");
         }
 
         var candidate = SelectCorroboratedObjectNewCandidate(evidence);
