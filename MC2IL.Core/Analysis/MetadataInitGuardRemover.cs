@@ -1472,7 +1472,7 @@ public static class MetadataInitGuardRemover
             {
                 var inputOwner = input switch
                 {
-                    LocalVariable inputLocal => ResolveClassMetadataOwner(inputLocal, visited, depth + 1),
+                    LocalVariable inputLocal => ResolveClassMetadataOwner(inputLocal, new HashSet<LocalVariable>(visited), depth + 1),
                     RuntimeClassTypeAnalysisContext inputRuntimeClass => inputRuntimeClass.RepresentedType,
                     TypeAnalysisContext inputType when inputType is not (RuntimeMethodInfoAnalysisContext
                         or RuntimeFieldInfoAnalysisContext or StaticFieldStorageTypeAnalysisContext) => inputType,
