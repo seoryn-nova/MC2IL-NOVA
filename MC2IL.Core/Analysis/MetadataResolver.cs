@@ -1476,7 +1476,8 @@ public static class MetadataResolver
                 && offset.Value is >= 0 and <= int.MaxValue
                 && TryResolveArmV7Receiver(source, definitions, declaringType,
                     new HashSet<LocalVariable>(), out var receiver)
-                && FindUniqueInstanceFieldAtOffset(declaringType, (int)offset.Value) is { } resolvedField)
+                && FindUniqueInstanceFieldAtOffset(declaringType, (int)offset.Value) is { } resolvedField
+                && resolvedField.Name is "m_DropListConfigList" or "m_DropListConfigListCS")
             {
                 baseLocal = receiver;
                 field = resolvedField;
