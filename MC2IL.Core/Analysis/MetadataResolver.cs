@@ -2422,6 +2422,31 @@ public static class MetadataResolver
                 methodInfo = GetMethodInfoArgument(instruction, definitions);
             }
 
+            var traceFfnovaGetData = method.FullName ==
+                "COW.TDMLikeShopConfigDataManager::GetTDMLikeConfigName"
+                && callTarget is Immediate { UnsignedValue: 0x01F1387C };
+            if (traceFfnovaGetData)
+            {
+                var candidates = method.AppContext.MethodsByAddress.TryGetValue(0x01F1387C, out var targetCandidates)
+                    ? string.Join(" || ", targetCandidates.Take(12).Select(candidate =>
+                        $"{candidate.GetType().Name}:{candidate.FullNameWithSignature}; generic={candidate.GenericParameters.Count}; " +
+                        $"return={candidate.ReturnType?.FullName}; ptr=0x{candidate.UnderlyingPointer:X8}"))
+                    : "<no-address-candidates>";
+                var resolved = methodInfo?.RepresentedMethod;
+                var concrete = resolved as ConcreteGenericMethodAnalysisContext;
+                var typeArgs = concrete == null ? "<not-concrete>"
+                    : string.Join(", ", concrete.TypeGenericParameters.Select(type => type.FullName));
+                var methodArgs = concrete == null ? "<not-concrete>"
+                    : string.Join(", ", concrete.MethodGenericParameters.Select(type => type.FullName));
+                var rawOperands = string.Join(" | ", instruction.Operands.Select((operand, index) =>
+                    $"{index}:{operand}<{(operand as LocalVariable)?.Type?.FullName ?? operand.GetType().Name}>"));
+                Console.Error.WriteLine(
+                    $"[FFNOVA_GETDATA_METHODINFO] stage=initial; call={instruction}; " +
+                    $"methodInfo={(resolved?.GetType().Name ?? "<none>")}:{resolved?.FullNameWithSignature ?? "<none>"}; " +
+                    $"methodRef={(concrete?.MethodRef?.ToString() ?? "<none>")}; typeArgs=[{typeArgs}]; methodArgs=[{methodArgs}]; " +
+                    $"candidates={candidates}; operands=[{rawOperands}]");
+            }
+
             if (methodInfo is not { RepresentedMethod: { } representedMethod })
                 continue;
 
@@ -2463,9 +2488,27 @@ public static class MetadataResolver
             }
 
             if (hiddenParamIndex < 0 || hiddenParamIndex >= instruction.Operands.Count)
+            {
+                if (traceFfnovaGetData)
+                    Console.Error.WriteLine($"[FFNOVA_GETDATA_METHODINFO] stage=hidden-index-invalid; represented={representedMethod.FullNameWithSignature}; firstArg={firstArg}; receiver={receiverIndex}; hiddenIndex={hiddenParamIndex}; operands={instruction.Operands.Count}");
                 continue;
+            }
 
-            var hiddenMethodInfo = ResolveMethodInfo(instruction.Operands[hiddenParamIndex], definitions, []);
+            var hiddenOperand = instruction.Operands[hiddenParamIndex];
+            var hiddenMethodInfo = ResolveMethodInfo(hiddenOperand, definitions, []);
+            if (traceFfnovaGetData)
+            {
+                var hidden = hiddenMethodInfo?.RepresentedMethod;
+                var hiddenConcrete = hidden as ConcreteGenericMethodAnalysisContext;
+                Console.Error.WriteLine(
+                    $"[FFNOVA_GETDATA_METHODINFO] stage=hidden-slot; represented={representedMethod.GetType().Name}:{representedMethod.FullNameWithSignature}; " +
+                    $"hiddenIndex={hiddenParamIndex}; hiddenOperand={hiddenOperand}; hiddenType={(hiddenOperand as LocalVariable)?.Type?.FullName ?? hiddenOperand.GetType().Name}; " +
+                    $"hidden={hidden?.GetType().Name}:{hidden?.FullNameWithSignature ?? "<none>"}; " +
+                    $"hiddenMethodRef={(hiddenConcrete?.MethodRef?.ToString() ?? "<none>")}; " +
+                    $"hiddenTypeArgs=[{(hiddenConcrete == null ? "<not-concrete>" : string.Join(", ", hiddenConcrete.TypeGenericParameters.Select(type => type.FullName)))}]; " +
+                    $"hiddenMethodArgs=[{(hiddenConcrete == null ? "<not-concrete>" : string.Join(", ", hiddenConcrete.MethodGenericParameters.Select(type => type.FullName)))}]; " +
+                    $"sameMethod={(hidden != null && (isIndirect ? IsSameMethodInstantiation(representedMethod, hidden) : ReferenceEquals(hidden, representedMethod)))}");
+            }
             if (hiddenMethodInfo is not { RepresentedMethod: { } hiddenMethod }
                 || !(isIndirect ? IsSameMethodInstantiation(representedMethod, hiddenMethod) : ReferenceEquals(hiddenMethod, representedMethod)))
                 continue;
