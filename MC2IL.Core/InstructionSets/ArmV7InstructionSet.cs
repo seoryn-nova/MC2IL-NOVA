@@ -566,6 +566,19 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
                     if (LiftDoublewordTransfer(instruction))
                         return;
                     break;
+                case ArmInstructionId.ARM_INS_LDRD:
+                case ArmInstructionId.ARM_INS_STRD:
+                    if (ops.Length >= 3
+                        && ops[0].Type == ArmOperandType.Register
+                        && ops[1].Type == ArmOperandType.Register
+                        && ops[2].Type == ArmOperandType.Memory
+                        && LiftDoublewordMemory(
+                            instruction,
+                            Reg(ops[0].Register.Name),
+                            Reg(ops[1].Register.Name),
+                            Read(2)))
+                        return;
+                    break;
                 case ArmInstructionId.ARM_INS_LDR:
                 case ArmInstructionId.ARM_INS_LDRB:
                 case ArmInstructionId.ARM_INS_LDRH:
