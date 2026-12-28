@@ -1806,15 +1806,18 @@ public static class MetadataResolver
             definitions,
             [],
             out var checkedReference);
+        var checkedType = conditionProved
+            ? ResolveReferenceTypeThroughMoves(checkedReference, definitions)
+            : null;
         Trace($"CONDITION={branch.Operands[1]}; conditionIsTrueOnCallEdge={conditionIsTrueOnCallEdge}; "
             + $"conditionProved={conditionProved}; checkedReference={(conditionProved ? checkedReference.Name : "<none>")}; "
-            + $"checkedType={(conditionProved ? checkedReference.Type?.FullName : "<none>")}");
+            + $"checkedType={checkedType?.FullName ?? "<unknown>"}");
         if (!conditionProved)
             return false;
 
-        if (checkedReference.Type is not { IsValueType: false } checkedType)
+        if (checkedType is not { IsValueType: false })
         {
-            Trace($"SKIP checked reference type is not a managed reference: {checkedReference.Type?.FullName ?? "<unknown>"}.");
+            Trace($"SKIP checked reference type is not a managed reference: {checkedType?.FullName ?? "<unknown>"}.");
             return false;
         }
 
@@ -1841,6 +1844,28 @@ public static class MetadataResolver
         exceptionType = method.AppContext.ResolveContextForType(reflectionType);
         Trace($"RESOLVED as throw {exceptionType.FullName} from the proven null-reference edge.");
         return true;
+    }
+
+    private static TypeAnalysisContext? ResolveReferenceTypeThroughMoves(
+        LocalVariable reference,
+        IReadOnlyDictionary<LocalVariable, Instruction> definitions)
+    {
+        var current = reference;
+        var visited = new HashSet<LocalVariable>();
+        for (var depth = 0; depth < 16; depth++)
+        {
+            if (current.Type != null)
+                return current.Type;
+
+            if (!visited.Add(current)
+                || !definitions.TryGetValue(current, out var definition)
+                || definition is not { OpCode: OpCode.Move, Operands: [_, LocalVariable source] })
+                return null;
+
+            current = source;
+        }
+
+        return current.Type;
     }
 
     internal static bool TryResolveImmediateOperand(
