@@ -36,6 +36,7 @@ public class ArmV7AbsoluteValueTests
 
     [TestCase("CA0AB0EE", "s20")]
     [TestCase("C80AB0EE", "s16")]
+    [TestCase("C00AB0EE", "s0")]
     public void VabsF32ClearsOnlyTheSignBit(string bytes, string source)
     {
         // These exact encodings occur in Free Fire 1.62.2 SafeZone.IsSafePosition:
