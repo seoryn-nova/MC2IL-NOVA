@@ -63,7 +63,7 @@ public class ArmV7SignedDividePltTests
         helper[36] ^= 0x01;
         Assert.That(
             ArmV7InstructionSet.MatchesFreeFire1622SignedDividePltFingerprint(
-                0x0057F0A0, 24.1f, plt, 0x007EECD4, helper),
+                0x01E24964, 0x0057F0A0, 24.1f, plt, 0x007EECD4, helper),
             Is.False);
         Assert.That(
             ArmV7InstructionSet.MatchesFreeFire1622SignedDividePltFingerprint(
