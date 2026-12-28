@@ -761,9 +761,35 @@ public static class LocalVariables
                     break;
                 }
                 case OpCode.Add or OpCode.Subtract or OpCode.Multiply:
-                    changed |= PropagateArithmetic(instruction, method)
-                        || PropagateIntegerArithmetic(instruction, method);
+                {
+                    var traceFfnovaRegisterReuse =
+                        method.FullName == "COW.UIModelCustomRoom::InitDefaultCSSettingFromConfig"
+                        && instruction.OpCode == OpCode.Subtract
+                        && instruction.Destination is LocalVariable;
+                    var traceDestination = instruction.Destination as LocalVariable;
+                    var traceBefore = traceDestination?.Type?.FullName ?? "<unknown>";
+                    var traceInputs = traceFfnovaRegisterReuse
+                        ? string.Join(" | ", instruction.Operands.Skip(1).Select(operand =>
+                            $"{operand}<{(operand as LocalVariable)?.Type?.FullName ?? operand.GetType().Name}>"))
+                        : string.Empty;
+
+                    var arithmeticChanged = PropagateArithmetic(instruction, method);
+                    var integerArithmeticChanged = false;
+                    if (!arithmeticChanged)
+                        integerArithmeticChanged = PropagateIntegerArithmetic(instruction, method);
+
+                    if (traceFfnovaRegisterReuse)
+                    {
+                        Console.WriteLine(
+                            $"[FFNOVA_STALE_ARITH_TRACE] index={instruction.Index}; op={instruction.OpCode}; " +
+                            $"dest={traceDestination}; before={traceBefore}; width={instruction.OperandWidth}; " +
+                            $"inputs=[{traceInputs}]; arithmeticChanged={arithmeticChanged}; " +
+                            $"integerChanged={integerArithmeticChanged}; after={traceDestination?.Type?.FullName ?? "<unknown>"}");
+                    }
+
+                    changed |= arithmeticChanged || integerArithmeticChanged;
                     break;
+                }
                 case OpCode.Divide or OpCode.DivideUnsigned or OpCode.Modulo or OpCode.ModuloUnsigned:
                     changed |= PropagateArithmetic(instruction, method) || PropagateIntegerResult(instruction, method);
                     break;
