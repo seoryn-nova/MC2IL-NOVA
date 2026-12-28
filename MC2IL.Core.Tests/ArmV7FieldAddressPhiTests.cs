@@ -26,7 +26,7 @@ public class ArmV7FieldAddressPhiTests
     private (InjectedTypeAnalysisContext Owner, InjectedMethodAnalysisContext Method,
         LocalVariable Receiver, Instruction Load, Block Merge) CreateMethod(
             bool includeSecondField = true, bool mismatchedFieldType = false,
-            int secondOffset = 36)
+            int secondOffset = 36, string secondFieldName = "m_DropListConfigListCS")
     {
         var types = _appContext.SystemTypes;
         var owner = new InjectedTypeAnalysisContext(
@@ -35,7 +35,7 @@ public class ArmV7FieldAddressPhiTests
         owner.InjectFieldContext("m_DropListConfigList", types.SystemStringType,
             FieldAttributes.Public, owner).Offset = 32;
         if (includeSecondField)
-            owner.InjectFieldContext("m_DropListConfigListCS",
+            owner.InjectFieldContext(secondFieldName,
                 mismatchedFieldType ? types.SystemObjectType : types.SystemStringType,
                 FieldAttributes.Public, owner).Offset = secondOffset;
 
@@ -149,11 +149,13 @@ public class ArmV7FieldAddressPhiTests
     [TestCase(false, false, 36)]
     [TestCase(true, true, 36)]
     [TestCase(true, false, 32)]
+    [TestCase(true, false, 40, "m_RoundNumConfigList")]
     public void KeepsUnverifiedOrIncompatibleFieldAddressPhisAsRawMemory(
-        bool includeSecondField, bool mismatchedFieldType, int secondOffset)
+        bool includeSecondField, bool mismatchedFieldType, int secondOffset,
+        string secondFieldName = "m_DropListConfigListCS")
     {
         var (_, method, _, load, _) = CreateMethod(
-            includeSecondField, mismatchedFieldType, secondOffset);
+            includeSecondField, mismatchedFieldType, secondOffset, secondFieldName);
 
         var changed = MetadataResolver.ResolveArmV7PhiFieldAddressLoads(
             method, method.ControlFlowGraph!.Instructions);
