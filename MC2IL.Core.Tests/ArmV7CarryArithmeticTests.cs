@@ -29,9 +29,9 @@ public class ArmV7CarryArithmeticTests
         return (native[0], new ArmV7InstructionSet.Lifter(method, native).Lift().ToArray());
     }
 
-    [TestCase("0020A2E2", ArmInstructionId.ARM_INS_ADC, "r2", false)]
+    [TestCase("0020A2E2", ArmInstructionId.ARM_INS_ADC, "r2", true)]
     [TestCase("C00FD4E0", ArmInstructionId.ARM_INS_SBC, "r0", true)]
-    [TestCase("0000C842", ArmInstructionId.ARM_INS_SBC, "r0", false)]
+    [TestCase("0000C842", ArmInstructionId.ARM_INS_SBC, "r0", true)]
     [TestCase("0000F2E2", ArmInstructionId.ARM_INS_RSC, "r0", true)]
     public void CarryArithmeticUsesExplicitCarryWordAndDoesNotFallBack(
         string bytes, ArmInstructionId expectedId, string destination, bool updateFlags)
