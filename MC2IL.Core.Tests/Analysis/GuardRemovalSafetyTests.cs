@@ -655,6 +655,8 @@ public class GuardRemovalSafetyTests
             Imm(0x00775150), helperResult, klass, finished);
         var slowLoad = new Instruction(0, OpCode.Move, slowStaticFields,
             new MemoryOperand(klass, null, 0x5C)) { MemoryAccessSize = 4 };
+        var flagBranch = new Instruction(0, OpCode.ConditionalJump, merge, flagIsZero);
+        var finishedBranch = new Instruction(0, OpCode.ConditionalJump, merge, isFinished);
 
         var graph = Build([
             new(0, OpCode.Move, klass, ownerType),
@@ -662,10 +664,10 @@ public class GuardRemovalSafetyTests
             flagLoad,
             new(0, OpCode.And, masked, flag, Imm(2)),
             new(0, OpCode.CheckEqual, flagIsZero, masked, Imm(0)),
-            new(0, OpCode.ConditionalJump, merge, flagIsZero),
+            flagBranch,
             finishedLoad,
             new(0, OpCode.CheckNotEqual, isFinished, finished, Imm(0)),
-            new(0, OpCode.ConditionalJump, merge, isFinished),
+            finishedBranch,
             helperCall,
             slowLoad,
             new(0, OpCode.Jump, merge),
@@ -674,6 +676,8 @@ public class GuardRemovalSafetyTests
         ]);
 
         var mergeBlock = graph.Blocks.Single(block => block.Instructions.Contains(merge));
+        var guardBlock = graph.Blocks.Single(block => block.Instructions.Contains(flagBranch));
+        var slowBlock = graph.Blocks.Single(block => block.Instructions.Contains(slowLoad));
         var phi = new Instruction(0, OpCode.Phi, selectedStaticFields);
         phi.AddOperands(mergeBlock.Predecessors.Select(predecessor =>
             (IOperand)(predecessor.Instructions.Contains(slowLoad) ? slowStaticFields : fastStaticFields)));
@@ -681,6 +685,13 @@ public class GuardRemovalSafetyTests
         var selectedLoad = new Instruction(0, OpCode.Move, selectedValue,
             new MemoryOperand(selectedStaticFields, null, 8)) { MemoryAccessSize = 4 };
         mergeBlock.Instructions.Insert(1, selectedLoad);
+
+        var definitions = graph.Instructions
+            .Where(instruction => instruction.Destination is LocalVariable)
+            .ToDictionary(instruction => (LocalVariable)instruction.Destination, instruction => instruction);
+        Assert.That(MetadataInitGuardRemover.IsEquivalentStaticFieldReload(
+            slowLoad, guardBlock, mergeBlock, new HashSet<Block> { slowBlock }, definitions, klass), Is.True,
+            $"The two static_fields reads should resolve to the same class owner. Preds={string.Join(",", mergeBlock.Predecessors.Select(block => block.ID))}; guard={guardBlock.ID}; slow={slowBlock.ID}; phi={string.Join(" | ", phi.Operands)}");
 
         MetadataInitGuardRemover.RemoveArmV7CctorGuards(
             graph, hasCctorFlagOffset: 0xBF, cctorFinishedOffset: 0x70,
