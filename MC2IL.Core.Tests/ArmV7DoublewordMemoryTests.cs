@@ -44,23 +44,34 @@ public class ArmV7DoublewordMemoryTests
         // 0x1C669D4, 0x819B34 and 0x819B40.
         var code = Lift(bytes);
 
-        Assert.That(code.Select(i => i.OpCode), Is.EqualTo(new[] { OpCode.Move, OpCode.Move }));
-        Assert.That(((Register)code[0].Operands[0]).Name, Is.EqualTo(firstRegister));
-        Assert.That(((Register)code[1].Operands[0]).Name, Is.EqualTo(secondRegister));
+        Assert.That(code.Select(i => i.OpCode), Is.EqualTo(new[]
+        {
+            OpCode.Move,
+            OpCode.Move,
+            OpCode.Move
+        }));
 
-        Assert.That(code[0].Operands[1], Is.TypeOf<MemoryOperand>());
+        // The transfer lifter snapshots the base register before loading either
+        // word, so a destination that aliases the base cannot corrupt the second read.
+        var baseSnapshot = (Register)code[0].Operands[0];
+        Assert.That(baseSnapshot.Name, Does.StartWith("armDoublewordBase"));
+        Assert.That(((Register)code[0].Operands[1]).Name, Is.EqualTo(baseRegister));
+
+        Assert.That(((Register)code[1].Operands[0]).Name, Is.EqualTo(firstRegister));
+        Assert.That(((Register)code[2].Operands[0]).Name, Is.EqualTo(secondRegister));
         Assert.That(code[1].Operands[1], Is.TypeOf<MemoryOperand>());
-        var first = (MemoryOperand)code[0].Operands[1];
-        var second = (MemoryOperand)code[1].Operands[1];
+        Assert.That(code[2].Operands[1], Is.TypeOf<MemoryOperand>());
+        var first = (MemoryOperand)code[1].Operands[1];
+        var second = (MemoryOperand)code[2].Operands[1];
 
-        Assert.That(((Register)first.Base!).Name, Is.EqualTo(baseRegister));
-        Assert.That(((Register)second.Base!).Name, Is.EqualTo(baseRegister));
+        Assert.That(((Register)first.Base!).Name, Is.EqualTo(baseSnapshot.Name));
+        Assert.That(((Register)second.Base!).Name, Is.EqualTo(baseSnapshot.Name));
         Assert.That(first.Addend, Is.EqualTo(addend));
         Assert.That(second.Addend, Is.EqualTo(addend + 4));
-        Assert.That(code[0].MemoryAccessSize, Is.EqualTo(4));
         Assert.That(code[1].MemoryAccessSize, Is.EqualTo(4));
-        Assert.That(code[0].OperandWidth, Is.EqualTo(32));
+        Assert.That(code[2].MemoryAccessSize, Is.EqualTo(4));
         Assert.That(code[1].OperandWidth, Is.EqualTo(32));
+        Assert.That(code[2].OperandWidth, Is.EqualTo(32));
         Assert.That(code.Any(i => i.OpCode == OpCode.NotImplemented), Is.False);
     }
 }
