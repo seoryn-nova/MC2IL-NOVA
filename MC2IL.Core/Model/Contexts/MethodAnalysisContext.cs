@@ -547,6 +547,10 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         if (postSsaIntegerRefinements > 0)
             TraceFfnovaSemantic($"POST_SSA_INTEGER_REFINEMENT count={postSsaIntegerRefinements}");
 
+        var rejectedPostSsaReceivers = MetadataResolver.RevalidatePostSsaInstanceCallReceivers(this);
+        if (rejectedPostSsaReceivers > 0)
+            TraceFfnovaSemantic($"POST_SSA_CALL_RECEIVER_REJECTED count={rejectedPostSsaReceivers}");
+
         Arm64ZeroStoreRecovery.Run(this);
         // Zero-store recovery can finish typing constructor-inlined field initializers.
         TrivialConstructorRecovery.RecoverInlinedFieldConstructors(this);
