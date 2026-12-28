@@ -156,7 +156,7 @@ internal static class UnusedReceiverRecovery
         // as aliases of the incoming receiver.
         return name.Length > 4
             && name.StartsWith("r0_v", System.StringComparison.OrdinalIgnoreCase)
-            && name.AsSpan(4).IndexOfAnyExceptInRange('0', '9') < 0;
+            && name.Skip(4).All(char.IsDigit);
     }
 
     private static bool IgnoresReceiver(MethodAnalysisContext target, NewArmV8InstructionSet arm64)
