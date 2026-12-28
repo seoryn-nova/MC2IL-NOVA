@@ -2447,6 +2447,27 @@ public static class MetadataResolver
                     $"candidates={candidates}; operands=[{rawOperands}]");
             }
 
+            if (method.FullName == "COW.TDMLikeShopConfigDataManager::GetTDMLikeConfigName"
+                && callTarget is Immediate { UnsignedValue: 0x01F1387C })
+            {
+                var operandMethodInfos = string.Join(" || ", instruction.Operands
+                    .Select((operand, index) => (operand, index))
+                    .Where(item => ResolveMethodInfo(item.operand, definitions, []) is not null)
+                    .Select(item =>
+                    {
+                        var resolvedInfo = ResolveMethodInfo(item.operand, definitions, [])!;
+                        var represented = resolvedInfo.RepresentedMethod;
+                        var concreteInfo = represented as ConcreteGenericMethodAnalysisContext;
+                        return $"{item.index}:{item.operand}; runtime={represented.GetType().Name}; " +
+                            $"method={represented.FullNameWithSignature}; methodRef={concreteInfo?.MethodRef}; " +
+                            $"typeArgs=[{(concreteInfo == null ? "<not-concrete>" : string.Join(",", concreteInfo.TypeGenericParameters.Select(type => type.FullName)))}]; " +
+                            $"methodArgs=[{(concreteInfo == null ? "<not-concrete>" : string.Join(",", concreteInfo.MethodGenericParameters.Select(type => type.FullName)))}]";
+                    }));
+                Console.Error.WriteLine(
+                    $"[FFNOVA_GETDATA_METHODINFO] stage=operand-scan; chosen={methodInfo?.RepresentedMethod.FullNameWithSignature ?? "<none>"}; " +
+                    $"resolvedOperands={operandMethodInfos}; allOperands={string.Join(" || ", instruction.Operands.Select((operand, index) => $"{index}:{operand}<{(operand as LocalVariable)?.Type?.GetType().Name ?? operand.GetType().Name}>"))}");
+            }
+
             if (methodInfo is not { RepresentedMethod: { } representedMethod })
                 continue;
 
