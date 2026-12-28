@@ -39,6 +39,42 @@ public class Instruction : IOperand
     // Key: offset from the native SP at the call; value: operand index in this call.
     internal Dictionary<int, int> CapturedStackArgumentOperandIndices { get; } = [];
 
+    // Preserve the call exactly as decoded before a metadata/unique-address resolver
+    // binds it to a managed method. Later type refinement can prove that the receiver
+    // is incompatible with that early binding; in that case restore the native call
+    // instead of emitting a confidently wrong managed instance call.
+    private List<IOperand>? _originalUnresolvedCallOperands;
+    private OpCode? _originalUnresolvedCallOpCode;
+    private Dictionary<int, int>? _originalUnresolvedCapturedStackArguments;
+
+    internal void CaptureOriginalUnresolvedCall()
+    {
+        if (!IsCall || _operands.Count == 0 || _operands[0] is not Immediate
+            || _originalUnresolvedCallOperands != null)
+            return;
+
+        _originalUnresolvedCallOperands = [.. _operands];
+        _originalUnresolvedCallOpCode = OpCode;
+        _originalUnresolvedCapturedStackArguments = new Dictionary<int, int>(CapturedStackArgumentOperandIndices);
+    }
+
+    internal bool RestoreOriginalUnresolvedCall()
+    {
+        if (_originalUnresolvedCallOperands == null || _originalUnresolvedCallOpCode is not { } originalOpCode)
+            return false;
+
+        OpCode = originalOpCode;
+        _operands = [.. _originalUnresolvedCallOperands];
+        CapturedStackArgumentOperandIndices.Clear();
+        if (_originalUnresolvedCapturedStackArguments != null)
+        {
+            foreach (var pair in _originalUnresolvedCapturedStackArguments)
+                CapturedStackArgumentOperandIndices[pair.Key] = pair.Value;
+        }
+        ResetSources();
+        return true;
+    }
+
     // Scalar FMIN has native NaN semantics and can be part of an inlined clamp.
     public bool IsLiftedFloatMin;
 
