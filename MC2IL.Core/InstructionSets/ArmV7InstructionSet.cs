@@ -27,12 +27,14 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
         Convert.FromBase64String("O8aP4mLKjOIM8Lzl");
 
     internal static bool MatchesFreeFire1622SignedDividePltFingerprint(
-        ulong callerMethodPointer, ulong callAddress, float metadataVersion,
-        ReadOnlySpan<byte> pltBytes, uint gotTarget, ReadOnlySpan<byte> helperBody)
+        ulong callerMethodPointer, ulong callSiteAddress, ulong callAddress,
+        float metadataVersion, ReadOnlySpan<byte> pltBytes,
+        uint gotTarget, ReadOnlySpan<byte> helperBody)
     {
-        // This helper is lifted only for the three verified sites inside the
-        // pinned COW.UIModelCustomRoom::InitDefaultCSSettingFromConfig method.
+        // Limit this native helper to the three directly disassembled call sites
+        // inside the pinned Free Fire 1.62.2 method; no address-wide aliasing.
         if (callerMethodPointer != 0x01E24964
+            || callSiteAddress is not (0x01E24BB0 or 0x01E24D80 or 0x01E24F28)
             || callAddress != FreeFire1622SignedDividePltAddress
             || metadataVersion != 24.1f
             || gotTarget != FreeFire1622SignedDivideTarget
@@ -317,6 +319,7 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
         private readonly Dictionary<long, Instruction> _labels = new();
         private readonly List<(Instruction Branch, long Address)> _branches = [];
         private readonly Dictionary<string, uint> _constants = new(StringComparer.Ordinal);
+        private ulong _currentNativeInstructionAddress;
         private readonly bool _thumb = (method.UnderlyingPointer & 1) != 0;
         private static Register Reg(string name) => new(null, name);
         private static readonly Register Zero = Reg("Z"), Negative = Reg("N"), Overflow = Reg("V"), Carry = Reg("C");
@@ -588,6 +591,7 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
 
         private void LiftInstruction(ArmInstruction instruction)
         {
+            _currentNativeInstructionAddress = unchecked((ulong)instruction.Address);
             var ops = instruction.Details.Operands;
             var pc = unchecked((uint)((instruction.Address + (_thumb ? 4 : 8)) & (_thumb ? ~3L : ~0L)));
             var id = instruction.Id;
@@ -2166,8 +2170,8 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
 
             var gotTarget = BinaryPrimitives.ReadUInt32LittleEndian(got);
             if (!MatchesFreeFire1622SignedDividePltFingerprint(
-                    method.UnderlyingPointer, address, method.AppContext.MetadataVersion,
-                    plt, gotTarget, body))
+                    method.UnderlyingPointer, _currentNativeInstructionAddress,
+                    address, method.AppContext.MetadataVersion, plt, gotTarget, body))
                 return false;
 
             // __aeabi_idiv AAPCS32 contract: signed numerator in r0, signed divisor
