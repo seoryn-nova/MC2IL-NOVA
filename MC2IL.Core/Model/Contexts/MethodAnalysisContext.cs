@@ -538,6 +538,15 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // drop dead locals.
         Simplifier.Simplify(this);
 
+        // After phi removal and copy coalescing, ARM register values may have their
+        // final integer operand types even when the earlier SSA fixpoint could not
+        // prove them. Only unique-definition arithmetic with fully typed integral
+        // inputs is eligible; ambiguous post-SSA locals remain untouched.
+        var postSsaIntegerRefinements = LocalVariables.RefineProvenIntegerArithmeticAfterSsa(
+            ControlFlowGraph!.Instructions, this);
+        if (postSsaIntegerRefinements > 0)
+            TraceFfnovaSemantic($"POST_SSA_INTEGER_REFINEMENT count={postSsaIntegerRefinements}");
+
         Arm64ZeroStoreRecovery.Run(this);
         // Zero-store recovery can finish typing constructor-inlined field initializers.
         TrivialConstructorRecovery.RecoverInlinedFieldConstructors(this);
