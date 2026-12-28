@@ -573,4 +573,57 @@ public class GuardRemovalSafetyTests
             voidCall, klass, definitions), Is.True);
     }
 
+    [TestCase(true, true)]
+    [TestCase(false, false)]
+    public void FingerprintedR0OnlyClassInitMayConsumeItsOwnFinishedFlagRead(
+        bool helperFingerprintVerified, bool removeGuard)
+    {
+        var klass = Local("class");
+        var flag = Local("hasCctor");
+        var masked = Local("masked");
+        var flagIsZero = Local("flagIsZero");
+        var finished = Local("cctorFinished");
+        var isFinished = Local("isFinished");
+        var helperResult = Local("classInitResult");
+        var staticFields = Local("staticFields");
+        var merge = new Instruction(0, OpCode.Nop);
+
+        var flagLoad = new Instruction(0, OpCode.Move, flag,
+            new MemoryOperand(klass, null, 0xBF)) { MemoryAccessSize = 1 };
+        var finishedLoad = new Instruction(0, OpCode.Move, finished,
+            new MemoryOperand(klass, null, 0x70)) { MemoryAccessSize = 4 };
+        var helperCall = new Instruction(0, OpCode.Call,
+            Imm(0x00775150), helperResult, klass,
+            Str("non-argument-r1-scratch"), finished);
+        var postGuardStaticFieldRead = new Instruction(0, OpCode.Move, staticFields,
+            new MemoryOperand(klass, null, 0x5C)) { MemoryAccessSize = 4 };
+
+        var graph = Build([
+            new(0, OpCode.Move, klass, new MemoryOperand(null, null, 0x5000)),
+            flagLoad,
+            new(0, OpCode.And, masked, flag, Imm(2)),
+            new(0, OpCode.CheckEqual, flagIsZero, masked, Imm(0)),
+            new(0, OpCode.ConditionalJump, merge, flagIsZero),
+            finishedLoad,
+            new(0, OpCode.CheckNotEqual, isFinished, finished, Imm(0)),
+            new(0, OpCode.ConditionalJump, merge, isFinished),
+            helperCall,
+            new(0, OpCode.Jump, merge),
+            merge,
+            postGuardStaticFieldRead,
+            new(0, OpCode.Return, staticFields),
+        ]);
+
+        MetadataInitGuardRemover.RemoveArmV7CctorGuards(
+            graph, hasCctorFlagOffset: 0xBF, cctorFinishedOffset: 0x70,
+            classInitHelperFingerprintVerified: helperFingerprintVerified);
+
+        Assert.That(graph.Instructions.Contains(helperCall), Is.EqualTo(!removeGuard));
+        Assert.That(graph.Instructions.Contains(finishedLoad), Is.EqualTo(!removeGuard));
+        Assert.That(graph.Instructions.Any(i => i.OpCode == OpCode.ConditionalJump), Is.EqualTo(!removeGuard));
+        Assert.That(graph.Instructions.Contains(flagLoad), Is.EqualTo(!removeGuard));
+        Assert.That(graph.Instructions.Contains(postGuardStaticFieldRead), Is.True,
+            "The class pointer is still required to access static_fields after the guard.");
+    }
+
 }
