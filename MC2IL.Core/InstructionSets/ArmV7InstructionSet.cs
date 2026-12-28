@@ -1528,8 +1528,9 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
             Register? postIndexOffset = null;
             if (postIndexedRegister)
             {
-                postIndexOffset = Reg("armDoublewordWritebackOffset" + _result.Count);
-                Move(postIndexOffset, Reg(operands[3].Register.Name));
+                var offsetSnapshot = Reg("armDoublewordWritebackOffset" + _result.Count);
+                Move(offsetSnapshot, Reg(operands[3].Register.Name));
+                postIndexOffset = offsetSnapshot;
             }
 
             Register? baseRegister = null;
@@ -1719,8 +1720,9 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
             {
                 var offsetValue = readOperand(2);
                 if (offsetValue == null) return false;
-                postIndexOffset = Reg("armMemoryWritebackOffset" + _result.Count);
-                Move(postIndexOffset, offsetValue);
+                var offsetSnapshot = Reg("armMemoryWritebackOffset" + _result.Count);
+                Move(offsetSnapshot, offsetValue);
+                postIndexOffset = offsetSnapshot;
             }
             if (writeback && baseName == "sp" && !post)
             {
