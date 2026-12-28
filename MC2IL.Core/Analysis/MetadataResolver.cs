@@ -2121,6 +2121,32 @@ public static class MetadataResolver
                 var receiverOperand = receiverIndex < instruction.Operands.Count
                     ? instruction.Operands[receiverIndex]
                     : null;
+                var baseDefinition = concrete?.BaseMethodContext.Definition;
+                var rawDefinitionReturn = baseDefinition?.RawReturnType;
+                var rawDefinitionParameters = baseDefinition?.InternalParameterTypes ?? [];
+                var rawGenericClassArguments = concrete?.MethodRef?.TypeGenericParams ?? [];
+                var rawGenericMethodArguments = concrete?.MethodRef?.MethodGenericParams ?? [];
+
+                static string DescribeFfnovaRawType(LibMC2IL.BinaryStructures.Il2CppType? rawType)
+                    => rawType == null ? "<null>"
+                    : $"{rawType}; kind={rawType.Type}; originalBits=0x{rawType.OriginalBits:X8}; "
+                      + $"decodedBits=0x{rawType.Bits:X8}; datapoint=0x{rawType.Datapoint:X}; "
+                      + $"union=0x{rawType.Data.Dummy:X}; xorBits=0x{(rawType.Bits ^ (uint)LibMC2IL.BinaryStructures.Il2CppRegistrationIndexObfuscation.XorKey):X8}";
+
+                var rawParameterTypes = string.Join(" || ",
+                    rawDefinitionParameters.Select((rawType, index) => $"{index}:{DescribeFfnovaRawType(rawType)}"));
+                var rawClassArguments = string.Join(" || ", rawGenericClassArguments.Select(DescribeFfnovaRawType));
+                var rawMethodArguments = string.Join(" || ", rawGenericMethodArguments.Select(DescribeFfnovaRawType));
+                var genericDefinitions = concrete?.BaseMethodContext.GenericParameters.Count > 0
+                    ? string.Join(", ", concrete.BaseMethodContext.GenericParameters.Select(parameter =>
+                        $"{parameter.Name}[kind={parameter.Type},index={parameter.Index}]"))
+                    : "<none>";
+                var receiverDefinition = receiverOperand is LocalVariable receiverLocal
+                    ? definitions.TryGetValue(receiverLocal, out var receiverProducer)
+                        ? $"{receiverProducer.OpCode}:{string.Join(" | ", receiverProducer.Operands)}"
+                        : "<no unique local definition>"
+                    : "<not-local>";
+
                 TraceFfnovaFieldResolution(method,
                     $"METHODINFO_CALL index={instruction.Index}; target={callTarget}; method={representedMethod.FullNameWithSignature}; "
                     + $"base={(concrete?.BaseMethodContext.FullNameWithSignature ?? "<none>")}; "
@@ -2129,6 +2155,11 @@ public static class MetadataResolver
                     + $"methodRef={(concrete?.MethodRef?.ToString() ?? "<none>")}; hiddenIndex={hiddenParamIndex}; "
                     + $"hiddenMethod={hiddenMethod.FullNameWithSignature}; receiver={receiverOperand}; "
                     + $"receiverType={(receiverOperand as LocalVariable)?.Type?.FullName ?? "<non-local-or-unknown>"}; "
+                    + $"receiverDefinition={receiverDefinition}; baseDefinitionToken=0x{baseDefinition?.token:X8}; "
+                    + $"baseMethodIndex={baseDefinition?.methodIndex}; declaringTypeIndex={baseDefinition?.declaringTypeIdx.Value}; "
+                    + $"returnTypeIndex={baseDefinition?.returnTypeIdx.Value}; rawReturn={DescribeFfnovaRawType(rawDefinitionReturn)}; "
+                    + $"parameterStart={baseDefinition?.parameterStart.Value}; rawParameters=[{rawParameterTypes}]; "
+                    + $"genericDefinitions=[{genericDefinitions}]; rawClassArgs=[{rawClassArguments}]; rawMethodArgs=[{rawMethodArguments}]; "
                     + $"operands=[{rawOperands}]");
             }
 
