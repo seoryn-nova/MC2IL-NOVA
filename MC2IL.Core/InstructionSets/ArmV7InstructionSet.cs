@@ -748,6 +748,25 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
                         return;
                     }
                     break;
+                case ArmInstructionId.ARM_INS_VABS:
+                    if (Dest() is { } absolute && Read(1) is { } absoluteInput)
+                    {
+                        // VABS clears only the IEEE-754 sign bit. Reinterpret the
+                        // scalar as an integer, mask the sign bit, then reinterpret
+                        // it back. This preserves NaN payloads and signed-zero behavior.
+                        var wide = absolute.Name.StartsWith("d", StringComparison.Ordinal);
+                        var bits = Reg("armVAbsBits" + _result.Count);
+                        var masked = Reg("armVAbsMasked" + _result.Count);
+                        Add(OpCode.Convert, bits, absoluteInput, new NumericConversion(
+                            wide ? NumericConversionKind.Float64ReinterpretI64 : NumericConversionKind.Float32ReinterpretI32));
+                        var mask = wide ? long.MaxValue : 0x7FFFFFFF;
+                        var maskInstruction = Add(OpCode.And, masked, bits, new Immediate(mask));
+                        maskInstruction.OperandWidth = wide ? 64 : 32;
+                        Add(OpCode.Convert, absolute, masked, new NumericConversion(
+                            wide ? NumericConversionKind.I64ReinterpretFloat64 : NumericConversionKind.I32ReinterpretFloat32));
+                        return;
+                    }
+                    break;
                 case ArmInstructionId.ARM_INS_VNEG:
                     if (Dest() is { } negated && Read(1) is { } fp)
                     {
