@@ -40,6 +40,47 @@ internal static class UnusedReceiverRecovery
                     $"sameOrAssignable={type.IsAssignableTo(probeTarget.DeclaringType!) || MetadataResolver.IsSameType(type, probeTarget.DeclaringType!)}");
             }
 
+            // Free Fire 1.62.2 GetShopConfigRes tail-calls GetTDMLikeConfigName
+            // with GameServerMapID in native R0. The callee's first PC-relative LDR
+            // overwrites R0 before any read, so the managed receiver must be the
+            // enclosing manager's real 'this'. Keep NullCheckReceiver set: its
+            // emitted null check now applies to the corrected receiver, not the
+            // integer map ID that occupied R0 in the native ABI.
+            if (armV7 != null && method.Name == "GetShopConfigRes"
+                && call.IsCall
+                && call.Operands[0] is MethodAnalysisContext
+                {
+                    IsStatic: false,
+                    IsVirtual: false,
+                    DeclaringType: { IsValueType: false, FullName: "COW.TDMLikeShopConfigDataManager" },
+                    Name: "GetTDMLikeConfigName"
+                } armV7Target
+                && type.IsAssignableTo(armV7Target.DeclaringType!)
+                    || armV7 != null && method.Name == "GetShopConfigRes"
+                    && call.IsCall
+                    && call.Operands[0] is MethodAnalysisContext
+                    {
+                        IsStatic: false,
+                        IsVirtual: false,
+                        DeclaringType: { IsValueType: false, FullName: "COW.TDMLikeShopConfigDataManager" },
+                        Name: "GetTDMLikeConfigName"
+                    } armV7TargetSameType
+                    && MetadataResolver.IsSameType(type, armV7TargetSameType.DeclaringType!))
+            {
+                var target = (MethodAnalysisContext)call.Operands[0];
+                var receiverIndex = call.OpCode == OpCode.CallVoid ? 1 : 2;
+                if (call.Operands.Count > receiverIndex
+                    && call.Operands[receiverIndex] is LocalVariable { Type.FullName:
+                        "System.Boolean" or "System.Byte" or "System.SByte" or "System.Int16" or "System.UInt16"
+                        or "System.Int32" or "System.UInt32" or "System.Int64" or "System.UInt64" }
+                    && IgnoresArmV7Receiver(target, armV7))
+                {
+                    call.SetOperand(receiverIndex, self);
+                    // Deliberately retain call.NullCheckReceiver; it now checks 'this'.
+                    continue;
+                }
+            }
+
             if (!call.IsCall || call.NullCheckReceiver || call.Operands[0] is not MethodAnalysisContext
                 { IsStatic: false, IsVirtual: false, DeclaringType: { IsValueType: false } owner } target
                 || target.Name is ".ctor" or ".cctor"
@@ -66,18 +107,7 @@ internal static class UnusedReceiverRecovery
                 if (unused)
                     call.SetOperand(receiverIndex, self);
             }
-            else if (armV7 != null
-                && method.Name == "GetShopConfigRes"
-                && target.DeclaringType?.FullName == "COW.TDMLikeShopConfigDataManager"
-                && target.Name == "GetTDMLikeConfigName"
-                && IgnoresArmV7Receiver(target, armV7))
-            {
-                // Unity 2018.4 Free Fire 1.62.2 tail-calls this instance method with
-                // GameServerMapID in R0. The native callee overwrites R0 before reading
-                // it and obtains all meaningful inputs from R1/R2. On the managed side
-                // use the enclosing manager's real this as the ignored receiver.
-                call.SetOperand(receiverIndex, self);
-            }
+
         }
     }
 
