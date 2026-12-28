@@ -1628,7 +1628,7 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
                 && baseName is not (null or "" or "invalid" or "sp")
                 && indexName is not (null or "" or "invalid")
                 && !ops[1].IsSubtracted
-                && memory.Scale is 1 or 2 or 4 or 8
+                && memory.LeftShit is >= 0 and <= 31
                 && (GetArmRegisterIndex(baseName) != GetArmRegisterIndex(reg.Name));
             if (writeback && (baseName == null
                 || indexName is not (null or "" or "invalid") && !indexedPreWriteback
@@ -1699,9 +1699,7 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
                     // after the memory access. The real 1.62.2 LDRH sample uses
                     // LDRH r2, [r5, r1]!, with distinct base/destination registers.
                     IOperand offset = Reg(indexName!);
-                    var shift = memory.Scale switch { 1 => 0, 2 => 1, 4 => 2, 8 => 3, _ => -1 };
-                    if (shift < 0)
-                        return false;
+                    var shift = memory.LeftShit;
                     if (shift != 0)
                     {
                         var scaledOffset = Reg("armLdrhWritebackOffset" + _result.Count);
