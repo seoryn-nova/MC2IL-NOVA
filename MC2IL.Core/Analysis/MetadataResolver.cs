@@ -3370,7 +3370,20 @@ public static class MetadataResolver
 
             var representedMethod = candidate.RepresentedMethod;
             if (!IsMethodInfoCompatibleWithCallResult(call, representedMethod))
+            {
+                if (caller.FullName == "COW.RoomCreateRuleDataManager::LoadRoomCreateCSShop")
+                {
+                    var actualReturn = call.Operands.Count > 1
+                        ? (call.Operands[1] as LocalVariable)?.Type?.FullName ?? "<unknown>"
+                        : "<missing>";
+                    Console.Error.WriteLine(
+                        $"[FFNOVA_METHODINFO_REJECTED_RETURN] caller={caller.FullName}; call={call}; " +
+                        $"operandIndex={i}; candidate={representedMethod.FullNameWithSignature}; " +
+                        $"candidateReturn={representedMethod.ReturnType?.FullName ?? "<void>"}; " +
+                        $"actualReturn={actualReturn}");
+                }
                 continue;
+            }
 
             var hiddenIndex = -1;
             var returnsViaHiddenBuffer =
