@@ -3022,6 +3022,45 @@ public static class MetadataResolver
         return rejected;
     }
 
+    /// <summary>
+    /// Revalidate value-returning calls after SSA/copy coalescing has finalized the
+    /// destination type. An early MethodInfo candidate may be accepted while the
+    /// destination is still untyped; if a later pass proves a conflicting result type,
+    /// restore the exact native call instead of emitting the candidate's signature.
+    /// </summary>
+    internal static int RevalidatePostSsaCallReturnTypes(MethodAnalysisContext method)
+        => RevalidatePostSsaCallReturnTypes(method, method.ControlFlowGraph!.Instructions);
+
+    internal static int RevalidatePostSsaCallReturnTypes(
+        MethodAnalysisContext method, List<Instruction> instructions)
+    {
+        var rejected = 0;
+        foreach (var instruction in instructions)
+        {
+            if (instruction.OpCode != OpCode.Call
+                || instruction.Operands.FirstOrDefault() is not MethodAnalysisContext targetMethod
+                || instruction.Operands.Count <= 1
+                || instruction.Operands[1] is not LocalVariable { Type: { } actualReturnType }
+                || targetMethod.IsVoid
+                || targetMethod.AppContext.InstructionSet.CallingConventionResolver?
+                    .ReturnsViaHiddenBuffer(targetMethod) == true
+                || IsSameType(actualReturnType, targetMethod.ReturnType))
+                continue;
+
+            var originalTarget = instruction.OriginalUnresolvedCallTarget;
+            var restored = instruction.RestoreOriginalUnresolvedCall();
+            method.AddWarning(
+                $"POST_SSA_CALL_RETURN_REJECTED Target={originalTarget ?? (IOperand)targetMethod}; "
+                + $"Method={targetMethod.FullNameWithSignature}; "
+                + $"ActualResult={actualReturnType.FullName}; "
+                + $"ExpectedResult={targetMethod.ReturnType?.FullName ?? \"<void>\"}; "
+                + $"RestoredNativeCall={restored}.");
+            rejected++;
+        }
+
+        return rejected;
+    }
+
     private static bool IsReceiverTypeCompatible(TypeAnalysisContext actualType, TypeAnalysisContext expectedType)
     {
         if (actualType is ByRefTypeAnalysisContext byReference)
