@@ -18,6 +18,22 @@ public static class LocalVariables
     internal const long StaticFieldsOffset64 = 0xB8;
     private const long StaticFieldsOffset32 = 0x5C;
 
+    internal static LocalVariable EnsureThisParameterLocal(
+        List<LocalVariable> locals, Register thisOperand)
+    {
+        var thisLocal = locals.FirstOrDefault(local =>
+            local.Register.Number == thisOperand.Number && local.Register.Version == -1);
+        if (thisLocal == null)
+        {
+            thisLocal = new LocalVariable("this", thisOperand.Copy());
+            locals.Add(thisLocal);
+        }
+
+        thisLocal.Name = "this";
+        thisLocal.IsThis = true;
+        return thisLocal;
+    }
+
     public static void CreateAll(MethodAnalysisContext method)
     {
         var cfg = method.ControlFlowGraph!;
@@ -103,17 +119,13 @@ public static class LocalVariables
             // analysis alive and make the missing receiver explicit in its audit warnings.
             if (method.ParameterOperands[0] is Register thisOperand)
             {
-                var thisLocal = method.Locals.FirstOrDefault(l => l.Register.Number == thisOperand.Number && l.Register.Version == -1);
-
-                if (thisLocal != null)
-                {
-                    thisLocal.Name = "this";
-                    thisLocal.IsThis = true;
-                    paramLocals.Add(thisLocal);
-                }
-                // An unused receiver has no register/local in the lifted body.
-                // Optimized native methods may legitimately omit every read of the
-                // receiver, so do not report a missing local as semantic failure.
+                // Optimized native methods may never read their incoming instance
+                // receiver. In that case the architectural register is absent from
+                // the lifted body and SSA has no local for it. Still materialize the
+                // managed implicit 'this' parameter: later recovered calls may need
+                // to pass the real receiver even when the native ABI path ignored it.
+                var thisLocal = EnsureThisParameterLocal(method.Locals, thisOperand);
+                paramLocals.Add(thisLocal);
             }
             else
             {
