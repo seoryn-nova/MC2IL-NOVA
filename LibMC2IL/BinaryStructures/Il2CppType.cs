@@ -52,6 +52,84 @@ public class Il2CppType : ReadableClass
         return true;
     }
 
+    private bool TryDecodeObservedFfnovaBattleFlagSignatureType(out uint decodedBits)
+    {
+        decodedBits = Bits;
+        if (!IsFfnovaArmV7Metadata241)
+            return false;
+
+        var candidateBits = Bits ^ (uint)Il2CppRegistrationIndexObfuscation.XorKey;
+        var candidateType = (Il2CppTypeEnum)((candidateBits >> 16) & 0xFF);
+
+        // The real Free Fire 1.62.2 CSSharedItemDataManager::FindBattleFlagConfigDataByID
+        // MethodRef is Dictionary<uint, UIWrapContentExtend>. The raw base TryGetValue
+        // signature was observed as UIntPtr[](Single, ref Single), while its actual
+        // metadata indices prove bool(TKey, out TValue). These are the exact four
+        // ARMv7 / metadata 24.1 bitfield+datapoint pairs from that real method:
+        //   SZARRAY -> BOOLEAN
+        //   R4      -> VAR #0 / VAR #1 (Dictionary<,> type parameters)
+        //   R8      -> CLASS GCommon.UIWrapContentExtend
+        // This is deliberately not a general XOR rule: the binary contains many
+        // legitimate valid-to-valid enum tags which must remain untouched.
+        if (Datapoint == 0x1F1F1F3EUL && Bits == 0x1F1D1F1Fu)
+        {
+            if (candidateType != Il2CppTypeEnum.IL2CPP_TYPE_BOOLEAN
+                || (candidateBits & 0xFFFF) != 0
+                || ((candidateBits >> 24) & 0x3F) != 0)
+                return false;
+
+            decodedBits = candidateBits;
+            return true;
+        }
+
+        var isDictionaryTypeParameter =
+            (Datapoint == 0x1F1F1F41UL && Bits == 0x1F0C1F1Fu)
+            || (Datapoint == 0x1F1F1F40UL && Bits == 0x5F0C1F1Du);
+        if (isDictionaryTypeParameter)
+        {
+            var genericParameterIndex = unchecked((int)(Datapoint ^ (uint)Il2CppRegistrationIndexObfuscation.XorKey));
+            if (candidateType != Il2CppTypeEnum.IL2CPP_TYPE_VAR
+                || (candidateBits & 0xFFFF) is not (0x0000 or 0x0002)
+                || ((candidateBits >> 24) & 0x3F) != 0
+                || genericParameterIndex < 0
+                || genericParameterIndex >= OwningContext.Metadata.GenericParameterCount)
+                return false;
+
+            var parameter = OwningContext.Metadata.GetGenericParameterFromIndex(
+                Il2CppVariableWidthIndex<Il2CppGenericParameter>.MakeTemporaryForFixedWidthUsage(genericParameterIndex));
+            var owner = parameter.Owner;
+            var expectedOwnerIndex = Datapoint == 0x1F1F1F41UL ? 0 : 1;
+            if (parameter.Type != Il2CppTypeEnum.IL2CPP_TYPE_VAR
+                || owner.isGenericMethod
+                || owner.genericParameterCount != 2
+                || parameter.genericParameterIndexInOwner != expectedOwnerIndex
+                || owner.TypeOwner?.FullName != "System.Collections.Generic.Dictionary\\u00602")
+                return false;
+
+            decodedBits = candidateBits;
+            return true;
+        }
+
+        if (Datapoint == 0x1F1F135DUL && Bits == 0x1F0D1F1Fu)
+        {
+            var typeDefinitionIndex = unchecked((int)(Datapoint ^ (uint)Il2CppRegistrationIndexObfuscation.XorKey));
+            if (candidateType != Il2CppTypeEnum.IL2CPP_TYPE_CLASS
+                || (candidateBits & 0xFFFF) != 0
+                || ((candidateBits >> 24) & 0x3F) != 0
+                || typeDefinitionIndex < 0
+                || typeDefinitionIndex >= OwningContext.Metadata.TypeDefinitionCount
+                || OwningContext.Metadata.GetTypeDefinitionFromIndex(
+                    Il2CppVariableWidthIndex<Il2CppTypeDefinition>.MakeTemporaryForFixedWidthUsage(typeDefinitionIndex)).FullName
+                    != "GCommon.UIWrapContentExtend")
+                return false;
+
+            decodedBits = candidateBits;
+            return true;
+        }
+
+        return false;
+    }
+
     private void InitUnionAndFlags()
     {
         // FFNOVA 1.62.2 has a guarded XOR transform on some IL2CPP type
@@ -62,6 +140,10 @@ public class Il2CppType : ReadableClass
             if (TryDecodeObservedFfnovaU4Alias(Datapoint, Bits, out var observedDecodedBits))
             {
                 Bits = observedDecodedBits;
+            }
+            else if (TryDecodeObservedFfnovaBattleFlagSignatureType(out var battleFlagDecodedBits))
+            {
+                Bits = battleFlagDecodedBits;
             }
             else
             {
