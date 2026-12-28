@@ -1275,12 +1275,16 @@ public static class MetadataInitGuardRemover
         bool allowMetadataInitWithoutStore, long? metadataFlagAddress, Func<Block, int, IOperand, bool>? isInitializedFlagValue,
         out HashSet<Block> region, bool allowStaticFieldReloads = false,
         Func<Instruction, bool>? additionalClassInitCall = null,
-        Func<Instruction, bool>? additionalRuntimeMemoryLoad = null)
+        Func<Instruction, bool>? additionalRuntimeMemoryLoad = null,
+        Action<string>? diagnostic = null)
     {
         region = [];
 
         if (initEntry == merge || initEntry == guard || merge == cfg.EntryBlock || merge == cfg.ExitBlock)
+        {
+            diagnostic?.Invoke($"Invalid region endpoints: initEntry={initEntry.ID}, guard={guard.ID}, merge={merge.ID}, entry={cfg.EntryBlock.ID}, exit={cfg.ExitBlock.ID}.");
             return false;
+        }
 
         var sawMetadataInit = false;
         var sawClassInit = false;
@@ -1302,35 +1306,59 @@ public static class MetadataInitGuardRemover
 
             // The region must not run into the method boundary or loop back through the guard.
             if (block == cfg.EntryBlock || block == cfg.ExitBlock || block == guard)
+            {
+                diagnostic?.Invoke($"Initializer region reached a forbidden boundary block {block.ID}.");
                 return false;
+            }
 
             if (!region.Add(block))
                 continue;
 
             if (!ClassifyBlock(block, metadataFlagAddress, isInitializedFlagValue,
                     ref sawMetadataInit, ref sawClassInit, ref sawFlagStore, additionalClassInitCall))
+            {
+                diagnostic?.Invoke($"Initializer region block {block.ID} contains an unclassified instruction: {string.Join(" | ", block.Instructions.Where(instruction => !IsSideEffectFree(instruction) && !IsClassInitCall(instruction) && additionalClassInitCall?.Invoke(instruction) != true && !IsMetadataInitCall(instruction)).Select(instruction => instruction.ToString()))}.");
                 return false;
+            }
 
             foreach (var successor in block.Successors)
                 queue.Enqueue(successor);
         }
 
         if (!reconverges || !(sawClassInit || sawMetadataInit && (sawFlagStore || allowMetadataInitWithoutStore)))
+        {
+            diagnostic?.Invoke($"Initializer region did not prove reconvergence/init effect: reconverges={reconverges}, classInit={sawClassInit}, metadataInit={sawMetadataInit}, flagStore={sawFlagStore}.");
             return false;
+        }
 
         var collected = region;
         foreach (var block in collected)
         {
             if (block.Predecessors.Any(predecessor => predecessor != guard && !collected.Contains(predecessor)))
+            {
+                diagnostic?.Invoke($"Initializer block {block.ID} has an external predecessor: {string.Join(",", block.Predecessors.Where(predecessor => predecessor != guard && !collected.Contains(predecessor)).Select(predecessor => predecessor.ID))}.");
                 return false;
+            }
             if (block.Successors.Any(successor => successor != merge && !collected.Contains(successor)))
+            {
+                diagnostic?.Invoke($"Initializer block {block.ID} has an external successor: {string.Join(",", block.Successors.Where(successor => successor != merge && !collected.Contains(successor)).Select(successor => successor.ID))}.");
                 return false;
+            }
         }
 
-        return HasOnlyRuntimeMemoryReads(cfg, region, guard, merge,
-                allowStaticFieldReloads && metadataFlagAddress.HasValue && sawMetadataInit && sawFlagStore && !sawClassInit,
-                additionalRuntimeMemoryLoad)
-            && !HasEscapingValues(cfg, region, merge);
+        var memoryReadsAllowed = HasOnlyRuntimeMemoryReads(cfg, region, guard, merge,
+            allowStaticFieldReloads && metadataFlagAddress.HasValue && sawMetadataInit && sawFlagStore && !sawClassInit,
+            additionalRuntimeMemoryLoad);
+        if (!memoryReadsAllowed)
+        {
+            diagnostic?.Invoke($"Initializer region contains an unverified dynamic memory read: {string.Join(" | ", region.SelectMany(block => block.Instructions).Where(instruction => instruction is { OpCode: OpCode.Move, Operands: [LocalVariable, MemoryOperand { IsConstant: false }] } && additionalRuntimeMemoryLoad?.Invoke(instruction) != true).Select(instruction => instruction.ToString()))}.");
+            return false;
+        }
+
+        var hasEscapes = HasEscapingValues(cfg, region, merge);
+        if (hasEscapes)
+            diagnostic?.Invoke($"Initializer region has escaping values defined in blocks {string.Join(",", region.Select(block => block.ID))}.");
+        return !hasEscapes;
     }
 
     private static bool HasOnlyRuntimeMemoryReads(ISILControlFlowGraph cfg, HashSet<Block> region,
