@@ -1012,6 +1012,64 @@ public static class LocalVariables
         return SetTypeIfUnknown(destination, resultType);
     }
 
+    /// <summary>
+    /// Re-checks arithmetic after SSA destruction and copy coalescing. Some ARM register
+    /// values acquire their final operand types only when phi-edge copies are removed.
+    /// Refine a stale reference destination only when this instruction is its sole
+    /// remaining definition and every non-constant input is already proven integral.
+    /// </summary>
+    internal static int RefineProvenIntegerArithmeticAfterSsa(
+        List<Instruction> instructions, MethodAnalysisContext method)
+    {
+        var definitionCounts = new Dictionary<LocalVariable, int>();
+        foreach (var instruction in instructions)
+        {
+            if (instruction.Destination is not LocalVariable destination)
+                continue;
+
+            definitionCounts[destination] = definitionCounts.TryGetValue(destination, out var count)
+                ? count + 1
+                : 1;
+        }
+
+        var eligible = instructions.Where(instruction =>
+            instruction.OpCode is OpCode.Add or OpCode.Subtract or OpCode.Multiply
+            && instruction.OperandWidth == 32
+            && instruction.Operands.Count == 3
+            && instruction.Destination is LocalVariable
+            {
+                Type: { } priorType
+            } destination
+            && IsRefinableStaleArithmeticReference(priorType)
+            && definitionCounts.TryGetValue(destination, out var count)
+            && count == 1
+            && instruction.Operands.Skip(1).All(operand =>
+                operand is Immediate || IntegerResultType(operand, method) != null))
+            .ToArray();
+
+        var refined = new HashSet<Instruction>();
+        bool changed;
+        var passes = 0;
+        do
+        {
+            changed = false;
+            foreach (var instruction in eligible)
+            {
+                if (refined.Contains(instruction))
+                    continue;
+
+                if (!PropagateIntegerArithmetic(instruction, method))
+                    continue;
+
+                refined.Add(instruction);
+                changed = true;
+            }
+        }
+        while (changed && ++passes <= eligible.Length);
+
+        return refined.Count;
+    }
+
     private static bool IsRefinableStaleArithmeticReference(TypeAnalysisContext type) =>
         !type.IsValueType
         && type is not (ByRefTypeAnalysisContext or PointerTypeAnalysisContext
