@@ -1036,10 +1036,8 @@ public static class MetadataInitGuardRemover
         // metadata handle, the byte read is dead too. Discard it only when its loaded
         // value is used exclusively by the guard block; arbitrary shared byte reads
         // must remain observable.
-        if (metadataFlagAddress.HasValue && flagLoad?.Destination is LocalVariable metadataFlagValue
-            && cfg.Instructions.Where(instruction => instruction != flagLoad
-                && instruction.Operands.Any(operand => ReferenceEquals(operand, metadataFlagValue)))
-                .All(instruction => cfg.FindBlockByInstruction(instruction) == guard))
+        if (metadataFlagAddress.HasValue && flagLoad != null
+            && IsConsumedOnlyByGuardCondition(cfg, guard, condition, flagLoad, definitions))
             discardedGuardLoads.Add(flagLoad);
 
         // These reads can be discarded only for the class pointer consumed by the recognized
@@ -1061,6 +1059,46 @@ public static class MetadataInitGuardRemover
         }
 
         return true;
+    }
+
+    private static bool IsConsumedOnlyByGuardCondition(
+        ISILControlFlowGraph cfg, Block guard, IOperand condition, Instruction flagLoad,
+        IReadOnlyDictionary<LocalVariable, Instruction> definitions)
+    {
+        if (flagLoad.Destination is not LocalVariable flagValue)
+            return false;
+
+        var conditionChain = new HashSet<Instruction>();
+        var pending = new Stack<IOperand>();
+        var visited = new HashSet<LocalVariable>();
+        pending.Push(condition);
+
+        while (pending.Count > 0)
+        {
+            var operand = pending.Pop();
+            if (operand is not LocalVariable local || !visited.Add(local)
+                || !definitions.TryGetValue(local, out var definition))
+                continue;
+
+            if (!IsSideEffectFree(definition))
+                return false;
+
+            conditionChain.Add(definition);
+            foreach (var input in definition.Operands.Skip(1))
+                if (input is LocalVariable)
+                    pending.Push(input);
+        }
+
+        if (!conditionChain.Contains(flagLoad))
+            return false;
+
+        // No other instruction may consume the flag value. This protects any
+        // independent read of the same byte outside the recognized init guard.
+        return cfg.Instructions
+            .Where(instruction => instruction != flagLoad
+                && instruction.Operands.Skip(1)
+                    .Any(operand => ReferenceEquals(operand, flagValue)))
+            .All(conditionChain.Contains);
     }
 
     private static Instruction? FindFlagLoad(IOperand condition,
