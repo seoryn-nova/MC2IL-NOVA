@@ -103,7 +103,7 @@ public class Il2CppType : ReadableClass
                 || owner.isGenericMethod
                 || owner.genericParameterCount != 2
                 || parameter.genericParameterIndexInOwner != expectedOwnerIndex
-                || owner.TypeOwner?.FullName != "System.Collections.Generic.Dictionary\\u00602")
+                || owner.TypeOwner?.FullName != ("System.Collections.Generic.Dictionary" + ((char)0x60) + "2"))
                 return false;
 
             decodedBits = candidateBits;
