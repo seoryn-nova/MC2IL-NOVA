@@ -26,7 +26,7 @@ public class ArmV7CarryArithmeticTests
         var native = disassembler.Iterate(bytes, 0x1000).ToList();
 
         Assert.That(native, Has.Count.GreaterThan(0));
-        return (native[0], new ArmV7InstructionSet.Lifter(method, native).Lift().ToArray());
+        return (native, new ArmV7InstructionSet.Lifter(method, native).Lift().ToArray());
     }
 
     [TestCase("0020A2E2", ArmInstructionId.ARM_INS_ADC, "r2", true, "")]
