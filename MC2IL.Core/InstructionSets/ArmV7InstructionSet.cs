@@ -1677,37 +1677,38 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
                     // the shifter carry-out overwrites it for an S-form instruction.
                     var low = Reg("armRrxLow" + _result.Count);
                     var high = Reg("armRrxHigh" + _result.Count);
-                    var shifted = Reg("armRrxResult" + _result.Count);
+                    var rrxResult = Reg("armRrxResult" + _result.Count);
                     Integer(OpCode.ShiftRightUnsigned, low, value, new Immediate(1));
                     Integer(OpCode.ShiftLeft, high, Carry, new Immediate(31));
-                    Integer(OpCode.Or, shifted, low, high);
+                    Integer(OpCode.Or, rrxResult, low, high);
                     if (updateCarryFlags)
                         Integer(OpCode.And, Carry, value, new Immediate(1));
-                    return shifted;
+                    return rrxResult;
                 }
 
                 if (operation is ArmShiftOperation.ARM_SFT_ROR or ArmShiftOperation.ARM_SFT_ROR_REG)
                 {
-                    IOperand shiftAmount;
+                    IOperand rotateAmountOperand;
                     var registerShift = operation == ArmShiftOperation.ARM_SFT_ROR_REG;
                     Register? lowEightBits = null;
                     if (registerShift)
                     {
                         if (operand.ShiftRegister == null)
                             return null;
-                        shiftAmount = Reg(operand.ShiftRegister.Name);
-                        lowEightBits = Reg("armRorAmount8" + _result.Count);
-                        Integer(OpCode.And, lowEightBits, shiftAmount, new Immediate(0xFF));
+                        rotateAmountOperand = Reg(operand.ShiftRegister.Name);
+                        var lowEightBitsRegister = Reg("armRorAmount8" + _result.Count);
+                        lowEightBits = lowEightBitsRegister;
+                        Integer(OpCode.And, lowEightBitsRegister, rotateAmountOperand, new Immediate(0xFF));
                     }
                     else
                     {
                         if (operand.ShiftValue < 0)
                             return null;
-                        shiftAmount = new Immediate(operand.ShiftValue);
+                        rotateAmountOperand = new Immediate(operand.ShiftValue);
                     }
 
                     var amount = Reg("armRorAmount" + _result.Count);
-                    Integer(OpCode.And, amount, shiftAmount, new Immediate(31));
+                    Integer(OpCode.And, amount, rotateAmountOperand, new Immediate(31));
                     var inverse = Reg("armRorInverse" + _result.Count);
                     Integer(OpCode.Subtract, inverse, new Immediate(32), amount);
                     Integer(OpCode.And, inverse, inverse, new Immediate(31));
