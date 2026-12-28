@@ -772,11 +772,13 @@ public class ArmV7StackArgumentRecoveryTests
         Assert.That(operands[1], Is.EqualTo(R("r2")));
 
         var instructions = app.InstructionSet.GetIsilFromMethod(target);
-        var pack = instructions.Single(instruction => instruction.OpCode == OpCode.PackInt64);
-        Assert.That(pack.Operands[0], Is.EqualTo(R("ARG_ARMV7_PAIR_0")));
-        Assert.That(pack.Operands[1], Is.SameAs(types.SystemInt64Type));
-        Assert.That(pack.Operands[2], Is.EqualTo(R("r0")));
-        Assert.That(pack.Operands[3], Is.EqualTo(R("r1")));
+        var unpacks = instructions.Where(instruction => instruction.OpCode == OpCode.UnpackParameterWord
+            && instruction.Operands[1].Equals(R("ARG_ARMV7_PAIR_0"))).ToArray();
+        Assert.That(unpacks, Has.Length.EqualTo(2));
+        Assert.That(unpacks[0].Operands[0], Is.EqualTo(R("r0")));
+        Assert.That(unpacks[0].Operands[2], Is.EqualTo(new Immediate(0)));
+        Assert.That(unpacks[1].Operands[0], Is.EqualTo(R("r1")));
+        Assert.That(unpacks[1].Operands[2], Is.EqualTo(new Immediate(4)));
 
         target.ParameterOperands = operands;
         target.ControlFlowGraph = new ISILControlFlowGraph(instructions);
