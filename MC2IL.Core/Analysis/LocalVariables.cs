@@ -1185,7 +1185,7 @@ public static class LocalVariables
             return false;
 
         var changed = NormalizeNullPhiInputs(phi, definitions);
-        if (graph != null && destination.Type is { } destinationType && CanJoinReferenceTypes(destinationType))
+        if (graph != null && destination.Type is { } phiDestinationType && CanJoinReferenceTypes(phiDestinationType))
             changed |= NormalizeProvenNullBooleanPhiInputs(phi, definitions, graph);
         var phiInputs = phi.Operands.Skip(1).ToArray();
         if (phiInputs.Any(input => input is not LocalVariable and not Immediate))
