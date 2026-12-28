@@ -27,10 +27,13 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
         Convert.FromBase64String("O8aP4mLKjOIM8Lzl");
 
     internal static bool MatchesFreeFire1622SignedDividePltFingerprint(
-        ulong callAddress, float metadataVersion, ReadOnlySpan<byte> pltBytes,
-        uint gotTarget, ReadOnlySpan<byte> helperBody)
+        ulong callerMethodPointer, ulong callAddress, float metadataVersion,
+        ReadOnlySpan<byte> pltBytes, uint gotTarget, ReadOnlySpan<byte> helperBody)
     {
-        if (callAddress != FreeFire1622SignedDividePltAddress
+        // This helper is lifted only for the three verified sites inside the
+        // pinned COW.UIModelCustomRoom::InitDefaultCSSettingFromConfig method.
+        if (callerMethodPointer != 0x01E24964
+            || callAddress != FreeFire1622SignedDividePltAddress
             || metadataVersion != 24.1f
             || gotTarget != FreeFire1622SignedDivideTarget
             || pltBytes.Length != FreeFire1622SignedDividePltBytes.Length
@@ -2148,7 +2151,8 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
 
         private bool TryLiftFreeFire1622SignedDividePlt(ulong address)
         {
-            if (address != FreeFire1622SignedDividePltAddress
+            if (method.UnderlyingPointer != 0x01E24964
+                || address != FreeFire1622SignedDividePltAddress
                 || method.AppContext.MetadataVersion != 24.1f)
                 return false;
 
@@ -2162,7 +2166,8 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
 
             var gotTarget = BinaryPrimitives.ReadUInt32LittleEndian(got);
             if (!MatchesFreeFire1622SignedDividePltFingerprint(
-                    address, method.AppContext.MetadataVersion, plt, gotTarget, body))
+                    method.UnderlyingPointer, address, method.AppContext.MetadataVersion,
+                    plt, gotTarget, body))
                 return false;
 
             // __aeabi_idiv AAPCS32 contract: signed numerator in r0, signed divisor
