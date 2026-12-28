@@ -130,7 +130,7 @@ public class ArmV7FieldAddressPhiTests
 
     [TestCase(false, false, 36)]
     [TestCase(true, true, 36)]
-    [TestCase(true, false, 40)]
+    [TestCase(true, false, 32)]
     public void KeepsUnverifiedOrIncompatibleFieldAddressPhisAsRawMemory(
         bool includeSecondField, bool mismatchedFieldType, int secondOffset)
     {
