@@ -2956,6 +2956,12 @@ public static class MetadataResolver
         MethodAnalysisContext method, List<Instruction> instructions)
     {
         var rejected = 0;
+        var definitionMap = instructions
+            .Where(candidate => candidate.Destination is LocalVariable)
+            .GroupBy(candidate => (LocalVariable)candidate.Destination!)
+            .Where(group => group.Count() == 1)
+            .ToDictionary(group => group.Key, group => group.Single());
+
         foreach (var instruction in instructions)
         {
             if (!instruction.IsCall
@@ -2980,6 +2986,27 @@ public static class MetadataResolver
             if (receiver?.Type is not { } receiverType
                 || IsReceiverTypeCompatible(receiverType, targetMethod.DeclaringType))
                 continue;
+
+            if (method.FullName == "COW.UIModelCustomRoom::InitDefaultCSSettingFromConfig"
+                && targetMethod.Name == "get_Item"
+                && targetMethod.DeclaringType.FullName.StartsWith("System.Collections.Generic.List", StringComparison.Ordinal))
+            {
+                var operandDump = string.Join(" || ", instruction.Operands.Select((operand, index) =>
+                {
+                    if (operand is LocalVariable local)
+                    {
+                        var definition = definitionMap.TryGetValue(local, out var definingInstruction)
+                            ? definingInstruction.ToString()
+                            : "<multiple-or-no-def>";
+                        return $"arg{index}={local}; type={local.Type?.FullName}; reg={local.Register}; isThis={local.IsThis}; def={definition}";
+                    }
+                    return $"arg{index}={operand}; type={operand.GetType().Name}";
+                }));
+                System.Console.Error.WriteLine(
+                    $"[FFNOVA_LIST_RECEIVER_DIAG] caller={method.FullNameWithSignature}; " +
+                    $"target={targetMethod.FullNameWithSignature}; ptr=0x{targetMethod.UnderlyingPointer:X8}; " +
+                    $"op={instruction.OpCode}; receiverIndex={receiverIndex}; operands=[{operandDump}]");
+            }
 
             var originalTarget = instruction.OriginalUnresolvedCallTarget;
             var restored = instruction.RestoreOriginalUnresolvedCall();
