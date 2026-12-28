@@ -755,8 +755,9 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
                         // scalar as an integer, mask the sign bit, then reinterpret
                         // it back. This preserves NaN payloads and signed-zero behavior.
                         var wide = absolute.Name.StartsWith("d", StringComparison.Ordinal);
-                        var bits = Reg("armVAbsBits" + _result.Count);
-                        var masked = Reg("armVAbsMasked" + _result.Count);
+                        var temporaryIndex = _result.Count;
+                        var bits = Reg("armVAbsBits" + temporaryIndex);
+                        var masked = Reg("armVAbsMasked" + temporaryIndex);
                         Add(OpCode.Convert, bits, absoluteInput, new NumericConversion(
                             wide ? NumericConversionKind.Float64ReinterpretI64 : NumericConversionKind.Float32ReinterpretI32));
                         var mask = wide ? long.MaxValue : 0x7FFFFFFF;
