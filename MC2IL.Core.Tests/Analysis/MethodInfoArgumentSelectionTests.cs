@@ -1,4 +1,5 @@
 using System.Linq;
+using MC2IL.Core.Analysis;
 using MC2IL.Core.Model.Contexts;
 
 namespace MC2IL.Core.Tests;
