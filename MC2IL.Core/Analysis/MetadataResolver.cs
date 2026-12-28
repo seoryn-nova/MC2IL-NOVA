@@ -1564,6 +1564,20 @@ public static class MetadataResolver
                     continue;
                 }
 
+                // Some IL2CPP ARMv7 builds lower a null instance receiver check to a
+                // native helper with a zero first argument. Resolve it only when the
+                // incoming CFG edge proves that the checked managed reference is zero.
+                // This is deliberately call-site/CFG based; no native address or method
+                // name is hard-coded.
+                if (TryResolveProvenNullReceiverThrow(method, block, callInstruction, out var nullReferenceException))
+                {
+                    callInstruction.OpCode = OpCode.Throw;
+                    callInstruction.SetOperands(nullReferenceException);
+                    cfg.MarkThrowAsTerminator(callInstruction);
+                    throwTopologyChanged = true;
+                    continue;
+                }
+
                 // Not a managed method at all. Exception-name strings are only a hint: native helpers
                 // can reference exception types without throwing them, so require either a proven
                 // exception-raiser call graph or a returned exception object that is actually thrown.
@@ -1631,6 +1645,140 @@ public static class MetadataResolver
         if (throwTopologyChanged)
             cfg.RemoveUnreachableBlocks();
         cfg.MergeCallBlocks();
+    }
+
+    private static bool TryResolveProvenNullReceiverThrow(
+        MethodAnalysisContext method,
+        Block callBlock,
+        Instruction callInstruction,
+        out TypeAnalysisContext exceptionType)
+    {
+        exceptionType = null!;
+
+        if (method.AppContext.InstructionSet is not ArmV7InstructionSet
+            || callInstruction.OpCode is not (OpCode.Call or OpCode.CallVoid))
+            return false;
+
+        var firstArgumentIndex = callInstruction.OpCode == OpCode.CallVoid ? 1 : 2;
+        if (callInstruction.Operands.Count <= firstArgumentIndex
+            || callInstruction.Operands[firstArgumentIndex] is not Immediate { Value: 0 })
+            return false;
+
+        // A null-check helper is only accepted on a single incoming branch edge.
+        // Ambiguous joins and calls without an explicit null test remain unresolved.
+        if (callBlock.Predecessors.Count != 1)
+            return false;
+
+        var predecessor = callBlock.Predecessors[0];
+        var branch = predecessor.Instructions.LastOrDefault();
+        if (branch is not
+            {
+                OpCode: OpCode.ConditionalJump,
+                Operands.Count: >= 2
+            } || branch.Operands[0] is not Block branchTarget)
+            return false;
+
+        bool conditionIsTrueOnCallEdge;
+        if (ReferenceEquals(branchTarget, callBlock))
+        {
+            conditionIsTrueOnCallEdge = true;
+        }
+        else if (predecessor.Successors.Contains(callBlock)
+            && predecessor.Successors.Contains(branchTarget))
+        {
+            conditionIsTrueOnCallEdge = false;
+        }
+        else
+        {
+            return false;
+        }
+
+        var definitions = new Dictionary<LocalVariable, Instruction>();
+        foreach (var instruction in method.ControlFlowGraph!.Instructions)
+            if (instruction.Destination is LocalVariable destination)
+                definitions[destination] = instruction;
+
+        if (!TryProveReferenceIsZero(
+                branch.Operands[1],
+                conditionIsTrueOnCallEdge,
+                definitions,
+                [],
+                out var checkedReference)
+            || checkedReference.Type is not { IsValueType: false } checkedType
+            || checkedType is ByRefTypeAnalysisContext
+                or PointerTypeAnalysisContext
+                or PinnedTypeAnalysisContext
+                or RuntimeClassTypeAnalysisContext
+                or StaticFieldStorageTypeAnalysisContext
+                or RuntimeMethodInfoAnalysisContext
+                or RuntimeFieldInfoAnalysisContext)
+            return false;
+
+        var reflectionType = method.AppContext.LibMC2ILContext.ReflectionCache
+            .GetType("NullReferenceException", "System");
+        if (reflectionType == null)
+            return false;
+
+        exceptionType = method.AppContext.ResolveContextForType(reflectionType);
+        return true;
+    }
+
+    private static bool TryProveReferenceIsZero(
+        IOperand condition,
+        bool conditionValue,
+        Dictionary<LocalVariable, Instruction> definitions,
+        HashSet<LocalVariable> visited,
+        out LocalVariable checkedReference)
+    {
+        checkedReference = null!;
+        if (condition is not LocalVariable local
+            || !visited.Add(local)
+            || !definitions.TryGetValue(local, out var definition))
+            return false;
+
+        switch (definition.OpCode)
+        {
+            case OpCode.Move when definition.Operands.Count == 2:
+                return TryProveReferenceIsZero(
+                    definition.Operands[1], conditionValue, definitions, visited, out checkedReference);
+
+            case OpCode.Not when definition.Operands.Count == 2:
+                return TryProveReferenceIsZero(
+                    definition.Operands[1], !conditionValue, definitions, visited, out checkedReference);
+
+            case OpCode.CheckEqual:
+            case OpCode.CheckNotEqual:
+            {
+                if (definition.Operands.Count != 3)
+                    return false;
+
+                var comparedValueIsZero = definition.OpCode == OpCode.CheckEqual
+                    ? conditionValue
+                    : !conditionValue;
+
+                if (!comparedValueIsZero)
+                    return false;
+
+                if (definition.Operands[2] is Immediate { Value: 0 }
+                    && definition.Operands[1] is LocalVariable left)
+                {
+                    checkedReference = left;
+                    return true;
+                }
+
+                if (definition.Operands[1] is Immediate { Value: 0 }
+                    && definition.Operands[2] is LocalVariable right)
+                {
+                    checkedReference = right;
+                    return true;
+                }
+
+                return false;
+            }
+
+            default:
+                return false;
+        }
     }
 
     private static bool IsUsedAsThrownException(ApplicationAnalysisContext appContext, LocalVariable value,
