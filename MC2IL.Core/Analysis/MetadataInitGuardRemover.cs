@@ -526,7 +526,7 @@ public static class MetadataInitGuardRemover
         var rewritten = 0;
         foreach (var instruction in cfg.Instructions)
         {
-            if (instruction.OpCode != OpCode.Call
+            if (!instruction.IsCall
                 || instruction.Operands.FirstOrDefault() is not Immediate { Value: var target }
                 || target != (long)ArmV7RuntimeMetadataInitializerAddress)
                 continue;
