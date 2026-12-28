@@ -98,14 +98,14 @@ public class ArmV7ObjectNewCandidateTests
     }
 
 
-    [TestCase(0, 2, 4, 1, ".byte", true, false)]
-    [TestCase(0x0079DE20, 1, 4, 1, ".byte", true, false)]
-    [TestCase(0x0079DE20, 2, 3, 1, ".byte", true, false)]
-    [TestCase(0x0079DE20, 2, 4, 0, null, true, false)]
-    [TestCase(0x0079DE20, 2, 4, 2, "udf", true, false)]
-    [TestCase(0x0079DE20, 2, 4, 1, "bx", true, false)]
-    [TestCase(0x0079DE20, 2, 4, 1, ".byte", false, false)]
-    [TestCase(0x0079DE20, 2, 4, 1, ".byte", true, true)]
+    [TestCase(0UL, 2, 4, 1, ".byte", true, false)]
+    [TestCase(0x0079DE20UL, 1, 4, 1, ".byte", true, false)]
+    [TestCase(0x0079DE20UL, 2, 3, 1, ".byte", true, false)]
+    [TestCase(0x0079DE20UL, 2, 4, 0, null, true, false)]
+    [TestCase(0x0079DE20UL, 2, 4, 2, "udf", true, false)]
+    [TestCase(0x0079DE20UL, 2, 4, 1, "bx", true, false)]
+    [TestCase(0x0079DE20UL, 2, 4, 1, ".byte", false, false)]
+    [TestCase(0x0079DE20UL, 2, 4, 1, ".byte", true, true)]
     public void OpaqueObjectNewRequiresStrongIndependentCallerEvidence(
         ulong candidate, int anchors, int patterns, int decoded, string? mnemonic,
         bool fileBacked, bool expected)
