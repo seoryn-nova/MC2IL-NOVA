@@ -2283,9 +2283,12 @@ public static class IlGenerator
                     // Suppress any CIL it already produced as well as the pending ISIL call.
                     SuppressInstruction(constructorCall, instructionMap);
                 }
-                else if (instruction.Operands is [_, TypeAnalysisContext allocatedType] && allocatedType.Methods.FirstOrDefault(m => m is { Name: ".ctor", Parameters.Count: 0 }) is { } parameterlessCtor)
+                else if (instruction.Operands is [_, TypeAnalysisContext allocatedType]
+                    && FindParameterlessConstructorForAllocation(allocatedType) is { } parameterlessCtor)
                 {
-                    // Nothing to fuse with, so the allocation was self-contained. The type is still right, so construct it bare.
+                    // Generic-instance contexts have no per-instantiation method list.
+                    // Resolve on the generic definition and close the constructor over
+                    // the exact allocated type arguments before emitting CIL.
                     instructions.Add(CilOpCodes.Newobj, parameterlessCtor.ToMethodDescriptor());
                     StoreToOperand(instruction.Operands[0], method, locals, writeLine);
                 }
@@ -2857,6 +2860,27 @@ public static class IlGenerator
     }
 
     private static int ConstructorReceiverIndex(Instruction constructorCall) => constructorCall.OpCode == OpCode.CallVoid ? 1 : 2;
+
+    internal static MethodAnalysisContext? FindParameterlessConstructorForAllocation(TypeAnalysisContext allocatedType)
+    {
+        var genericInstance = allocatedType as GenericInstanceTypeAnalysisContext;
+        var genericDefinition = genericInstance?.GenericType ?? allocatedType;
+        var constructor = genericDefinition.Methods.FirstOrDefault(method =>
+            method is { Name: ".ctor", IsStatic: false, Parameters.Count: 0 });
+
+        if (constructor == null || genericInstance == null)
+            return constructor;
+
+        if (constructor.DeclaringType is not { } declaringType
+            || declaringType.GenericParameters.Count != genericInstance.GenericArguments.Count)
+            return null;
+
+        return new ConcreteGenericMethodAnalysisContext(
+            constructor,
+            genericInstance.GenericArguments,
+            []);
+    }
+
 
     // Try find the follow up CallVoid for a constructor, after a Newobj.
     private static Instruction? FindConstructorCall(MethodAnalysisContext context, Instruction newobj)
