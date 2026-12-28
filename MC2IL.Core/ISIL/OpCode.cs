@@ -163,5 +163,8 @@ public enum OpCode
     Select,
 
     /// <summary>Rebuilds a blittable ARMv7 aggregate from its raw 32-bit AAPCS argument words.</summary>
-    PackRawAggregate
+    PackRawAggregate,
+
+    /// <summary>Loads one 32-bit word from a typed managed argument at byte offset op 3 into op 1.</summary>
+    UnpackParameterWord
 }
