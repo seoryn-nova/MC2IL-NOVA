@@ -67,7 +67,8 @@ public static class MetadataInitGuardRemover
         if (armV7Unity2018Layout)
         {
             RemoveArmV7CctorGuards(method, hasCctorFlagOffset: 0xBF, cctorFinishedOffset: 0x70);
-            RewriteArmV7RuntimeMetadataInitializerCalls(method);
+            var verifiedMetadataInitializer = HasArmV7RuntimeMetadataInitializerFingerprint(method);
+            RewriteArmV7RuntimeMetadataInitializerCalls(cfg, verifiedMetadataInitializer);
         }
         if (armV7ClassLayout245)
             RemoveArmV7CctorGuards(method, hasCctorFlagOffset: 0xBB, cctorFinishedOffset: 0x74);
@@ -516,29 +517,31 @@ public static class MetadataInitGuardRemover
         static bool IsArm64Call(uint instruction) => (instruction & 0xFC000000) == 0x94000000;
     }
 
-    private static void RewriteArmV7RuntimeMetadataInitializerCalls(MethodAnalysisContext method)
+    internal static int RewriteArmV7RuntimeMetadataInitializerCalls(
+        ISILControlFlowGraph cfg, bool helperFingerprintVerified)
     {
-        if (method.AppContext.InstructionSet is not ArmV7InstructionSet
-            || method.AppContext.MetadataVersion != 24.1f
-            || !HasArmV7RuntimeMetadataInitializerFingerprint(method))
-            return;
+        if (!helperFingerprintVerified)
+            return 0;
 
-        foreach (var instruction in method.ControlFlowGraph!.Instructions)
+        var rewritten = 0;
+        foreach (var instruction in cfg.Instructions)
         {
             if (instruction.OpCode != OpCode.Call
                 || instruction.Operands.FirstOrDefault() is not Immediate { Value: var target }
                 || target != (long)ArmV7RuntimeMetadataInitializerAddress)
                 continue;
 
-            // This helper resolves the native metadata token supplied in r0 and
-            // initializes its runtime metadata slot. At the managed level, the
-            // corresponding TypeAnalysisContext is already present as the call's
-            // handle operand, and normal CLR type/static-field resolution replaces
-            // the native process-global metadata slot.
+            // The fingerprinted helper resolves the runtime metadata token supplied
+            // in r0 and initializes the native metadata slot. Its TypeAnalysisContext
+            // handle is already present as the call operand; on the managed side,
+            // CLR metadata/type resolution replaces this process-global native slot.
             var operands = instruction.Operands.ToArray();
             operands[0] = new StringLiteral(InitializeRuntimeMetadata);
             instruction.SetOperands(operands);
+            rewritten++;
         }
+
+        return rewritten;
     }
 
     private static bool HasArmV7RuntimeMetadataInitializerFingerprint(MethodAnalysisContext method)
