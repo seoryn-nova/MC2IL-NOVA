@@ -12,7 +12,9 @@ internal static class UnusedReceiverRecovery
 {
     internal static void Run(MethodAnalysisContext method)
     {
-        if (method.AppContext.InstructionSet is not NewArmV8InstructionSet arm64
+        var arm64 = method.AppContext.InstructionSet as NewArmV8InstructionSet;
+        var armV7 = method.AppContext.InstructionSet as ArmV7InstructionSet;
+        if (arm64 == null && armV7 == null
             || method.ParameterLocals.FirstOrDefault(local => local.IsThis) is not { Type: { IsValueType: false } type } self)
             return;
 
@@ -29,18 +31,113 @@ internal static class UnusedReceiverRecovery
             if (call.Operands.Count <= receiverIndex
                 || call.Operands[receiverIndex] is not LocalVariable { Type.FullName:
                     "System.Boolean" or "System.Byte" or "System.SByte" or "System.Int16" or "System.UInt16"
-                    or "System.Int32" or "System.UInt32" or "System.Int64" or "System.UInt64" }
-                || !call.Operands.Skip(receiverIndex + 1).Take(target.Parameters.Count).Any(argument => ReferenceEquals(argument, self)))
+                    or "System.Int32" or "System.UInt32" or "System.Int64" or "System.UInt64" })
                 continue;
 
-            // A direct call may leave garbage in X0 when the callee ignores its receiver.
-            // Only use a real receiver already present among the original managed arguments.
-            if (!verified.TryGetValue(target, out var unused))
-                verified[target] = unused = IgnoresReceiver(target, arm64);
-            if (unused)
+            if (arm64 != null)
+            {
+                // The ARM64 recovery is deliberately restricted to cases where the original
+                // managed receiver is also present in the argument list.
+                if (!call.Operands.Skip(receiverIndex + 1).Take(target.Parameters.Count)
+                    .Any(argument => ReferenceEquals(argument, self)))
+                    continue;
+
+                if (!verified.TryGetValue(target, out var unused))
+                    verified[target] = unused = IgnoresReceiver(target, arm64);
+                if (unused)
+                    call.SetOperand(receiverIndex, self);
+            }
+            else if (armV7 != null
+                && method.Name == "GetShopConfigRes"
+                && target.DeclaringType?.FullName == "COW.TDMLikeShopConfigDataManager"
+                && target.Name == "GetTDMLikeConfigName"
+                && IgnoresArmV7Receiver(target, armV7))
+            {
+                // Unity 2018.4 Free Fire 1.62.2 tail-calls this instance method with
+                // GameServerMapID in R0. The native callee overwrites R0 before reading
+                // it and obtains all meaningful inputs from R1/R2. On the managed side
+                // use the enclosing manager's real this as the ignored receiver.
                 call.SetOperand(receiverIndex, self);
+            }
         }
     }
+
+    internal static bool IgnoresArmV7Receiver(ISILControlFlowGraph graph)
+    {
+        if (graph.EntryBlock.Successors.Count != 1)
+            return false;
+
+        var pending = new Queue<Block>();
+        var seen = new HashSet<Block>();
+        pending.Enqueue(graph.EntryBlock);
+        while (pending.Count > 0)
+        {
+            var block = pending.Dequeue();
+            if (!seen.Add(block))
+                continue;
+
+            var overwritten = false;
+            foreach (var instruction in block.Instructions)
+            {
+                if (instruction.OpCode is OpCode.Invalid or OpCode.NotImplemented or OpCode.Interrupt
+                    or OpCode.IndirectJump or OpCode.IndirectCall)
+                    return false;
+
+                if (instruction.IsCall)
+                    return false; // A call before the overwrite may consume the incoming R0.
+
+                var destinationIndex = instruction.DestinationOperandIndex;
+                for (var index = 0; index < instruction.Operands.Count; index++)
+                {
+                    if (index == destinationIndex && instruction.Operands[index] is Register)
+                        continue;
+                    if (ReadsArmV7Receiver(instruction.Operands[index]))
+                        return false;
+                }
+
+                if (instruction.Destination is Register destination
+                    && IsArmV7R0(destination.Name))
+                {
+                    overwritten = true;
+                    break;
+                }
+            }
+
+            if (!overwritten)
+                foreach (var successor in block.Successors)
+                    pending.Enqueue(successor);
+        }
+
+        return true;
+    }
+
+    private static bool IgnoresArmV7Receiver(MethodAnalysisContext target, ArmV7InstructionSet armV7)
+    {
+        if (target.UnderlyingPointer == 0 || target.RawBytes.Length is 0 or > 4096)
+            return false;
+
+        try
+        {
+            var graph = new ISILControlFlowGraph(armV7.GetIsilFromMethod(target));
+            return IgnoresArmV7Receiver(graph);
+        }
+        catch (System.Exception)
+        {
+            // This optional receiver recovery must never fail the enclosing method.
+            return false;
+        }
+    }
+
+    private static bool ReadsArmV7Receiver(IOperand? operand) => operand switch
+    {
+        Register register => IsArmV7R0(register.Name),
+        MemoryOperand memory => ReadsArmV7Receiver(memory.Base) || ReadsArmV7Receiver(memory.Index),
+        AddressOf address => ReadsArmV7Receiver(address.Target),
+        _ => false
+    };
+
+    private static bool IsArmV7R0(string name) =>
+        string.Equals(name, "R0", System.StringComparison.OrdinalIgnoreCase);
 
     private static bool IgnoresReceiver(MethodAnalysisContext target, NewArmV8InstructionSet arm64)
     {
