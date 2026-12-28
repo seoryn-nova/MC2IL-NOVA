@@ -1,0 +1,87 @@
+using System.Linq;
+using MC2IL.Core.Analysis;
+using MC2IL.Core.ISIL;
+using MC2IL.Core.Model.Contexts;
+
+namespace MC2IL.Core.Tests.Analysis;
+
+public class IntegerArithmeticTypeRefinementTests
+{
+    private static readonly ApplicationAnalysisContext Context = TestGameLoader.LoadSimple2022Game();
+    private static readonly SystemTypesContext Types = Context.SystemTypes;
+    private static readonly MethodAnalysisContext Method = Context.Assemblies
+        .SelectMany(assembly => assembly.Types)
+        .SelectMany(type => type.Methods)
+        .First();
+
+    private static Instruction Subtract(LocalVariable destination, LocalVariable left, LocalVariable right) =>
+        new(0, OpCode.Subtract, destination, left, right) { OperandWidth = 32 };
+
+    [Test]
+    public void RefinesStaleManagedReferenceWhenBothArithmeticInputsAreProvenInt32()
+    {
+        var destination = new LocalVariable("r0", new Register(null, "r0"), Types.SystemObjectType);
+        var minimum = new LocalVariable("minimum", new Register(null, "r4"), Types.SystemInt32Type);
+        var defaultValue = new LocalVariable("default", new Register(null, "r5"), Types.SystemInt32Type);
+
+        var changed = LocalVariables.PropagateIntegerArithmetic(
+            Subtract(destination, defaultValue, minimum), Method);
+
+        Assert.That(changed, Is.True);
+        Assert.That(destination.Type, Is.SameAs(Types.SystemInt32Type));
+    }
+
+    [Test]
+    public void RefinesStaleGenericListReceiverToInt32ForLaterGetItemCall()
+    {
+        var destination = new LocalVariable("r0", new Register(null, "r0"), Types.SystemObjectType);
+        var minimum = new LocalVariable("minimum", new Register(null, "r4"), Types.SystemInt32Type);
+        var defaultValue = new LocalVariable("default", new Register(null, "r5"), Types.SystemInt32Type);
+
+        // The real-game failure had the same shape: a register previously used for
+        // List<COW.RoomCreateCSEcoData> was overwritten by (Default - Min), but kept
+        // the old reference type and was then emitted as the receiver of List.get_Item.
+        Assert.That(LocalVariables.PropagateIntegerArithmetic(
+            Subtract(destination, defaultValue, minimum), Method), Is.True);
+        Assert.That(destination.Type?.FullName, Is.EqualTo("System.Int32"));
+    }
+
+    [Test]
+    public void DoesNotRefineRuntimeClassHandleFromIntegerLookingOperands()
+    {
+        var representedType = Types.SystemObjectType;
+        var runtimeClass = new RuntimeClassTypeAnalysisContext(
+            representedType, representedType.DeclaringAssembly);
+        var destination = new LocalVariable("classHandle", new Register(null, "r0"), runtimeClass);
+        var left = new LocalVariable("left", new Register(null, "r4"), Types.SystemInt32Type);
+        var right = new LocalVariable("right", new Register(null, "r5"), Types.SystemInt32Type);
+
+        Assert.That(LocalVariables.PropagateIntegerArithmetic(
+            Subtract(destination, left, right), Method), Is.False);
+        Assert.That(destination.Type, Is.SameAs(runtimeClass));
+    }
+
+    [Test]
+    public void DoesNotRefineStaleReferenceWhenAnyArithmeticInputIsUnknown()
+    {
+        var destination = new LocalVariable("r0", new Register(null, "r0"), Types.SystemObjectType);
+        var known = new LocalVariable("known", new Register(null, "r4"), Types.SystemInt32Type);
+        var unknown = new LocalVariable("unknown", new Register(null, "r5"));
+
+        Assert.That(LocalVariables.PropagateIntegerArithmetic(
+            Subtract(destination, known, unknown), Method), Is.False);
+        Assert.That(destination.Type, Is.SameAs(Types.SystemObjectType));
+    }
+
+    [Test]
+    public void DoesNotReplaceAnAlreadyProvenNumericType()
+    {
+        var destination = new LocalVariable("r0", new Register(null, "r0"), Types.SystemUInt32Type);
+        var left = new LocalVariable("left", new Register(null, "r4"), Types.SystemInt32Type);
+        var right = new LocalVariable("right", new Register(null, "r5"), Types.SystemInt32Type);
+
+        Assert.That(LocalVariables.PropagateIntegerArithmetic(
+            Subtract(destination, left, right), Method), Is.False);
+        Assert.That(destination.Type, Is.SameAs(Types.SystemUInt32Type));
+    }
+}
