@@ -129,7 +129,7 @@ internal static class UnusedReceiverRecovery
                     // Compare the actual destination operand by identity; not every
                     // instruction shape uses the same destination operand index.
                     if (destination is Register or LocalVariable
-                        && ReferenceEquals(instruction.Operands[index], destination))
+                        && Equals(instruction.Operands[index], destination))
                         continue;
                     if (ReadsArmV7Receiver(instruction.Operands[index]))
                     {
