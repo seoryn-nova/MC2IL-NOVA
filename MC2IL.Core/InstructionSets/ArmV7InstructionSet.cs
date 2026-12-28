@@ -118,7 +118,6 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
     {
         List<Instruction>? entry = null;
         var aggregatePacks = new List<Instruction>();
-        var rawAggregatePacks = new List<Instruction>();
         var pairPacks = new List<Instruction>();
         var parameterOperands = Convention.ResolveForManagedEntry(context,
             (argument, type, fields, lanes) =>
@@ -132,15 +131,11 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
             {
                 pairPacks.Add(new Instruction(-1, OpCode.PackInt64, argument, type, low, high));
             },
-            (argument, type, lanes) =>
-            {
-                // Base AAPCS32 composites are byte-for-byte copies split into
-                // consecutive 32-bit core-register/stack words. Copy the words
-                // into a typed local; do not reinterpret the aggregate as a pointer.
-                var pack = new Instruction(-1, OpCode.PackRawAggregate, argument, type);
-                pack.AddOperands(lanes);
-                rawAggregatePacks.Add(pack);
-            });
+            // A managed CIL method already has the exact value-type parameter in its
+            // signature. ResolveForManagedEntry returns a stable synthetic register
+            // for that formal argument; do not overwrite it from raw ARMv7 lane
+            // registers, which are not separate managed parameters.
+            bindRawAggregateLanes: null);
 
         // ResolveParameters uses stable synthetic Register names (stack_<hex-offset>)
         // for incoming AAPCS arguments that live on the stack. Without an entry transfer,
@@ -166,9 +161,10 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
             entry.Add(new Instruction(entry.Count, OpCode.Move, register, new StackOffset(offset)));
         }
 
-        // Reconstruct value types only after incoming stack slots have been copied into
-        // stable locals. This is required when C.5 splits a composite across r3 and SP.
-        foreach (var pack in aggregatePacks.Concat(rawAggregatePacks).Concat(pairPacks))
+        // Reconstruct VFP homogeneous aggregates and 64-bit pairs after incoming
+        // stack slots have been copied into stable locals. Ordinary base-PCS composites
+        // use their original typed CIL method parameter directly.
+        foreach (var pack in aggregatePacks.Concat(pairPacks))
         {
             entry ??= [];
             pack.Index = entry.Count;
