@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using MC2IL.Core.Extensions;
+using MC2IL.Core.Graphs;
 using MC2IL.Core.ISIL;
 using MC2IL.Core.Model.Contexts;
 using MC2IL.Core.Utils;
@@ -737,7 +738,10 @@ public static class LocalVariables
                     if (traceRuntimeClassPhi)
                         Console.WriteLine($"[FFNOVA_PHI_TRACE] BEFORE {instruction}; inputs={string.Join(" | ", instruction.Operands.Skip(1).Select(input => input is LocalVariable local ? $"{local.Name}:{local.Type?.GetType().Name ?? "<null>"}:{local.Type?.FullName ?? "<unknown>"}" : input.ToString()))}");
 
-                    var phiChanged = PropagatePhi(instruction, definitions ??= BuildUniqueDefinitionMap(instructions));
+                    var phiChanged = PropagatePhi(
+                        instruction,
+                        definitions ??= BuildUniqueDefinitionMap(instructions),
+                        method.ControlFlowGraph);
                     if (traceRuntimeClassPhi && instruction.Operands[0] is LocalVariable merged)
                         Console.WriteLine($"[FFNOVA_PHI_TRACE] AFTER {merged.Name}; changed={phiChanged}; type={merged.Type?.GetType().Name ?? "<null>"}:{merged.Type?.FullName ?? "<unknown>"}");
                     changed |= phiChanged;
@@ -1170,11 +1174,19 @@ public static class LocalVariables
     // common reference base when every input is known. Choosing the first input's concrete type
     // makes inference depend on predecessor order and can resolve fields or calls incorrectly.
     internal static bool PropagatePhi(Instruction phi, Dictionary<LocalVariable, Instruction?> definitions)
+        => PropagatePhi(phi, definitions, null);
+
+    private static bool PropagatePhi(
+        Instruction phi,
+        Dictionary<LocalVariable, Instruction?> definitions,
+        ISILControlFlowGraph? graph)
     {
         if (phi.Operands.Count < 2 || phi.Operands[0] is not LocalVariable destination)
             return false;
 
         var changed = NormalizeNullPhiInputs(phi, definitions);
+        if (graph != null && destination.Type is { } destinationType && CanJoinReferenceTypes(destinationType))
+            changed |= NormalizeProvenNullBooleanPhiInputs(phi, definitions, graph);
         var phiInputs = phi.Operands.Skip(1).ToArray();
         if (phiInputs.Any(input => input is not LocalVariable and not Immediate))
             return changed;
@@ -1305,6 +1317,165 @@ public static class LocalVariables
         }
 
         return changed;
+    }
+
+    // ARM32 returns both integer and reference values in r0. When an IL2CPP method
+    // returns a managed reference, a zero in r0 on one control-flow edge is null even if
+    // the same register was typed as Boolean by a preceding native bool-returning call.
+    //
+    // Normalize only a Boolean phi input whose exact incoming edge proves that the
+    // Boolean is zero. This avoids the unsafe alternative of treating every bool/reference
+    // phi as a nullable reference.
+    private static bool NormalizeProvenNullBooleanPhiInputs(
+        Instruction phi,
+        Dictionary<LocalVariable, Instruction?> definitions,
+        ISILControlFlowGraph graph)
+    {
+        if (phi.Operands[0] is not LocalVariable { Type: { } destinationType }
+            || !CanJoinReferenceTypes(destinationType))
+            return false;
+
+        var phiBlock = graph.Blocks.FirstOrDefault(block => block.Instructions.Contains(phi));
+        if (phiBlock == null)
+            return false;
+
+        var predecessors = phiBlock.Predecessors;
+        if (predecessors.Count != phi.Operands.Count - 1)
+            return false;
+
+        var changed = false;
+        for (var predecessorIndex = 0; predecessorIndex < predecessors.Count; predecessorIndex++)
+        {
+            var operandIndex = predecessorIndex + 1;
+            if (phi.Operands[operandIndex] is not LocalVariable
+                {
+                    Type.FullName: "System.Boolean"
+                } booleanInput)
+                continue;
+
+            var predecessor = predecessors[predecessorIndex];
+            if (predecessor.Instructions.LastOrDefault() is not
+                {
+                    OpCode: OpCode.ConditionalJump,
+                    Operands.Count: >= 2
+                } branch || branch.Operands[0] is not Block branchTarget)
+                continue;
+
+            bool conditionIsTrue;
+            if (ReferenceEquals(branchTarget, phiBlock))
+            {
+                conditionIsTrue = true;
+            }
+            else if (predecessor.Successors.Contains(phiBlock)
+                && predecessor.Successors.Contains(branchTarget))
+            {
+                conditionIsTrue = false;
+            }
+            else
+            {
+                // The phi input is not associated with either proven edge of this
+                // conditional terminator. Do not infer a null value.
+                continue;
+            }
+
+            if (!ConditionProvesZero(
+                    branch.Operands[1], conditionIsTrue, booleanInput, definitions, []))
+                continue;
+
+            phi.SetOperand(operandIndex, new Immediate(0));
+            changed = true;
+        }
+
+        return changed;
+    }
+
+    private static bool ConditionProvesZero(
+        IOperand condition,
+        bool conditionValue,
+        LocalVariable soughtValue,
+        Dictionary<LocalVariable, Instruction?> definitions,
+        HashSet<LocalVariable> visited)
+    {
+        if (condition is not LocalVariable local
+            || !visited.Add(local)
+            || !definitions.TryGetValue(local, out var definition)
+            || definition == null)
+            return false;
+
+        switch (definition.OpCode)
+        {
+            case OpCode.Move when definition.Operands.Count == 2:
+                return ConditionProvesZero(
+                    definition.Operands[1], conditionValue, soughtValue, definitions, visited);
+
+            case OpCode.Not when definition.Operands.Count == 2:
+                return ConditionProvesZero(
+                    definition.Operands[1], !conditionValue, soughtValue, definitions, visited);
+
+            case OpCode.CheckEqual:
+            case OpCode.CheckNotEqual:
+            {
+                if (definition.Operands.Count != 3)
+                    return false;
+
+                // CheckEqual is true exactly when its inputs are equal; CheckNotEqual
+                // is true exactly when they differ. A false CheckNotEqual or a true
+                // CheckEqual against zero proves the compared native Boolean is zero.
+                var equalityHolds = definition.OpCode == OpCode.CheckEqual
+                    ? conditionValue
+                    : !conditionValue;
+                if (!equalityHolds)
+                    return false;
+
+                if (definition.Operands[2] is Immediate { Value: 0 })
+                    return IsIdentityOfValue(definition.Operands[1], soughtValue, definitions, []);
+                if (definition.Operands[1] is Immediate { Value: 0 })
+                    return IsIdentityOfValue(definition.Operands[2], soughtValue, definitions, []);
+                return false;
+            }
+
+            default:
+                return false;
+        }
+    }
+
+    private static bool IsIdentityOfValue(
+        IOperand expression,
+        LocalVariable soughtValue,
+        Dictionary<LocalVariable, Instruction?> definitions,
+        HashSet<LocalVariable> visited)
+    {
+        if (ReferenceEquals(expression, soughtValue))
+            return true;
+
+        if (expression is not LocalVariable local
+            || !visited.Add(local)
+            || !definitions.TryGetValue(local, out var definition)
+            || definition == null
+            || definition.Operands.Count != 3)
+            return false;
+
+        var left = definition.Operands[1];
+        var right = definition.Operands[2];
+
+        // Follow only exact 32-bit identity operations observed in ARM condition
+        // construction. No general algebraic simplification is performed here.
+        switch (definition.OpCode)
+        {
+            case OpCode.Subtract when right is Immediate { Value: 0 }:
+            case OpCode.Add when right is Immediate { Value: 0 }:
+            case OpCode.Or when right is Immediate { Value: 0 }:
+            case OpCode.Xor when right is Immediate { Value: 0 }:
+            case OpCode.And when right is Immediate { Value: -1 }:
+                return IsIdentityOfValue(left, soughtValue, definitions, visited);
+
+            case OpCode.Add or OpCode.Or or OpCode.Xor
+                when left is Immediate { Value: 0 }:
+                return IsIdentityOfValue(right, soughtValue, definitions, visited);
+
+            default:
+                return false;
+        }
     }
 
     private static bool IsZeroValue(IOperand operand, Dictionary<LocalVariable, Instruction?> definitions,
