@@ -34,7 +34,7 @@ public class ArmV7IndirectBxTailBranchTests
         disassembler.EnableInstructionDetails = true;
         var native = disassembler.Iterate(bytes, 0x0084B778).ToList();
 
-        Assert.That(native, Has.Length.EqualTo(3),
+        Assert.That(native, Has.Count.EqualTo(3),
             "The test fixture must prove Capstone sees the two post-BX literal words as instructions.");
         Assert.That(native[0].Id, Is.EqualTo(ArmInstructionId.ARM_INS_BX));
         Assert.That(native[0].Details.ConditionCode,
