@@ -23,6 +23,7 @@ public static class MetadataResolver
         => method.AppContext.Binary.is32Bit && method.FullName is
             "COW.RoomCreateRuleDataManager::GetFirstMapConfig"
             or "COW.RoomCreateRuleDataManager::GetCSShopWeaponList"
+            or "COW.RoomCreateRuleDataManager::GetDropListConfigList"
             or "COW.UIModelCustomRoom::InitDefaultCSSettingFromConfig"
             or "COW.CSSharedItemDataManager::FindBattleFlagConfigDataByID"
             or "COW.CSSharedItemDataManager::FindBattleFlagConfigDataByLinkID"
