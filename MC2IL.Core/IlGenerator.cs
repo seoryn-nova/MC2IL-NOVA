@@ -2084,6 +2084,32 @@ public static class IlGenerator
                 StoreToOperand(instruction.Operands[0], method, locals, writeLine);
                 break;
 
+            case OpCode.UnpackParameterWord:
+            {
+                if (instruction.Operands is not [var destination, LocalVariable source, Immediate byteOffset])
+                {
+                    context.AddWarning($"Invalid ARMv7 parameter-word extraction instruction: {instruction}");
+                    PushDefaultOf(context.AppContext.SystemTypes.SystemInt32Type, method);
+                    StoreToOperand(instruction.Operands[0], method, locals, writeLine);
+                    break;
+                }
+
+                // Recreate the native ARMv7 argument lanes from the typed formal
+                // parameter in the generated CIL signature. The method's managed
+                // signature already carries the original struct/Int64/UInt64 value;
+                // the low-level body still reads individual rN/stack_N locals.
+                LoadLocalAddress(source, method, locals);
+                if (byteOffset.Value != 0)
+                {
+                    instructions.Add(CilOpCodes.Conv_I);
+                    instructions.Add(CilOpCodes.Ldc_I4, unchecked((int)byteOffset.Value));
+                    instructions.Add(CilOpCodes.Add);
+                }
+                instructions.Add(CilOpCodes.Ldind_I4);
+                StoreToOperand(destination, method, locals, writeLine);
+                break;
+            }
+
             case OpCode.PackInt64:
             {
                 if (instruction.Operands is not [var destination, TypeAnalysisContext pairType, var low, var high])
@@ -3752,6 +3778,29 @@ public static class IlGenerator
             instructions.Add(CilOpCodes.Ldarg, parameter);
         else
             instructions.Add(CilOpCodes.Ldloc, locals[local]);
+    }
+
+    private static void LoadLocalAddress(LocalVariable local, MethodDefinition method,
+        Dictionary<LocalVariable, CilLocalVariable> locals)
+    {
+        var instructions = method.CilMethodBody!.Instructions;
+        if (local.Type is ByRefTypeAnalysisContext)
+        {
+            LoadLocal(local, method, locals);
+            return;
+        }
+
+        if (local.IsThis)
+        {
+            instructions.Add(CilOpCodes.Ldarg_0);
+            return;
+        }
+
+        var parameter = method.Parameters.FirstOrDefault(p => p.Name == local.Name);
+        if (parameter != null)
+            instructions.Add(CilOpCodes.Ldarga, parameter);
+        else
+            instructions.Add(CilOpCodes.Ldloca, locals[local]);
     }
 
     private static void LoadFieldReceiver(FieldReference field, MethodDefinition method,
