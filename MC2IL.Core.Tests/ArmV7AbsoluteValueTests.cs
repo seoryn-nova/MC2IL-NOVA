@@ -34,10 +34,13 @@ public class ArmV7AbsoluteValueTests
         return new ArmV7InstructionSet.Lifter(method, native).Lift().ToArray();
     }
 
-    [TestCase("CA0AB0EE", "s0", "s20", 0xB6E7EC)]
-    [TestCase("C80AB0EE", "s0", "s16", 0xB6E824)]
-    public void VabsF32ClearsOnlyTheSignBit(string bytes, string destination, string source, int nativeAddress)
+    [TestCase("CA0AB0EE", "s20")]
+    [TestCase("C80AB0EE", "s16")]
+    public void VabsF32ClearsOnlyTheSignBit(string bytes, string source)
     {
+        // These exact encodings occur in Free Fire 1.62.2 SafeZone.IsSafePosition:
+        // 0xB6E7EC: vabs.f32 s0, s20
+        // 0xB6E824: vabs.f32 s0, s16
         var code = Lift(bytes);
 
         Assert.That(code.Select(i => i.OpCode), Is.EqualTo(new[]
@@ -47,19 +50,18 @@ public class ArmV7AbsoluteValueTests
             OpCode.Convert
         }));
 
-        Assert.That(((Register)code[0].Operands[0]).Name, Is.EqualTo("armVAbsBits1"));
+        Assert.That(((Register)code[0].Operands[0]).Name, Is.EqualTo("armVAbsBits0"));
         Assert.That(((Register)code[0].Operands[1]).Name, Is.EqualTo(source));
         Assert.That(code[0].Operands[2], Is.EqualTo(new NumericConversion(NumericConversionKind.Float32ReinterpretI32)));
 
-        Assert.That(((Register)code[1].Operands[0]).Name, Is.EqualTo("armVAbsMasked2"));
-        Assert.That(((Register)code[1].Operands[1]).Name, Is.EqualTo("armVAbsBits1"));
+        Assert.That(((Register)code[1].Operands[0]).Name, Is.EqualTo("armVAbsMasked0"));
+        Assert.That(((Register)code[1].Operands[1]).Name, Is.EqualTo("armVAbsBits0"));
         Assert.That(code[1].Operands[2], Is.EqualTo(new Immediate(0x7FFFFFFF)));
         Assert.That(code[1].OperandWidth, Is.EqualTo(32));
 
-        Assert.That(((Register)code[2].Operands[0]).Name, Is.EqualTo(destination));
-        Assert.That(((Register)code[2].Operands[1]).Name, Is.EqualTo("armVAbsMasked2"));
+        Assert.That(((Register)code[2].Operands[0]).Name, Is.EqualTo("s0"));
+        Assert.That(((Register)code[2].Operands[1]).Name, Is.EqualTo("armVAbsMasked0"));
         Assert.That(code[2].Operands[2], Is.EqualTo(new NumericConversion(NumericConversionKind.I32ReinterpretFloat32)));
         Assert.That(code.Any(i => i.OpCode == OpCode.NotImplemented), Is.False);
-        Assert.That(nativeAddress, Is.GreaterThan(0)); // Preserves the exact real-binary fixture annotation.
     }
 }
