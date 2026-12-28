@@ -813,6 +813,32 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
                         }
                     }
                     break;
+                case ArmInstructionId.ARM_INS_SMMUL:
+                    if (ops.Length == 3
+                        && Dest() is { } highWord
+                        && Read(1) is { } signedLeft
+                        && Read(2) is { } signedRight)
+                    {
+                        // SMMUL Rd,Rm,Rs = signed((int32)Rm * (int32)Rs)[63:32].
+                        // Widen both operands with sign extension, multiply in 64 bits,
+                        // arithmetic-shift the product, then retain its low 32 result bits.
+                        var temp = _result.Count;
+                        var left64 = Reg("armSmmulLeft64" + temp);
+                        var right64 = Reg("armSmmulRight64" + temp);
+                        var product64 = Reg("armSmmulProduct64" + temp);
+                        var high64 = Reg("armSmmulHigh64" + temp);
+
+                        Add(OpCode.Convert, left64, signedLeft,
+                            new NumericConversion(NumericConversionKind.I64ExtendI32Signed));
+                        Add(OpCode.Convert, right64, signedRight,
+                            new NumericConversion(NumericConversionKind.I64ExtendI32Signed));
+                        Add(OpCode.Multiply, product64, left64, right64).OperandWidth = 64;
+                        Add(OpCode.ShiftRight, high64, product64, new Immediate(32)).OperandWidth = 64;
+                        Add(OpCode.Convert, highWord, high64,
+                            new NumericConversion(NumericConversionKind.I32WrapI64));
+                        return;
+                    }
+                    break;
                 case ArmInstructionId.ARM_INS_VABS:
                     if (Dest() is { } absolute && Read(1) is { } absoluteInput)
                     {
