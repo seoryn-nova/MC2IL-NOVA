@@ -161,7 +161,8 @@ public class ArmV7KeyFunctionAddresses : BaseKeyFunctionAddresses
                 if (!votes.TryGetValue(target, out var callers))
                     votes.Add(target, callers = []);
                 callers.Add(methodPointer);
-                totals[target] = totals.GetValueOrDefault(target) + callTargets.Count(item => item == target);
+                totals[target] = (totals.TryGetValue(target, out var currentCount) ? currentCount : 0)
+                    + callTargets.Count(item => item == target);
             }
         }
 
