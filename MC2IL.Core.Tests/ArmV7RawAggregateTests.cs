@@ -47,16 +47,18 @@ public class ArmV7RawAggregateTests
     public void EntryLifterSeedsPairAndAggregateLanesFromTypedCilArguments()
     {
         var app = CreateAppContext();
-        var timeSpan = app.Assemblies.SelectMany(assembly => assembly.Types)
-            .FirstOrDefault(type => type.FullName == "System.TimeSpan");
+        var types = app.Assemblies.SelectMany(assembly => assembly.Types).ToArray();
+        var timeSpan = types.FirstOrDefault(type => type.FullName == "System.TimeSpan");
+        var uint64 = types.FirstOrDefault(type => type.FullName == "System.UInt64");
         Assert.That(timeSpan, Is.Not.Null);
+        Assert.That(uint64, Is.Not.Null);
 
         var method = new InjectedMethodAnalysisContext(
             app.SystemTypes.SystemObjectType,
             "AcceptPairAndAggregate",
             app.SystemTypes.SystemVoidType,
             MethodAttributes.Public | MethodAttributes.Static,
-            [app.SystemTypes.SystemUInt64Type, timeSpan!])
+            [uint64!, timeSpan!])
         {
             RawBytes = new MC2IL.Core.BinarySlice(Convert.FromHexString("00F020E3"))
         };
