@@ -585,7 +585,7 @@ public static class MetadataInitGuardRemover
 
     internal static bool IsVerifiedArmV7ClassInitHelperCall(
         Instruction instruction, LocalVariable klass,
-        IReadOnlyDictionary<LocalVariable, Instruction> definitions)
+        Dictionary<LocalVariable, Instruction> definitions)
     {
         IOperand? classArgument = null;
         ulong target = 0;
