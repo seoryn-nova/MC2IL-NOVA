@@ -64,7 +64,10 @@ internal static class UnusedReceiverRecovery
 
     internal static bool IgnoresArmV7Receiver(ISILControlFlowGraph graph)
     {
-        if (graph.EntryBlock.Successors.Count != 1)
+        // A split entry block may have more than one successor after stack/CFG
+        // normalization. The worklist below proves every reachable path separately;
+        // do not reject the method solely because the entry has multiple edges.
+        if (graph.EntryBlock.Successors.Count == 0)
             return false;
 
         var pending = new Queue<Block>();
