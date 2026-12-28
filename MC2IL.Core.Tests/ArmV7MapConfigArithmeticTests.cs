@@ -4,6 +4,7 @@ using System.Reflection;
 using Gee.External.Capstone;
 using Gee.External.Capstone.Arm;
 using MC2IL.Core;
+using MC2IL.Core.Analysis;
 using MC2IL.Core.InstructionSets;
 using MC2IL.Core.ISIL;
 using MC2IL.Core.Model.Contexts;
@@ -99,4 +100,67 @@ public class ArmV7MapConfigArithmeticTests
         Assert.That(code.Any(i => i.OpCode == OpCode.Subtract && i.OperandWidth == 32), Is.True);
         Assert.That(code.Last().OpCode, Is.EqualTo(OpCode.Return));
     }
+    [Test]
+    public void PostSsaRefinementTypesAnUntypedMultiplyFromProvenUInt32Inputs()
+    {
+        var types = _appContext.SystemTypes;
+        var method = new InjectedMethodAnalysisContext(
+            types.SystemObjectType,
+            "GetModeIDFromConfigID",
+            types.SystemUInt32Type,
+            MethodAttributes.Public | MethodAttributes.Static,
+            [types.SystemUInt32Type]);
+
+        var quotient = new LocalVariable("armShift10_v1", new Register(2, "R2", 1), types.SystemUInt32Type);
+        var product = new LocalVariable("armMultiplyAccumulateProduct13_v1", new Register(3, "R3", 1));
+        var input = new LocalVariable("configID", new Register(0, "R0"), types.SystemUInt32Type);
+        var result = new LocalVariable("returnVal1", new Register(0, "R0", 2), types.SystemUInt32Type);
+
+        var multiply = new Instruction(0, OpCode.Multiply, product, quotient, new Immediate(1000))
+        {
+            OperandWidth = 32
+        };
+        var subtract = new Instruction(1, OpCode.Subtract, result, input, product)
+        {
+            OperandWidth = 32
+        };
+        var instructions = new List<Instruction>
+        {
+            multiply,
+            subtract,
+            new(2, OpCode.Return, result)
+        };
+
+        var refined = LocalVariables.RefineProvenIntegerArithmeticAfterSsa(instructions, method);
+
+        Assert.That(refined, Is.EqualTo(1));
+        Assert.That(product.Type?.FullName, Is.EqualTo("System.UInt32"));
+    }
+
+    [Test]
+    public void PostSsaRefinementDoesNotGuessWhenAnArithmeticInputIsAnObject()
+    {
+        var types = _appContext.SystemTypes;
+        var method = new InjectedMethodAnalysisContext(
+            types.SystemObjectType,
+            "UnknownIntegerOrPointer",
+            types.SystemUInt32Type,
+            MethodAttributes.Public | MethodAttributes.Static,
+            [types.SystemUInt32Type]);
+
+        var knownInteger = new LocalVariable("knownUInt", new Register(1, "R1", 1), types.SystemUInt32Type);
+        var unknownObject = new LocalVariable("unknownObject", new Register(2, "R2", 1), types.SystemObjectType);
+        var result = new LocalVariable("result", new Register(0, "R0", 1));
+        var multiply = new Instruction(0, OpCode.Multiply, result, knownInteger, unknownObject)
+        {
+            OperandWidth = 32
+        };
+
+        var refined = LocalVariables.RefineProvenIntegerArithmeticAfterSsa(
+            [multiply, new Instruction(1, OpCode.Return, result)], method);
+
+        Assert.That(refined, Is.Zero);
+        Assert.That(result.Type, Is.Null);
+    }
+
 }
