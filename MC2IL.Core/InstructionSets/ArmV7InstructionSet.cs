@@ -612,7 +612,7 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
                 case ArmInstructionId.ARM_INS_VLDR:
                 case ArmInstructionId.ARM_INS_VSTR:
                     if (Dest() is { } data && ops.Length >= 2 && ops[1].Type == ArmOperandType.Memory
-                        && LiftMemory(instruction, data, Read(1)))
+                        && LiftMemory(instruction, data, Read(1), Read))
                         return;
                     break;
                 case ArmInstructionId.ARM_INS_LDM:
@@ -1499,21 +1499,38 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
 
             var writeBack = instruction.Details.WriteBack;
             var postIndexed = writeBack && operands.Length > 3;
+            var postIndexedRegister = postIndexed
+                && operands.Length == 4
+                && operands[3].Type == ArmOperandType.Register
+                && operands[3].ShiftOperation == ArmShiftOperation.Invalid;
             if (writeBack && (postIndexed
-                    ? operands.Length != 4 || operands[3].Type != ArmOperandType.Immediate
+                    ? operands.Length != 4
+                        || operands[3].Type != ArmOperandType.Immediate && !postIndexedRegister
                     : operands.Length != 3)
                 || !writeBack && operands.Length != 3)
                 return false;
 
             var displacement = (long)memory.Displacement;
-            var writeBackDelta = postIndexed
+            var writeBackDelta = postIndexed && !postIndexedRegister
                 ? (long)operands[3].Immediate * (operands[3].IsSubtracted ? -1 : 1)
                 : displacement;
             var accessOffset = postIndexed ? 0L : displacement;
             var baseIndex = GetArmRegisterIndex(baseName);
-            if (writeBack && baseName != "sp"
+            // Post-indexed stores read their source registers before applying base writeback.
+            // Free Fire 1.62.2 contains STRD r0,r1,[r0],-ip in PlayerAttributes.
+            // Keep loads that overwrite their own base unsupported rather than guessing.
+            if (writeBack && load && baseName != "sp"
                 && (baseIndex == firstRegisterIndex || baseIndex == secondRegisterIndex))
                 return false;
+            if (postIndexedRegister && baseName == "sp")
+                return false;
+
+            Register? postIndexOffset = null;
+            if (postIndexedRegister)
+            {
+                postIndexOffset = Reg("armDoublewordWritebackOffset" + _result.Count);
+                Move(postIndexOffset, Reg(operands[3].Register.Name));
+            }
 
             Register? baseRegister = null;
             IOperand baseAddress;
@@ -1576,8 +1593,16 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
                 else
                 {
                     var baseSnapshot = (Register)((MemoryOperand)baseAddress).Base!;
-                    Integer(writeBackDelta < 0 ? OpCode.Subtract : OpCode.Add,
-                        baseRegister.Value, baseSnapshot, new Immediate(checked((int)Math.Abs(writeBackDelta))));
+                    if (postIndexOffset != null)
+                    {
+                        Integer(operands[3].IsSubtracted ? OpCode.Subtract : OpCode.Add,
+                            baseRegister.Value, baseSnapshot, postIndexOffset);
+                    }
+                    else
+                    {
+                        Integer(writeBackDelta < 0 ? OpCode.Subtract : OpCode.Add,
+                            baseRegister.Value, baseSnapshot, new Immediate(checked((int)Math.Abs(writeBackDelta))));
+                    }
                 }
             }
 
@@ -1653,7 +1678,7 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
             return true;
         }
 
-        private bool LiftMemory(ArmInstruction instruction, Register reg, IOperand? address)
+        private bool LiftMemory(ArmInstruction instruction, Register reg, IOperand? address, Func<int, IOperand?> readOperand)
         {
             if (address == null)
                 return false;
@@ -1671,12 +1696,32 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
                 && !ops[1].IsSubtracted
                 && memory.LeftShit is >= 0 and <= 31
                 && (GetArmRegisterIndex(baseName) != GetArmRegisterIndex(reg.Name));
+            var postIndexedRegister = writeback
+                && ops.Length == 3
+                && ops[2].Type == ArmOperandType.Register
+                && ops[2].ShiftOperation == ArmShiftOperation.Invalid;
             if (writeback && (baseName == null
                 || indexName is not (null or "" or "invalid") && !indexedPreWriteback
-                || ops.Length > 2 && ops[2].Type != ArmOperandType.Immediate))
+                || ops.Length > 2 && ops[2].Type != ArmOperandType.Immediate && !postIndexedRegister))
                 return false;
             var post = writeback && ops.Length > 2;
-            var delta = post ? ops[2].Immediate * (ops[2].IsSubtracted ? -1 : 1) : memory.Displacement;
+            var delta = post && !postIndexedRegister
+                ? ops[2].Immediate * (ops[2].IsSubtracted ? -1 : 1)
+                : memory.Displacement;
+            if (postIndexedRegister && (baseName == "sp"
+                || (id is ArmInstructionId.ARM_INS_LDR or ArmInstructionId.ARM_INS_LDRB
+                    or ArmInstructionId.ARM_INS_LDRH or ArmInstructionId.ARM_INS_LDRSB
+                    or ArmInstructionId.ARM_INS_LDRSH) && baseName == reg.Name))
+                return false;
+
+            Register? postIndexOffset = null;
+            if (postIndexedRegister)
+            {
+                var offsetValue = readOperand(2);
+                if (offsetValue == null) return false;
+                postIndexOffset = Reg("armMemoryWritebackOffset" + _result.Count);
+                Move(postIndexOffset, offsetValue);
+            }
             if (writeback && baseName == "sp" && !post)
             {
                 Add(OpCode.ShiftStack, new Immediate(delta));
@@ -1733,6 +1778,11 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
                 if (baseName == "sp")
                 {
                     Add(OpCode.ShiftStack, new Immediate(delta));
+                }
+                else if (postIndexOffset != null)
+                {
+                    Integer(ops[2].IsSubtracted ? OpCode.Subtract : OpCode.Add,
+                        Reg(baseName), Reg(baseName), postIndexOffset);
                 }
                 else if (indexedPreWriteback)
                 {
