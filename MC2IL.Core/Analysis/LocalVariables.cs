@@ -1015,7 +1015,7 @@ public static class LocalVariables
     /// <summary>
     /// Re-checks arithmetic after SSA destruction and copy coalescing. Some ARM register
     /// values acquire their final operand types only when phi-edge copies are removed.
-    /// Refine a stale reference destination only when this instruction is its sole
+    /// Refine an untyped or stale-reference destination only when this instruction is its sole
     /// remaining definition and every non-constant input is already proven integral.
     /// </summary>
     internal static int RefineProvenIntegerArithmeticAfterSsa(
@@ -1036,11 +1036,9 @@ public static class LocalVariables
             instruction.OpCode is OpCode.Add or OpCode.Subtract or OpCode.Multiply
             && instruction.OperandWidth == 32
             && instruction.Operands.Count == 3
-            && instruction.Destination is LocalVariable
-            {
-                Type: { } priorType
-            } destination
-            && IsRefinableStaleArithmeticReference(priorType)
+            && instruction.Destination is LocalVariable destination
+            && (destination.Type == null
+                || IsRefinableStaleArithmeticReference(destination.Type))
             && definitionCounts.TryGetValue(destination, out var count)
             && count == 1)
             .ToArray();
