@@ -2351,8 +2351,16 @@ public static class IlGenerator
             case OpCode.CallVoid:
                 if (instruction.Operands[0] is not MethodAnalysisContext targetMethod)
                 {
-                    if (instruction.Operands[0] is Immediate targetAddress)
-                        instructions.Add(CilOpCodes.Ldstr, $"Method not found @{targetAddress.UnsignedValue:X}");
+                    var unresolvedTarget = instruction.Operands[0] is Immediate targetAddress
+                        ? $"0x{targetAddress.UnsignedValue:X8}"
+                        : instruction.Operands[0].ToString();
+                    context.AddWarning(
+                        $"CALL_TARGET_UNRESOLVED Method={context.FullNameWithSignature} "
+                        + $"Target={unresolvedTarget} OpCode={instruction.OpCode} Index={instruction.Index}. "
+                        + "Any typed default emitted for the result is a placeholder, not recovered semantics.");
+
+                    if (instruction.Operands[0] is Immediate targetAddressOperand)
+                        instructions.Add(CilOpCodes.Ldstr, $"Method not found @{targetAddressOperand.UnsignedValue:X}");
                     else // Probably key function. Just the target, the full operand dump is huge and blows the 16MB #US heap limit
                         instructions.Add(CilOpCodes.Ldstr, Diagnostic($"Unknown call target operand: {instruction.Operands[0]}"));
 
@@ -2482,7 +2490,12 @@ public static class IlGenerator
                         break;
                     }
                     else
+                    {
+                        context.AddWarning(
+                            $"NONVOID_RETURN_WITHOUT_VALUE Method={context.FullNameWithSignature} "
+                            + $"Index={instruction.Index}. A typed default is emitted only as a placeholder.");
                         PushDefaultOf(context.ReturnType, method);
+                    }
                 }
                 instructions.Add(CilOpCodes.Ret);
                 break;
@@ -2497,6 +2510,10 @@ public static class IlGenerator
                 break;
 
             case OpCode.IndirectJump:
+                context.AddWarning(
+                    $"TAIL_BRANCH_TARGET_UNRESOLVED Method={context.FullNameWithSignature} "
+                    + $"Target={instruction.Operands[0]} Index={instruction.Index}. "
+                    + "The generated return is a placeholder, not a recovered tail-call.");
                 instructions.Add(CilOpCodes.Ldstr, Diagnostic($"Unresolved indirect jump: {instruction.Operands[0]}"));
                 EmitUnrecoveredReturn(context, method, writeLine);
                 break;
