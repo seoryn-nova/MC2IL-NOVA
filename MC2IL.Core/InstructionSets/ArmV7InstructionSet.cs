@@ -28,6 +28,18 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
     private static readonly byte[] FreeFire1622SignedDividePltBytes =
         Convert.FromBase64String("O8aP4mLKjOIM8Lzl");
 
+    // The preload iterator uses the ARM EABI signed 64-bit divmod helper.
+    // Its 68-byte wrapper is XOR-0x1F encoded in the original text segment;
+    // the exact raw bytes, PLT stub, GOT relocation and two call sites are pinned.
+    private const ulong FreeFire1622PreloadDivModPltAddress = 0x0057F0DC;
+    private const ulong FreeFire1622PreloadDivModGotSlot = 0x040E10C8;
+    private const uint FreeFire1622PreloadDivModTarget = 0x007EF3D8;
+    private const int FreeFire1622PreloadDivModBodyLength = 68;
+    private const string FreeFire1622PreloadDivModBodySha256 =
+        "D9EE4A974380BABA972F6CF1653D533CB51FA82CF5F5B0FD4A68FC994DA7D0E1";
+    private static readonly byte[] FreeFire1622PreloadDivModPltBytes =
+        Convert.FromBase64String("O8aP4mHKjOLk/7zl");
+
     internal static bool MatchesFreeFire1622SignedDividePltFingerprint(
         ulong callerMethodPointer, ulong callSiteAddress, ulong callAddress,
         float metadataVersion, ReadOnlySpan<byte> pltBytes,
@@ -2163,7 +2175,8 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
             // can otherwise misidentify this PLT call as List<T>.get_Item. Rewrite it
             // only when the PLT bytes, R_ARM_RELATIVE GOT target and complete 220-byte
             // native __aeabi_idiv-style helper all match the pinned 2018/24.1 profile.
-            if (TryLiftFreeFire1622SignedDividePlt(address))
+            if (TryLiftFreeFire1622PreloadSignedDivideModPlt(address)
+                || TryLiftFreeFire1622SignedDividePlt(address))
                 return;
 
             if (TryGetMethodCandidates(address, out var candidates, out var matchedAddress))
@@ -2227,6 +2240,58 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
             // in r1, quotient returned in r0. The target body performs exactly that
             // operation; its zero-divisor path delegates to the runtime's idiv0 helper.
             Add(OpCode.Divide, Reg("r0"), Reg("r0"), Reg("r1")).OperandWidth = 32;
+            InvalidateCall();
+            return true;
+        }
+
+        private bool TryLiftFreeFire1622PreloadSignedDivideModPlt(ulong address)
+        {
+            if (method.UnderlyingPointer != 0x01F6641C
+                || address != FreeFire1622PreloadDivModPltAddress
+                || method.AppContext.MetadataVersion != 24.1f
+                || _currentNativeInstructionAddress is not (0x01F668E0 or 0x01F66B30))
+                return false;
+
+            var binary = method.AppContext.Binary;
+            if (!binary.IsLittleEndian
+                || !TryReadArmV7Bytes(binary, address, FreeFire1622PreloadDivModPltBytes.Length, out var plt)
+                || !TryReadArmV7Bytes(binary, FreeFire1622PreloadDivModGotSlot, sizeof(uint), out var got)
+                || !TryReadArmV7Bytes(binary, FreeFire1622PreloadDivModTarget,
+                    FreeFire1622PreloadDivModBodyLength, out var body)
+                || !plt.AsSpan().SequenceEqual(FreeFire1622PreloadDivModPltBytes)
+                || BinaryPrimitives.ReadUInt32LittleEndian(got) != FreeFire1622PreloadDivModTarget)
+                return false;
+
+            using var sha256 = SHA256.Create();
+            var digest = BitConverter.ToString(sha256.ComputeHash(body))
+                .Replace("-", string.Empty);
+            if (!string.Equals(digest, FreeFire1622PreloadDivModBodySha256, StringComparison.Ordinal))
+                return false;
+
+            // The pinned helper consumes signed 64-bit numerator r0:r1 and
+            // denominator r2:r3, returning quotient in r0:r1 and remainder in
+            // r2:r3 (AAPCS32 __aeabi_ldivmod result pair). Rebuild both managed
+            // results from the original inputs before writing either output pair.
+            var int64Type = method.AppContext.SystemTypes.SystemInt64Type;
+            var dividend = new LocalVariable($"preload_dividend_{_result.Count}",
+                Reg($"preload_dividend_{_result.Count}"), int64Type);
+            var divisor = new LocalVariable($"preload_divisor_{_result.Count}",
+                Reg($"preload_divisor_{_result.Count}"), int64Type);
+            var quotient = new LocalVariable($"preload_quotient_{_result.Count}",
+                Reg($"preload_quotient_{_result.Count}"), int64Type);
+            var remainder = new LocalVariable($"preload_remainder_{_result.Count}",
+                Reg($"preload_remainder_{_result.Count}"), int64Type);
+
+            Add(OpCode.PackInt64, dividend, int64Type, Reg("r0"), Reg("r1"));
+            Add(OpCode.PackInt64, divisor, int64Type, Reg("r2"), Reg("r3"));
+            Add(OpCode.Divide, quotient, dividend, divisor).OperandWidth = 64;
+            Add(OpCode.Modulo, remainder, dividend, divisor).OperandWidth = 64;
+
+            Add(OpCode.UnpackParameterWord, Reg("r0"), quotient, new Immediate(0)).OperandWidth = 32;
+            Add(OpCode.UnpackParameterWord, Reg("r1"), quotient, new Immediate(4)).OperandWidth = 32;
+            Add(OpCode.UnpackParameterWord, Reg("r2"), remainder, new Immediate(0)).OperandWidth = 32;
+            Add(OpCode.UnpackParameterWord, Reg("r3"), remainder, new Immediate(4)).OperandWidth = 32;
+
             InvalidateCall();
             return true;
         }
