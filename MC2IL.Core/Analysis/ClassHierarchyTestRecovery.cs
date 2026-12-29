@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using MC2IL.Core.Graphs;
@@ -35,12 +36,6 @@ internal static class ClassHierarchyTestRecovery
     private static void RecoverGuard(ISILControlFlowGraph graph, Block depthBlock)
     {
         var depthInstructions = depthBlock.Instructions.Where(i => i.OpCode != OpCode.Nop).ToArray();
-        void Trace(string stage, string detail)
-        {
-            if (method.ShouldTraceFfnovaSemantic)
-                Console.Error.WriteLine($"[FFNOVA_ARMV7_CLASS_HIERARCHY] method={method.FullName} block={depthBlock} stage={stage} {detail}");
-        }
-        Trace("DEPTH_BLOCK", $"type={depthBlock.BlockType} predecessors={depthBlock.Predecessors.Count} successors={depthBlock.Successors.Count} instructions={string.Join(" || ", depthInstructions.Select(i => i.ToString()))}");
         if (depthInstructions is not [var objectClassLoad, var targetClassLoad, var objectDepthLoad,
                 var targetDepthLoad, var depthComparison, var depthBranch]
             || LoadBase(objectClassLoad, 0, PointerSize) is not { Type: { } receiverType } receiver
@@ -134,7 +129,14 @@ internal static class ClassHierarchyTestRecovery
         const int hierarchyDepthOffset = 0xB8;
         const int hierarchyOffset = 0x64;
 
+        void Trace(string stage, string detail)
+        {
+            if (method.ShouldTraceFfnovaSemantic)
+                Console.Error.WriteLine($"[FFNOVA_ARMV7_CLASS_HIERARCHY] method={method.FullName} block={depthBlock} stage={stage} {detail}");
+        }
+
         var depthInstructions = depthBlock.Instructions.Where(i => i.OpCode != OpCode.Nop).ToArray();
+        Trace("DEPTH_BLOCK", $"type={depthBlock.BlockType} predecessors={depthBlock.Predecessors.Count} successors={depthBlock.Successors.Count} instructions={string.Join(" || ", depthInstructions.Select(i => i.ToString()))}");
         if (depthInstructions is not [var objectClassLoad, var targetClassLoad, var objectDepthLoad,
                 var targetDepthLoad, var depthComparison, var depthBranch]
             || LoadBase(objectClassLoad, 0, pointerSize) is not { Type: { } receiverType } receiver
