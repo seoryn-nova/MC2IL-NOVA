@@ -15,10 +15,18 @@ internal static class ClassHierarchyTestRecovery
 
     public static void Run(MethodAnalysisContext method)
     {
+        var graph = method.ControlFlowGraph!;
+        if (method.AppContext is { MetadataVersion: 24.1f, InstructionSet: ArmV7InstructionSet })
+        {
+            foreach (var block in graph.Blocks)
+                if (block.BlockType == BlockType.TwoWay)
+                    RecoverArmV7Guard(graph, block);
+            return;
+        }
+
         if (method.AppContext is not { MetadataVersion: 29, InstructionSet: NewArmV8InstructionSet })
             return;
 
-        var graph = method.ControlFlowGraph!;
         foreach (var block in graph.Blocks)
             if (block.BlockType == BlockType.TwoWay)
                 RecoverGuard(graph, block);
@@ -107,6 +115,100 @@ internal static class ClassHierarchyTestRecovery
                 if (instruction is { OpCode: OpCode.Move, Operands: [FieldReference field, LocalVariable value] }
                     && value == receiver && MetadataResolver.IsSameType(field.Field.FieldType, targetType))
                     instruction.SetOperand(1, match);
+            }
+    }
+
+
+    // Unity 2018.4 / metadata 24.1 ARMv7 uses a 32-bit Il2CppClass layout:
+    // typeHierarchyDepth at +0xB8 and typeHierarchy at +0x64. Require the
+    // complete native control-flow shape before rewriting it as a managed type test.
+    private static void RecoverArmV7Guard(ISILControlFlowGraph graph, Block depthBlock)
+    {
+        const int pointerSize = 4;
+        const int hierarchyDepthOffset = 0xB8;
+        const int hierarchyOffset = 0x64;
+
+        var depthInstructions = depthBlock.Instructions.Where(i => i.OpCode != OpCode.Nop).ToArray();
+        if (depthInstructions is not [var objectClassLoad, var targetClassLoad, var objectDepthLoad,
+                var targetDepthLoad, var depthComparison, var depthBranch]
+            || LoadBase(objectClassLoad, 0, pointerSize) is not { Type: { } receiverType } receiver
+            || !IlGenerator.IsManagedReference(receiverType)
+            || targetClassLoad is not { OpCode: OpCode.Move,
+                Operands: [LocalVariable targetClass, TypeAnalysisContext targetType] }
+            || targetClassLoad.MemoryAccessSize is not (null or pointerSize)
+            || targetType is not { Definition: not null, IsInterface: false, IsValueType: false, GenericParameters.Count: 0 }
+            || targetType.IsDelegate
+            || !ReferenceEquals(LoadBase(objectDepthLoad, hierarchyDepthOffset, 1), objectClassLoad.Destination)
+            || !ReferenceEquals(LoadBase(targetDepthLoad, hierarchyDepthOffset, 1), targetClass)
+            || targetDepthLoad.Destination is not LocalVariable targetDepth
+            || depthComparison is not { OpCode: OpCode.CheckLessUnsigned, OperandWidth: 32,
+                Operands: [LocalVariable depthCondition, LocalVariable actualDepth, LocalVariable requiredDepth] }
+            || actualDepth != objectDepthLoad.Destination || requiredDepth != targetDepth
+            || depthBranch is not { OpCode: OpCode.ConditionalJump, Operands: [Block depthFailure, LocalVariable depthTest] }
+            || depthTest != depthCondition || depthBlock.Successors.Count != 2
+            || !depthBlock.Successors.Contains(depthFailure))
+            return;
+
+        var membershipBlock = depthBlock.Successors.First(block => block != depthFailure);
+        var membershipInstructions = membershipBlock.Instructions.Where(i => i.OpCode != OpCode.Nop).ToArray();
+        if (membershipBlock.Predecessors is not [var predecessor] || predecessor != depthBlock
+            || membershipBlock.Successors.Count != 2
+            || membershipInstructions is not [var hierarchyLoad, var scaleDepth, var addAddress,
+                var ancestorLoad, var compareClass, var membershipBranch]
+            || !ReferenceEquals(LoadBase(hierarchyLoad, hierarchyOffset, pointerSize), objectClassLoad.Destination)
+            || scaleDepth is not { OpCode: OpCode.ShiftLeft, OperandWidth: 32,
+                Operands: [LocalVariable scaled, LocalVariable depth, Immediate { Value: 2 }] }
+            || depth != targetDepth
+            || addAddress is not { OpCode: OpCode.Add, OperandWidth: null or 32,
+                Operands: [LocalVariable ancestorAddress, LocalVariable hierarchy, LocalVariable offset] }
+            || hierarchy != hierarchyLoad.Destination || offset != scaled
+            || LoadBase(ancestorLoad, -pointerSize, pointerSize) != ancestorAddress
+            || compareClass is not { OpCode: OpCode.CheckEqual, OperandWidth: null or 32,
+                Operands: [LocalVariable condition, LocalVariable ancestor, var comparedType] }
+            || ancestor != ancestorLoad.Destination
+            || !(ReferenceEquals(comparedType, targetClass)
+                || comparedType is TypeAnalysisContext compared && MetadataResolver.IsSameType(compared, targetType))
+            || membershipBranch is not { OpCode: OpCode.ConditionalJump, Operands: [Block match, LocalVariable classTest] }
+            || !membershipBlock.Successors.Contains(match) || classTest != condition
+            || !HasCheckedReceiver(depthBlock, receiver))
+            return;
+
+        var miss = membershipBlock.Successors.First(block => block != match);
+        var replaced = new HashSet<Instruction>(depthInstructions.Concat(membershipInstructions));
+        var nativeLocals = new HashSet<LocalVariable>(replaced.Select(i => i.Destination).OfType<LocalVariable>());
+        if (graph.Instructions.Any(i => !replaced.Contains(i)
+                && (DeadCodeEliminator.UsedLocals(i).Any(nativeLocals.Contains)
+                    || i.Operands.Any(o => o is AddressOf address && ReferenceEquals(address.Target, receiver)))))
+            return;
+
+        // IsInstance yields null on failure. Invert the native success edge so the
+        // managed null comparison branches to the original miss block.
+        var matchedType = new LocalVariable("matchedType", ancestor.Register, targetType);
+        compareClass.OpCode = OpCode.CheckEqual;
+        compareClass.OperandWidth = null;
+        compareClass.SetOperands(condition, matchedType, new Immediate(0));
+        membershipBranch.SetOperand(0, miss);
+        membershipBlock.Instructions =
+        [
+            new Instruction(-1, OpCode.IsInstance, [matchedType, receiver, targetType]),
+            compareClass,
+            membershipBranch
+        ];
+
+        depthBranch.OpCode = OpCode.Jump;
+        depthBranch.SetOperands(membershipBlock);
+        depthBlock.Instructions = [depthBranch];
+        graph.RemoveEdge(depthBlock, depthFailure);
+        depthBlock.CalculateBlockType();
+
+        if (match.Predecessors is [var test] && test == membershipBlock)
+            foreach (var instruction in match.Instructions)
+            {
+                if (ReferenceEquals(instruction.Destination, receiver))
+                    break;
+                if (instruction is { OpCode: OpCode.Move, Operands: [FieldReference field, LocalVariable value] }
+                    && value == receiver && MetadataResolver.IsSameType(field.Field.FieldType, targetType))
+                    instruction.SetOperand(1, matchedType);
             }
     }
 
