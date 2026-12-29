@@ -1087,6 +1087,34 @@ public static class MetadataResolver
                     }
                 }
 
+                // ARMv7 IL2CPP sometimes materializes a static-field address with
+                // ADD (static_fields_base, constant_register) before the load/store.
+                // Recover only a proven constant ADD/copy chain rooted in static_fields.
+                if (method.AppContext.InstructionSet is ArmV7InstructionSet
+                    && method.AppContext.Binary.PointerSizeBytes == 4
+                    && method.AppContext.MetadataVersion == 24.1f)
+                {
+                    fieldAccessDefinitions ??= BuildFieldAccessDefinitionMap(instructions);
+                    if (TryResolveArmV7StaticFieldAddress(local, fieldAccessDefinitions,
+                            out var staticStorageBase, out var staticStorageOffset))
+                    {
+                        try
+                        {
+                            memory.Base = staticStorageBase;
+                            memory.Addend = checked(memory.Addend + staticStorageOffset);
+                            instruction.SetOperand(i, memory);
+                            local = staticStorageBase;
+                            if (traceFfnova)
+                                TraceFfnovaFieldResolution(method,
+                                    $"ARMV7_STATIC_ADDRESS_FOLD base={staticStorageBase.Name}; offset=0x{staticStorageOffset:X}; memory={memory}");
+                        }
+                        catch (OverflowException)
+                        {
+                            TraceFfnovaFieldResolution(method, "SKIP ARMv7 static address fold due to offset overflow");
+                        }
+                    }
+                }
+
                 if (local.Type == null)
                 {
                     TraceFfnovaFieldResolution(method, $"UNRESOLVED base type; addend=0x{memory.Addend:X}; local={local.Name}; register={local.Register}");
