@@ -256,7 +256,75 @@ public static class KeyFunctionRecovery
                 return arrayType.ElementType;
         }
 
+        // Unity 2018.4 / metadata 24.1 shared generic methods can obtain an
+        // Il2CppClass* for their sole method type argument through the hidden
+        // MethodInfo* generic-method context. Preserve the open generic parameter
+        // only when the complete SSA producer chain leads back to that exact
+        // hidden MethodInfo* argument. Methods with multiple generic parameters
+        // are deliberately left unresolved until their RGCTX argument index is
+        // proven; never guess between T and P.
+        if (ResolveSingleMethodGenericParameter(method, targetClassLocal) is { } genericType)
+            return genericType;
+
         return null;
+    }
+
+    private static TypeAnalysisContext? ResolveSingleMethodGenericParameter(
+        MethodAnalysisContext method, LocalVariable targetClassLocal)
+    {
+        var genericParameters = method.GenericParameters;
+        if (genericParameters.Count != 1
+            || genericParameters[0].Type != LibMC2IL.BinaryStructures.Il2CppTypeEnum.IL2CPP_TYPE_MVAR
+            || method.DeclaringType is not { } declaringType
+            || declaringType.GenericParameters.Count != 0)
+            return null;
+
+        var definitions = new Dictionary<LocalVariable, Instruction>();
+        foreach (var instruction in method.ControlFlowGraph!.Instructions)
+        {
+            if (instruction.Destination is LocalVariable destination)
+                definitions[destination] = instruction;
+        }
+
+        return IsMethodInfoGenericTypeArgument(targetClassLocal, definitions, maxDepth: 4)
+            ? genericParameters[0]
+            : null;
+    }
+
+    private static bool IsMethodInfoGenericTypeArgument(
+        LocalVariable local,
+        IReadOnlyDictionary<LocalVariable, Instruction> definitions,
+        int maxDepth)
+    {
+        if (maxDepth <= 0 || !definitions.TryGetValue(local, out var definition))
+            return false;
+
+        // One Unity 2018.4 call-site shape is:
+        //   local = [methodInfo + 0x18]
+        //   targetClass = [local + {0, 4}]
+        // A second observed shape materializes methodInfo + 0x18 with Add,
+        // then follows two pointer-sized loads before reaching the class.
+        if (definition.OpCode == OpCode.Move
+            && definition.Operands is [_, MemoryOperand
+            {
+                Base: LocalVariable baseLocal,
+                Index: null,
+                Scale: 0,
+                Addend: var addend
+            }])
+        {
+            if (baseLocal.IsMethodInfo)
+                return addend == 0x18;
+
+            if (addend is 0 or 4)
+                return IsMethodInfoGenericTypeArgument(baseLocal, definitions, maxDepth - 1);
+        }
+
+        if (definition.OpCode == OpCode.Add
+            && definition.Operands is [_, LocalVariable { IsMethodInfo: true }, Immediate { UnsignedValue: 0x18 }])
+            return true;
+
+        return false;
     }
 
     private static void RewriteArrayNew(Instruction instruction)
