@@ -134,7 +134,7 @@ internal static class ClassHierarchyTestRecovery
         //   [objectClass + 0xB8] -> objectDepth
         // Keep this order explicit; swapping the two silently rejects the real
         // Free Fire pattern because the compare operands are objectDepth,targetDepth.
-        if (depthInstructions is not [var objectClassLoad, var targetClassLoad, var targetDepthLoad,
+        if (depthInstructions is not [var targetClassLoad, var objectClassLoad, var targetDepthLoad,
                 var objectDepthLoad, var depthComparison, var depthBranch]
             || LoadBase(objectClassLoad, 0, pointerSize) is not { Type: { } receiverType } receiver
             || !IlGenerator.IsManagedReference(receiverType)
