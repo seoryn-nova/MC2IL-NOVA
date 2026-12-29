@@ -23,7 +23,7 @@ public static class MetadataResolver
         => method.AppContext.Binary.is32Bit && method.FullName is
             "COW.COWGameEntry::Awake"
             or "COW.COWGameEntry::RefreshConfigData"
-            or "COW.RoomCreateRuleManager::GetFirstMapConfig"
+            or "COW.RoomCreateRuleDataManager::GetFirstMapConfig"
             or "COW.RoomCreateRuleDataManager::GetCSShopWeaponList"
             or "COW.RoomCreateRuleDataManager::GetDropListConfigList"
             or "COW.RoomCreateRuleDataManager::LoadRoomCreateCSShop"
