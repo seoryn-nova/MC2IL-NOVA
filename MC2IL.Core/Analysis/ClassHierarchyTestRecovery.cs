@@ -255,7 +255,8 @@ internal static class ClassHierarchyTestRecovery
             Trace("CAST_FAILURE_REWRITE", castFailureDetail);
             graph.RemoveUnreachableBlocks();
         }
-        else if (!HasEquivalentNullFailurePaths(depthFailure, miss))
+        else if (!TryFindEquivalentNullFailureJoin(
+                     depthFailure, miss, out var nullFailureJoin, out var nullResultLocals))
         {
             Trace("NULL_FAILURE_REJECT",
                 $"depthFailure={depthFailure.ID} miss={miss.ID}; "
@@ -266,7 +267,9 @@ internal static class ClassHierarchyTestRecovery
         else
         {
             Trace("NULL_FAILURE_ACCEPT",
-                $"depthFailure={depthFailure.ID} and miss={miss.ID} converge through a move-only null-result bridge; preserve null-on-failure semantics");
+                $"depthFailure={depthFailure.ID} and miss={miss.ID} converge at B{nullFailureJoin!.ID}; "
+                + $"both paths prove null result local(s)={string.Join(",", nullResultLocals.Select(local => local.Name))}; "
+                + "only local-to-local/null moves and the one-way bridge are accepted");
         }
 
         var replaced = new HashSet<Instruction>(depthInstructions.Concat(membershipInstructions));
@@ -664,26 +667,107 @@ internal static class ClassHierarchyTestRecovery
         return string.Join(" -> ", descriptions);
     }
 
-    private static bool HasEquivalentNullFailurePaths(Block depthFailure, Block miss)
+    private static bool TryFindEquivalentNullFailureJoin(
+        Block depthFailure,
+        Block miss,
+        out Block? join,
+        out HashSet<LocalVariable> nullResultLocals)
     {
-        if (ReferenceEquals(depthFailure, miss))
-            return true;
+        join = null;
+        nullResultLocals = [];
 
-        // A common IL2CPP isinst sequence can encode the two failure cases
-        // differently: insufficient hierarchy depth branches directly to the
-        // continuation, while a failed ancestor comparison first copies null
-        // into the result local. Only collapse that shape when the membership
-        // miss block is a move-only bridge into the exact depth-failure block.
-        if (miss.Successors.Count != 1 || !ReferenceEquals(miss.Successors[0], depthFailure))
+        if (ReferenceEquals(depthFailure, miss))
+        {
+            join = miss;
+            return true;
+        }
+
+        // Some IL2CPP methods write null directly to the merge local on one
+        // failure edge, but use a temporary null local and a second Move on
+        // the other edge. Accept that only when both strictly move-only paths
+        // reach the same CFG join with at least one identical local proven null.
+        if (!TryTraceNullMovePath(depthFailure, out var depthPath)
+            || !TryTraceNullMovePath(miss, out var missPath))
             return false;
 
-        var instructions = miss.Instructions.Where(instruction => instruction.OpCode != OpCode.Nop).ToArray();
-        return instructions.Length > 0 && instructions.All(instruction =>
-            instruction.OpCode == OpCode.Move
-            && instruction.Destination is LocalVariable
-            && instruction.Operands.Count == 2
-            && (instruction.Operands[1] is Immediate { Value: 0 }
-                || instruction.Operands[1] is LocalVariable));
+        foreach (var (candidateJoin, depthNulls) in depthPath)
+        {
+            if (!missPath.TryGetValue(candidateJoin, out var missNulls))
+                continue;
+
+            depthNulls.IntersectWith(missNulls);
+            if (depthNulls.Count == 0)
+                continue;
+
+            join = candidateJoin;
+            nullResultLocals = depthNulls;
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool TryTraceNullMovePath(
+        Block start,
+        out Dictionary<Block, HashSet<LocalVariable>> statesAtEntry)
+    {
+        statesAtEntry = [];
+        var nullLocals = new HashSet<LocalVariable>();
+        var visited = new HashSet<Block>();
+        var current = start;
+
+        // Keep the accepted bridge deliberately small: real 1.62.2 paths
+        // are one to three blocks. No calls, stores, conditional branches,
+        // side effects, or multi-successor blocks are permitted.
+        for (var depth = 0; depth < 8; depth++)
+        {
+            if (!visited.Add(current))
+                return false;
+
+            statesAtEntry[current] = new HashSet<LocalVariable>(nullLocals);
+            var meaningful = current.Instructions
+                .Where(instruction => instruction.OpCode != OpCode.Nop)
+                .ToArray();
+
+            foreach (var instruction in meaningful)
+            {
+                if (instruction.OpCode == OpCode.Move
+                    && instruction.Destination is LocalVariable destination
+                    && instruction.Operands.Count == 2)
+                {
+                    switch (instruction.Operands[1])
+                    {
+                        case Immediate { Value: 0 }:
+                            nullLocals.Add(destination);
+                            break;
+                        case LocalVariable source when nullLocals.Contains(source):
+                            nullLocals.Add(destination);
+                            break;
+                        case LocalVariable:
+                            nullLocals.Remove(destination);
+                            break;
+                        default:
+                            return false;
+                    }
+                    continue;
+                }
+
+                if (instruction.OpCode == OpCode.Jump
+                    && instruction.Operands is [Block target]
+                    && ReferenceEquals(target, current.Successors.FirstOrDefault())
+                    && ReferenceEquals(instruction, meaningful.LastOrDefault()))
+                    continue;
+
+                return false;
+            }
+
+            if (current.Successors.Count != 1)
+                return false;
+
+            current = current.Successors[0];
+        }
+
+        return false;
     }
 
     private static LocalVariable? LoadBase(Instruction instruction, long offset, int size) =>
