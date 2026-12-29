@@ -727,6 +727,13 @@ internal static class ClassHierarchyTestRecovery
                 return false;
 
             statesAtEntry[current] = new HashSet<LocalVariable>(nullLocals);
+
+            // The first multi-predecessor block is the candidate failure-path
+            // join. Compare the null locals at its entry, then stop before
+            // reading post-join field stores, calls, or other shared work.
+            if (current.Predecessors.Count > 1)
+                return true;
+
             var meaningful = current.Instructions
                 .Where(instruction => instruction.OpCode != OpCode.Nop)
                 .ToArray();
