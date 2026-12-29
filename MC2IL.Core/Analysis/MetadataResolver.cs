@@ -2512,7 +2512,7 @@ public static class MetadataResolver
             return false;
 
         var pointerSize = method.AppContext.Binary.PointerSizeBytes;
-        int fieldSize;
+        long fieldSize;
         try
         {
             fieldSize = field.FieldType.IsValueType
