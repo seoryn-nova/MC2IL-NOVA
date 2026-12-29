@@ -121,34 +121,51 @@ public static class IlGenerator
             if (local.Type == null && InferUnknownArmV7ScaledPointerOffsetType(local, context) is { } offsetType)
                 local.Type = offsetType;
 
+        // Stack-slot SSA repair can produce a small cycle of Move aliases around
+        // iterator field addresses. Resolve address candidates to a fixpoint so a
+        // derived address (for example, this+52 then +4) can use a base inferred
+        // later in the local list.
+        bool inferredNativeAddress;
+        do
+        {
+            inferredNativeAddress = false;
+            foreach (var local in context.Locals)
+            {
+                if (local.Type != null && local.Type.FullName != "System.Object")
+                    continue;
+                if (!IsUnknownNativeAddress(local, context))
+                    continue;
+
+                local.Type = context.AppContext.SystemTypes.SystemIntPtrType;
+                inferredNativeAddress = true;
+            }
+        } while (inferredNativeAddress);
+
         var traceUnknownNativeAddress = string.Equals(
             Environment.GetEnvironmentVariable("MC2IL_TRACE_UNKNOWN_NATIVE_ADDRESS"),
             "1",
             StringComparison.Ordinal)
             && context.Name == "MoveNext"
             && context.DeclaringType?.FullName?.Contains("LoadPreloadResource") == true;
-        foreach (var local in context.Locals)
+        if (traceUnknownNativeAddress)
         {
-            var unknownNativeAddress = IsUnknownNativeAddress(local, context);
-            if (traceUnknownNativeAddress)
+            foreach (var local in context.Locals)
             {
                 var localDefinitions = graph.Instructions
                     .Where(instruction => ReferenceEquals(instruction.Destination, local))
                     .ToArray();
+                var aliasGroup = GetNativeAddressMoveAliasGroup(local, graph.Instructions);
                 var hasMemoryUse = graph.Instructions.Any(instruction =>
                     instruction.Operands.Any(operand => operand is MemoryOperand memory
-                        && ReferenceEquals(memory.Base, local)));
+                        && memory.Base is LocalVariable baseLocal
+                        && aliasGroup.Contains(baseLocal)));
                 if (localDefinitions.Any(instruction =>
-                        instruction.OpCode is OpCode.Add or OpCode.Subtract) || hasMemoryUse)
+                        instruction.OpCode is OpCode.Add or OpCode.Subtract or OpCode.Move) || hasMemoryUse)
                 {
                     Console.WriteLine(
-                        $"[FFNOVA_UNKNOWN_NATIVE_ADDRESS_DIAG] local={local.Name}; register={local.Register.Name}; type={local.Type?.FullName ?? "<null>"}; isThis={local.IsThis}; inferred={unknownNativeAddress}; memoryUse={hasMemoryUse}; definitions={string.Join(" || ", localDefinitions.Select(instruction => instruction.ToString()))}");
+                        $"[FFNOVA_UNKNOWN_NATIVE_ADDRESS_DIAG] local={local.Name}; register={local.Register.Name}; type={local.Type?.FullName ?? "<null>"}; isThis={local.IsThis}; inferred={local.Type?.FullName is "System.IntPtr"}; memoryUse={hasMemoryUse}; aliasGroup={string.Join(",", aliasGroup.Select(alias => alias.Name))}; definitions={string.Join(" || ", localDefinitions.Select(instruction => instruction.ToString()))}");
                 }
             }
-
-            if ((local.Type == null || local.Type.FullName == "System.Object")
-                && unknownNativeAddress)
-                local.Type = context.AppContext.SystemTypes.SystemIntPtrType;
         }
 
         // Map ISIL locals to IL
@@ -3785,19 +3802,72 @@ public static class IlGenerator
     private static bool IsUnknownNativeAddress(LocalVariable local, MethodAnalysisContext context)
     {
         var instructions = context.ControlFlowGraph!.Instructions;
-        var definitions = instructions.Where(instruction => ReferenceEquals(instruction.Destination, local)).ToArray();
-        if (definitions.Length == 0 || definitions.Any(instruction =>
-                instruction.OpCode is not (OpCode.Add or OpCode.Subtract)
-                || instruction.Operands is not [LocalVariable, var left, var right]
-                || !IsPointerArithmetic(left, right, local, instructions)
-                    && !IsPointerArithmetic(right, left, local, instructions)))
+        var aliasGroup = GetNativeAddressMoveAliasGroup(local, instructions);
+        var definitions = instructions
+            .Where(instruction => instruction.Destination is LocalVariable destination
+                && aliasGroup.Contains(destination))
+            .ToArray();
+        if (definitions.Length == 0)
             return false;
 
+        var pointerArithmeticDefinitions = 0;
+        foreach (var instruction in definitions)
+        {
+            if (instruction.OpCode is OpCode.Add or OpCode.Subtract
+                && instruction.Operands is [LocalVariable destination, var left, var right]
+                && (IsPointerArithmetic(left, right, destination, instructions)
+                    || IsPointerArithmetic(right, left, destination, instructions)))
+            {
+                pointerArithmeticDefinitions++;
+                continue;
+            }
+
+            // Moves are accepted only when they transfer a value within the same
+            // alias component. Any external value, constant initialization, load,
+            // call result, or unrelated operation invalidates the whole component.
+            if (instruction.OpCode == OpCode.Move
+                && instruction.Operands is [LocalVariable destination, LocalVariable source]
+                && aliasGroup.Contains(destination)
+                && aliasGroup.Contains(source))
+                continue;
+
+            return false;
+        }
+
+        if (pointerArithmeticDefinitions == 0)
+            return false;
+
+        // A group becomes a native address only when one of its aliases is actually
+        // dereferenced or used as an indirect-call target.
         return instructions.Any(instruction => instruction is
                 { OpCode: OpCode.IndirectCall, Operands: [LocalVariable target, ..] }
-                && ReferenceEquals(target, local)
-            || instruction.Operands.Any(operand => operand is MemoryOperand { Base: LocalVariable baseLocal }
-                && ReferenceEquals(baseLocal, local)));
+                && aliasGroup.Contains(target)
+            || instruction.Operands.Any(operand => operand is MemoryOperand
+                { Base: LocalVariable baseLocal } && aliasGroup.Contains(baseLocal)));
+    }
+
+    private static HashSet<LocalVariable> GetNativeAddressMoveAliasGroup(
+        LocalVariable local, List<Instruction> instructions)
+    {
+        var aliases = new HashSet<LocalVariable> { local };
+        bool changed;
+        do
+        {
+            changed = false;
+            foreach (var instruction in instructions)
+            {
+                if (instruction.OpCode != OpCode.Move
+                    || instruction.Operands is not [LocalVariable destination, LocalVariable source])
+                    continue;
+
+                if (aliases.Contains(destination) && aliases.Add(source))
+                    changed = true;
+                if (aliases.Contains(source) && aliases.Add(destination))
+                    changed = true;
+            }
+        } while (changed);
+
+        return aliases;
     }
 
     private static bool IsPointerArithmetic(IOperand pointerCandidate, IOperand offsetCandidate,
