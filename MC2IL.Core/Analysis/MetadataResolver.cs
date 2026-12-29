@@ -1424,13 +1424,28 @@ public static class MetadataResolver
 
                 instruction.SetOperand(i, resolved!);
 
-                // Preserve the metadata-proven types for the two exact coroutine
-                // fields whose register loads feed the ResourceID[] element-address
-                // chain. This lets ArrayRecovery prove both the array stride and
-                // the Int32 logical index without guessing pointer types.
+                // Once the exact metadata field path, byte offset and access width
+                // have been proven, its terminal field type is also authoritative
+                // for a Move result. Propagate only through the existing monotonic
+                // type-join helper: unknown locals are filled, compatible base
+                // references can be refined, and unrelated proven numeric/pointer
+                // categories remain untouched.
+                if (instruction.OpCode == OpCode.Move
+                    && instruction.Destination is LocalVariable fieldDestination
+                    && LocalVariables.PropagateProducedType(fieldDestination, fieldPath[^1].FieldType))
+                {
+                    if (traceFfnova)
+                        TraceFfnovaFieldResolution(method,
+                            $"METADATA_FIELD_VALUE_TYPE local={fieldDestination.Name}; "
+                            + $"field={fieldPath[^1].DeclaringType.FullName}::{fieldPath[^1].Name}; "
+                            + $"type={fieldPath[^1].FieldType.FullName}");
+                }
+
+                // Retain the original iterator-specific trace for the two fields
+                // that feed the ResourceID[] element-address chain.
                 if (method.FullName == "GCommon.GameEngine+<LoadGameProcess>c__Iterator3::MoveNext"
                     && instruction.OpCode == OpCode.Move
-                    && instruction.Destination is LocalVariable fieldDestination
+                    && instruction.Destination is LocalVariable iteratorFieldDestination
                     && fieldPath.Count == 1
                     && (fieldPath[0].Name is "<sceneList>__0" or "<i>__1")
                     && (fieldPath[0].Name == "<sceneList>__0"
@@ -1438,10 +1453,9 @@ public static class MetadataResolver
                             { ElementType.FullName: "GCommon.ResourceID" }
                         : fieldPath[0].FieldType.FullName == "System.Int32"))
                 {
-                    LocalVariables.PropagateProducedType(fieldDestination, fieldPath[0].FieldType);
                     if (traceFfnova)
                         TraceFfnovaFieldResolution(method,
-                            $"ARMV7_ITERATOR_FIELD_TYPE local={fieldDestination.Name}; "
+                            $"ARMV7_ITERATOR_FIELD_TYPE local={iteratorFieldDestination.Name}; "
                             + $"field={fieldPath[0].Name}; type={fieldPath[0].FieldType.FullName}");
                 }
 
