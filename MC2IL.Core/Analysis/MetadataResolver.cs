@@ -1027,6 +1027,84 @@ public static class MetadataResolver
         Dictionary<LocalVariable, Instruction[]>? iteratorFieldAddressDefinitions = null;
         Dictionary<Instruction, (Block Block, int Index)>? iteratorInstructionLocations = null;
 
+        // ARMv7 iterator state machines sometimes pass addresses of their own
+        // fields directly as ref/out call arguments. Those are not MemoryOperands,
+        // so the memory-field pass above cannot turn them into managed field refs.
+        // Rewrite only when the callee's ByRef<T> signature, this-relative reaching
+        // definition, unique metadata field offset, and unboxed field size all agree.
+        if (method.Name == "MoveNext"
+            && method.DeclaringType is { } iteratorDeclaringType
+            && IteratorFactoryRecovery.IsIteratorType(iteratorDeclaringType)
+            && method.AppContext.InstructionSet is ArmV7InstructionSet
+            && method.AppContext.Binary.is32Bit
+            && method.AppContext.MetadataVersion == 24.1f)
+        {
+            var addressDefinitions = BuildFieldAddressDefinitionMap(instructions);
+            var instructionLocations = BuildInstructionLocationMap(method.ControlFlowGraph!);
+            foreach (var call in instructions)
+            {
+                if (!call.IsCall || call.Operands.Count == 0
+                    || call.Operands[0] is not MethodAnalysisContext targetMethod
+                    || !instructionLocations.TryGetValue(call, out var callLocation))
+                    continue;
+
+                var firstArgumentIndex = call.OpCode == OpCode.Call
+                    ? targetMethod.IsStatic ? 2 : 3
+                    : targetMethod.IsStatic ? 1 : 2;
+
+                for (var parameterIndex = 0;
+                     parameterIndex < targetMethod.Parameters.Count
+                        && firstArgumentIndex + parameterIndex < call.Operands.Count;
+                     parameterIndex++)
+                {
+                    if (targetMethod.Parameters[parameterIndex].ParameterType
+                            is not ByRefTypeAnalysisContext { ElementType: { } parameterElementType }
+                        || call.Operands[firstArgumentIndex + parameterIndex]
+                            is not LocalVariable addressLocal
+                        || addressLocal.Type is not ByRefTypeAnalysisContext { ElementType: { } localElementType }
+                        || !IsSameType(parameterElementType, localElementType)
+                        || !TryResolveArmV7ThisAddressAtUse(
+                            addressLocal, callLocation.Block, callLocation.Index,
+                            instructionLocations, addressDefinitions, iteratorDeclaringType,
+                            new HashSet<(LocalVariable Local, Block Block, int BeforeIndex)>(),
+                            0, out var receiver, out var fieldOffset)
+                        || receiver == null
+                        || fieldOffset is < 0 or > int.MaxValue
+                        || FindUniqueInstanceFieldAtOffset(iteratorDeclaringType, (int)fieldOffset)
+                            is not { } field
+                        || !IsSameType(field.FieldType, parameterElementType))
+                        continue;
+
+                    long fieldSize;
+                    try
+                    {
+                        fieldSize = TypeSizes.UnboxedSize(
+                            field.FieldType, method.AppContext.Binary.PointerSizeBytes);
+                    }
+                    catch
+                    {
+                        continue;
+                    }
+
+                    var expectedSize = parameterElementType.IsValueType
+                        ? TypeSizes.UnboxedSize(parameterElementType, method.AppContext.Binary.PointerSizeBytes)
+                        : method.AppContext.Binary.PointerSizeBytes;
+                    if (fieldSize <= 0 || fieldSize != expectedSize)
+                        continue;
+
+                    call.SetOperand(
+                        firstArgumentIndex + parameterIndex,
+                        new AddressOf(new FieldReference(field, receiver, field.Offset)));
+                    if (traceFfnova)
+                        TraceFfnovaFieldResolution(method,
+                            $"ARMV7_ITERATOR_BYREF_FIELD_ARGUMENT call={call.Index}; "
+                            + $"callee={targetMethod.FullName}; parameter={parameterIndex}; "
+                            + $"receiver={receiver.Name}; field={field.DeclaringType.FullName}::{field.Name}; "
+                            + $"offset=0x{fieldOffset:X}; elementType={field.FieldType.FullName}; size={fieldSize}");
+                }
+            }
+        }
+
         foreach (var instruction in instructions)
         {
             for (var i = 0; i < instruction.Operands.Count; i++)
