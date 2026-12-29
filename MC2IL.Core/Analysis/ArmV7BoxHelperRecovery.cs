@@ -123,12 +123,12 @@ internal static class ArmV7BoxHelperRecovery
             return false;
         }
 
-        var sourceType = value.Type;
+        var sourceType = ResolveStoredValueType(method, value, new HashSet<LocalVariable>(), 0);
         var destinationType = destination.Type;
         Trace($"SHAPE destinationType={destinationType?.GetType().Name}:{destinationType?.FullName}; "
             + $"boxedType={boxedType.GetType().Name}:{boxedType.FullName}; boxedIsValue={boxedType.IsValueType}; "
             + $"sourceStorage={value}; sourceType={sourceType?.GetType().Name}:{sourceType?.FullName}; "
-            + $"sourceIsValue={sourceType?.IsValueType}");
+            + $"sourceIsValue={sourceType?.IsValueType}; declaredStorageType={value.Type?.FullName ?? "<unknown>"}");
 
         // This helper can also return a reference unchanged. Only rewrite the
         // observed value-type form, where the original byref register is proven
@@ -178,10 +178,56 @@ internal static class ArmV7BoxHelperRecovery
         // OpCode.Box consumes [destination, boxed type, byref value]. IlGenerator
         // already lowers this to a genuine CIL box instruction and loads the
         // value (not the managed pointer) from the address operand.
+        // A stack slot can be emitted without its own type even though its only
+        // reaching write is a typed Move from the recovered ResourceID array element.
+        // Preserve the proven type on that slot before emitting the box operation.
+        value.Type ??= sourceType;
         instruction.OpCode = OpCode.Box;
         instruction.SetOperands([destination, boxedType, new AddressOf(value)]);
         Trace($"ACCEPT Box type={boxedType.FullName}; sourceStorage={value}; destination={destination}.");
         return true;
+    }
+
+    private static TypeAnalysisContext? ResolveStoredValueType(
+        MethodAnalysisContext method,
+        LocalVariable storage,
+        HashSet<LocalVariable> visiting,
+        int depth)
+    {
+        if (storage.Type != null)
+            return storage.Type;
+        if (depth >= 16 || !visiting.Add(storage))
+            return null;
+
+        try
+        {
+            var definitions = method.ControlFlowGraph!.Instructions
+                .Where(instruction => ReferenceEquals(instruction.Destination, storage))
+                .ToArray();
+            if (definitions.Length == 0)
+                return null;
+
+            TypeAnalysisContext? resolved = null;
+            foreach (var definition in definitions)
+            {
+                if (definition is not { OpCode: OpCode.Move, Operands: [_, LocalVariable source] })
+                    return null;
+
+                var candidate = ResolveStoredValueType(method, source, visiting, depth + 1);
+                if (candidate == null)
+                    return null;
+                if (resolved != null
+                    && !string.Equals(resolved.FullName, candidate.FullName, StringComparison.Ordinal))
+                    return null;
+                resolved ??= candidate;
+            }
+
+            return resolved;
+        }
+        finally
+        {
+            visiting.Remove(storage);
+        }
     }
 
     private static TypeAnalysisContext? ResolveBoxedType(MethodAnalysisContext method, IOperand typeOperand)
