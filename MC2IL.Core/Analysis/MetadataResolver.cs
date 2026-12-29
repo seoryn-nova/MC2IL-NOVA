@@ -3180,6 +3180,13 @@ public static class MetadataResolver
         var vtableOffset = GetVTableOffset(method.AppContext);
         var invokeDataSize = 2L * pointerSize;
         var changed = false;
+        var traceVTable = method.FullName == "COW.COWGameEntry::RefreshConfigData";
+        var traceVTableCount = 0;
+        void TraceVTable(string message)
+        {
+            if (traceVTable && traceVTableCount++ < 500)
+                Console.WriteLine($"[FFNOVA_VTABLE_TRACE] {method.FullName}: {message}");
+        }
         var homeBlocks = new Dictionary<Instruction, Block>();
         foreach (var block in method.ControlFlowGraph!.Blocks)
             foreach (var instruction in block.Instructions)
@@ -3206,7 +3213,11 @@ public static class MetadataResolver
             var isTailCall = instruction.OpCode == OpCode.IndirectJump;
 
             if (SlotLoad(instruction.Operands[0]) is not { } target)
+            {
+                TraceVTable($"INDIRECT_SKIP no-slot-load; instruction={instruction}");
                 continue;
+            }
+            TraceVTable($"INDIRECT target={target}; call={instruction}; targetBaseType={(target.Base as LocalVariable)?.Type?.GetType().Name ?? "<none>"}:{(target.Base as LocalVariable)?.Type?.FullName ?? "<unknown>"}");
 
             // A generic method RGCTX entry can provide the exact MethodInfo. Its method pointer
             // is the first pointer-sized field, so only resolve a plain +0 load from a typed
@@ -3236,15 +3247,25 @@ public static class MetadataResolver
             }
 
             if (target.Base is not LocalVariable { Type: RuntimeClassTypeAnalysisContext { RepresentedType: { } receiverType } } klassLocal)
+            {
+                TraceVTable($"INDIRECT_SKIP no-runtime-class; targetBase={target.Base}; baseContext={(target.Base as LocalVariable)?.Type?.GetType().Name ?? "<none>"}");
                 continue;
+            }
 
             var offset = target.Addend - vtableOffset;
             if (offset < 0 || offset % invokeDataSize != 0)
+            {
+                TraceVTable($"INDIRECT_SKIP bad-slot-offset; addend=0x{target.Addend:X}; vtable=0x{vtableOffset:X}; invokeDataSize={invokeDataSize}");
                 continue;
+            }
 
             var slot = (int)(offset / invokeDataSize);
             if (ResolveVTableSlot(method.AppContext, receiverType, slot) is not { } resolved)
+            {
+                TraceVTable($"INDIRECT_SKIP unresolved-slot; receiver={receiverType.FullName}; slot={slot}; vtableCount={receiverType.Definition?.VtableCount}");
                 continue;
+            }
+            TraceVTable($"INDIRECT_RESOLVED receiver={receiverType.FullName}; slot={slot}; method={resolved.FullNameWithSignature}; target={target}; call={instruction}");
 
             var targetOperand = instruction.Operands[0];
             var assembly = resolved.DeclaringType?.DeclaringAssembly ?? method.DeclaringType?.DeclaringAssembly;
@@ -3282,17 +3303,23 @@ public static class MetadataResolver
             // The native call dispatched through this object's vtable. A reference-type
             // callvirt preserves dispatch and the null check performed by the klass load.
             var receiverIndex = instruction.OpCode == OpCode.CallVoid ? 1 : 2;
-            if (!receiverType.IsValueType && resolved is { IsVirtual: true, IsStatic: false, DeclaringType.IsValueType: false }
-                && instruction.Operands.Count > receiverIndex
+            var receiverMatches = instruction.Operands.Count > receiverIndex
                 && loads.TryGetValue(klassLocal, out var klassLoad)
                 && klassLoad is { Addend: 0, Base: LocalVariable klassReceiver }
-                && ReferenceEquals(FollowCopies(instruction.Operands[receiverIndex]), FollowCopies(klassReceiver)))
+                && ReferenceEquals(FollowCopies(instruction.Operands[receiverIndex]), FollowCopies(klassReceiver));
+            var canPreserveVirtualDispatch = !receiverType.IsValueType
+                && resolved is { IsVirtual: true, IsStatic: false, DeclaringType.IsValueType: false }
+                && receiverMatches;
+            TraceVTable($"DISPATCH method={resolved.FullNameWithSignature}; virtual={resolved.IsVirtual}; static={resolved.IsStatic}; receiverIndex={receiverIndex}; operandCount={instruction.Operands.Count}; klassLocal={klassLocal}; receiverMatches={receiverMatches}; canPreserve={canPreserveVirtualDispatch}");
+            if (canPreserveVirtualDispatch)
             {
                 instruction.NullCheckReceiver = true;
                 var targetRead = targetOperand is LocalVariable pointer
                     && definitions.TryGetValue(pointer, out var pointerRead) ? pointerRead : null;
-                if (instruction.Operands.Skip(receiverIndex + 1).Take(resolved.Parameters.Count)
-                    .All(argument => argument is LocalVariable or Immediate or StringLiteral or FloatLiteral or DoubleLiteral))
+                var argumentsSupported = instruction.Operands.Skip(receiverIndex + 1).Take(resolved.Parameters.Count)
+                    .All(argument => argument is LocalVariable or Immediate or StringLiteral or FloatLiteral or DoubleLiteral);
+                TraceVTable($"DISPATCH_ARGUMENTS supported={argumentsSupported}; targetRead={targetRead}; methodInfoRead={methodInfoRead}; klassRead={definitions[klassLocal]}");
+                if (argumentsSupported)
                     CollectDispatchLoads(instruction, definitions[klassLocal], targetRead, methodInfoRead);
             }
 
@@ -3322,10 +3349,14 @@ public static class MetadataResolver
             var first = block.Instructions.IndexOf(klassRead);
             var last = block.Instructions.IndexOf(call);
             if (first < 0 || first >= last)
+            {
+                TraceVTable($"COLLECT_SKIP bad-order block={block.ID}; first={first}; last={last}; klassRead={klassRead}; call={call}");
                 return;
+            }
 
             var checkedReceiver = klassRead.Operands[1] is MemoryOperand { Base: LocalVariable receiver }
                 && HasDirectNonNullEdge(block, receiver);
+            TraceVTable($"COLLECT_BEGIN block={block.ID}; first={first}; last={last}; predecessors={string.Join(",", block.Predecessors.Select(x => x.ID))}; checkedReceiver={checkedReceiver}; targetRead={targetRead}; methodInfoRead={methodInfoRead}");
             for (var i = first + 1; i < last; i++)
             {
                 var candidate = block.Instructions[i];
@@ -3348,10 +3379,12 @@ public static class MetadataResolver
                     continue;
                 }
 
+                TraceVTable($"COLLECT_STOP block={block.ID}; index={i}; candidate={candidate}; checkedReceiver={checkedReceiver}");
                 return;
             }
 
             discardableDispatchLoads.Add(klassRead);
+            TraceVTable($"COLLECT_ACCEPT klassRead={klassRead}; targetRead={targetRead}; methodInfoRead={methodInfoRead}; candidates={discardableDispatchLoads.Count}");
             if (targetRead != null && homeBlocks.TryGetValue(targetRead, out var targetBlock) && targetBlock == block)
                 discardableDispatchLoads.Add(targetRead);
             if (methodInfoRead != null && homeBlocks.TryGetValue(methodInfoRead, out var methodInfoBlock) && methodInfoBlock == block)
