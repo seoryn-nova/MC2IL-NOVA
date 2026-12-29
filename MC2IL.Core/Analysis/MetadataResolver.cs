@@ -2526,6 +2526,39 @@ public static class MetadataResolver
                     source, definitions, declaringType, visiting, depth + 1,
                     out receiver, out offset);
 
+            // IL2CPP loop latches can merge the same object-relative address
+            // through a register Phi. Accept it only when every incoming value
+            // resolves to the exact same receiver and byte offset. A divergent
+            // or partially unknown Phi remains unresolved.
+            if (definition.OpCode == OpCode.Phi && definition.Operands.Count > 1)
+            {
+                LocalVariable? mergedReceiver = null;
+                long? mergedOffset = null;
+                for (var operandIndex = 1; operandIndex < definition.Operands.Count; operandIndex++)
+                {
+                    if (definition.Operands[operandIndex] is not LocalVariable incoming
+                        || !TryResolveArmV7ThisAddress(
+                            incoming, definitions, declaringType, new HashSet<LocalVariable>(visiting),
+                            depth + 1, out var incomingReceiver, out var incomingOffset))
+                        return false;
+
+                    if (mergedReceiver != null
+                        && (!ReferenceEquals(mergedReceiver, incomingReceiver)
+                            || mergedOffset != incomingOffset))
+                        return false;
+
+                    mergedReceiver ??= incomingReceiver;
+                    mergedOffset ??= incomingOffset;
+                }
+
+                if (mergedReceiver == null || mergedOffset == null)
+                    return false;
+
+                receiver = mergedReceiver;
+                offset = mergedOffset.Value;
+                return true;
+            }
+
             if (definition is not { OpCode: OpCode.Add, OperandWidth: 32,
                     Operands: [_, LocalVariable baseAddress, var immediateOperand] }
                 || !TryResolveImmediateOperand(immediateOperand, definitions, out var addend)
