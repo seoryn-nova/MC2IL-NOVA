@@ -121,10 +121,35 @@ public static class IlGenerator
             if (local.Type == null && InferUnknownArmV7ScaledPointerOffsetType(local, context) is { } offsetType)
                 local.Type = offsetType;
 
+        var traceUnknownNativeAddress = string.Equals(
+            Environment.GetEnvironmentVariable("MC2IL_TRACE_UNKNOWN_NATIVE_ADDRESS"),
+            "1",
+            StringComparison.Ordinal)
+            && context.Name == "MoveNext"
+            && context.DeclaringType?.FullName?.Contains("LoadPreloadResource") == true;
         foreach (var local in context.Locals)
+        {
+            var unknownNativeAddress = IsUnknownNativeAddress(local, context);
+            if (traceUnknownNativeAddress)
+            {
+                var localDefinitions = graph.Instructions
+                    .Where(instruction => ReferenceEquals(instruction.Destination, local))
+                    .ToArray();
+                var hasMemoryUse = graph.Instructions.Any(instruction =>
+                    instruction.Operands.Any(operand => operand is MemoryOperand memory
+                        && ReferenceEquals(memory.Base, local)));
+                if (localDefinitions.Any(instruction =>
+                        instruction.OpCode is OpCode.Add or OpCode.Subtract) || hasMemoryUse)
+                {
+                    Console.WriteLine(
+                        $"[FFNOVA_UNKNOWN_NATIVE_ADDRESS_DIAG] local={local.Name}; register={local.Register.Name}; type={local.Type?.FullName ?? "<null>"}; isThis={local.IsThis}; inferred={unknownNativeAddress}; memoryUse={hasMemoryUse}; definitions={string.Join(" || ", localDefinitions.Select(instruction => instruction.ToString()))}");
+                }
+            }
+
             if ((local.Type == null || local.Type.FullName == "System.Object")
-                && IsUnknownNativeAddress(local, context))
+                && unknownNativeAddress)
                 local.Type = context.AppContext.SystemTypes.SystemIntPtrType;
+        }
 
         // Map ISIL locals to IL
         Dictionary<LocalVariable, CilLocalVariable> locals = [];
