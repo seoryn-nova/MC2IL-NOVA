@@ -55,6 +55,15 @@ public static class KeyFunctionRecovery
         var cfg = method.ControlFlowGraph!;
         var throwTopologyChanged = false;
 
+        // A freshly allocated SZARRAY has an exact runtime class. On IL2CPP ARMv7,
+        // native code sometimes reads array->klass and then klass->element_class
+        // solely to provide Object::IsInst with the element type. Once the caller's
+        // local is proven to be the result of this exact newarr, replace only the
+        // object-header load with its metadata class value. This removes an emitted
+        // Unsafe.Read of the managed object header without assuming the runtime type
+        // of arbitrary/covariant arrays.
+        RewriteExactAllocatedArrayClassPointerLoads(method);
+
         foreach (var instruction in cfg.Blocks.SelectMany(block => block.Instructions).ToList())
         {
             if (instruction.Operands is not [StringLiteral { Value: var keyFunction }, ..])
@@ -212,6 +221,76 @@ public static class KeyFunctionRecovery
 
         instruction.OpCode = OpCode.IsInstance;
         instruction.SetOperands(result, value, targetType);
+    }
+
+    private static void RewriteExactAllocatedArrayClassPointerLoads(MethodAnalysisContext method)
+    {
+        if (!method.AppContext.Binary.is32Bit || method.AppContext.MetadataVersion != 24.1f)
+            return;
+
+        var instructions = method.ControlFlowGraph!.Instructions;
+        var definitions = new Dictionary<LocalVariable, Instruction>();
+        foreach (var instruction in instructions)
+            if (instruction.Destination is LocalVariable destination)
+                definitions[destination] = instruction;
+
+        foreach (var instruction in instructions)
+        {
+            if (instruction is not
+                {
+                    OpCode: OpCode.Move,
+                    MemoryAccessSize: 4,
+                    Operands: [LocalVariable destination, MemoryOperand
+                    {
+                        Base: LocalVariable arrayObject,
+                        Index: null,
+                        Scale: 0,
+                        Addend: 0
+                    }]
+                })
+                continue;
+
+            if (ResolveExactAllocatedSzArrayType(arrayObject, definitions, new HashSet<LocalVariable>(), 8)
+                is not { } exactArrayType)
+                continue;
+
+            var runtimeClass = new RuntimeClassTypeAnalysisContext(
+                exactArrayType, exactArrayType.DeclaringAssembly);
+            destination.Type = runtimeClass;
+            instruction.SetOperands(destination, runtimeClass);
+        }
+    }
+
+    private static SzArrayTypeAnalysisContext? ResolveExactAllocatedSzArrayType(
+        LocalVariable local,
+        IReadOnlyDictionary<LocalVariable, Instruction> definitions,
+        HashSet<LocalVariable> visited,
+        int remainingDepth)
+    {
+        if (remainingDepth <= 0 || !visited.Add(local)
+            || !definitions.TryGetValue(local, out var definition))
+            return null;
+
+        if (definition is
+            {
+                OpCode: OpCode.NewArr,
+                Operands: [LocalVariable result, SzArrayTypeAnalysisContext arrayType, _]
+            }
+            && ReferenceEquals(result, local))
+            return arrayType;
+
+        // Follow only a direct SSA copy. A phi, field load, method result, or
+        // widened object/array assignment is not sufficient proof of exact type.
+        if (definition is
+            {
+                OpCode: OpCode.Move,
+                Operands: [LocalVariable result, LocalVariable source]
+            }
+            && ReferenceEquals(result, local))
+            return ResolveExactAllocatedSzArrayType(
+                source, definitions, visited, remainingDepth - 1);
+
+        return null;
     }
 
     private static TypeAnalysisContext? ResolveIsInstanceTargetType(
