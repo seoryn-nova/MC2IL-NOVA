@@ -22,6 +22,13 @@ public static class KeyFunctionRecovery
     ];
 
     //These all take the exception to throw as their only real argument.
+    private static readonly HashSet<string> ArrayNewFunctions =
+    [
+        nameof(BaseKeyFunctionAddresses.il2cpp_array_new_specific),
+        nameof(BaseKeyFunctionAddresses.il2cpp_vm_array_new_specific),
+        nameof(BaseKeyFunctionAddresses.SzArrayNew),
+    ];
+
     private static readonly HashSet<string> RaiseExceptionFunctions =
     [
         nameof(BaseKeyFunctionAddresses.il2cpp_raise_exception),
@@ -48,6 +55,8 @@ public static class KeyFunctionRecovery
 
             if (ObjectNewFunctions.Contains(keyFunction))
                 RewriteObjectNew(instruction);
+            else if (ArrayNewFunctions.Contains(keyFunction))
+                RewriteArrayNew(instruction);
             else if (keyFunction == nameof(BaseKeyFunctionAddresses.il2cpp_codegen_write_barrier))
                 RemoveWriteBarrier(instruction);
             else if (RaiseExceptionFunctions.Contains(keyFunction))
@@ -178,6 +187,18 @@ public static class KeyFunctionRecovery
         var byParameterCount = candidates.Where(m => m.Parameters.Count == count).ToList();
 
         return byParameterCount.Count == 1 ? byParameterCount[0] : null;
+    }
+
+    private static void RewriteArrayNew(Instruction instruction)
+    {
+        // SZArrayNew takes the Il2CppClass for T[] and the requested element count.
+        // Preserve the concrete SZArray type so the IL generator emits a real newarr.
+        if (instruction.OpCode != OpCode.Call
+            || instruction.Operands is not [_, var result, SzArrayTypeAnalysisContext arrayType, var length])
+            return;
+
+        instruction.OpCode = OpCode.NewArr;
+        instruction.SetOperands(result, arrayType, length);
     }
 
     private static void RewriteObjectNew(Instruction instruction)
