@@ -2190,7 +2190,20 @@ public static class MetadataResolver
         if (!conditionProved)
             return false;
 
-        if (checkedType is not { IsValueType: false })
+        var isExactNativeNullThrowHelper =
+            callInstruction.Operands[0] is Immediate nativeTarget
+            && nativeTarget.UnsignedValue == 0x0078F71CUL;
+
+        // Free Fire 1.62.2 ARMv7 uses this exact native helper after explicit
+        // null branches. Its callsites prove both the null branch and a zero
+        // first argument, but some optimized iterator receivers have no
+        // propagated TypeAnalysisContext. Do not relax type checks for any
+        // other helper or for any call lacking the CFG/zero proof above.
+        if (checkedType == null && isExactNativeNullThrowHelper)
+        {
+            Trace("ACCEPT exact 0x0078F71C null-throw helper with CFG-proven null receiver; receiver type unavailable.");
+        }
+        else if (checkedType is not { IsValueType: false })
         {
             Trace($"SKIP checked reference type is not a managed reference: {checkedType?.FullName ?? "<unknown>"}.");
             return false;
