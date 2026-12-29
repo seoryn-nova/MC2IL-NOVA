@@ -438,7 +438,9 @@ public class ArmV7KeyFunctionAddresses : BaseKeyFunctionAddresses
     [
         ("COW", "COWGameEntry", "Awake"),
         ("COW", "COWGameEntry", "Start"),
-        ("COW", "COWGameEntry", "RefreshConfigData"),
+        ("COW", "COWGameEntry", "RefreshPrezEnable"),
+        ("COW", "COWGameEntry", "OnApplicationQuit"),
+        ("COW", "COWGameEntry", "OnApplicationPause"),
     ];
 
     internal static int CountArrayNewSpecificPatterns(
