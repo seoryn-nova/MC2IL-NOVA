@@ -206,6 +206,8 @@ internal static class ClassHierarchyTestRecovery
                     targetType, out var castFailureDetail))
             {
                 Trace("CAST_FAILURE_REJECT", castFailureDetail);
+                method.AnalysisWarnings.Add(
+                    $"FFNOVA_ARMV7_CAST_FAILURE_REJECTED Method={method.FullNameWithSignature} {castFailureDetail}");
                 return;
             }
             Trace("CAST_FAILURE_REWRITE", castFailureDetail);
@@ -355,7 +357,16 @@ internal static class ClassHierarchyTestRecovery
 
             if (!ReferenceEquals(current, failureBlock) && current.Predecessors.Count != 1)
             {
-                detail = $"native cast failure helper path has an unexpected side entry at block {current.ID}";
+                static string DescribeBlock(Block block) =>
+                    $"B{block.ID}(pred=[{string.Join(",", block.Predecessors.Select(predecessor => predecessor.ID))}], " +
+                    $"succ=[{string.Join(",", block.Successors.Select(successor => successor.ID))}], " +
+                    $"ops=[{string.Join(",", block.Instructions.Where(instruction => instruction.OpCode != OpCode.Nop)
+                        .Select(instruction => $"{instruction.Index}:{instruction.OpCode}/{instruction.Operands.Count}"))}])";
+
+                detail = $"native cast failure helper path has an unexpected side entry: " +
+                    $"current={DescribeBlock(current)}; " +
+                    $"previous={DescribeBlock(pathBlocks[^1])}; " +
+                    $"depthFailure={DescribeBlock(depthFailure)}; miss={DescribeBlock(miss)}";
                 return false;
             }
 
