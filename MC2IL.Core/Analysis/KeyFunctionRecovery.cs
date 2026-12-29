@@ -270,9 +270,9 @@ public static class KeyFunctionRecovery
         if (definition is
             {
                 OpCode: OpCode.NewArr,
-                Operands: [LocalVariable result, SzArrayTypeAnalysisContext arrayType, _]
+                Operands: [LocalVariable newArrayResult, SzArrayTypeAnalysisContext arrayType, _]
             }
-            && ReferenceEquals(result, local))
+            && ReferenceEquals(newArrayResult, local))
             return arrayType;
 
         // Follow only a direct SSA copy. A phi, field load, method result, or
@@ -280,9 +280,9 @@ public static class KeyFunctionRecovery
         if (definition is
             {
                 OpCode: OpCode.Move,
-                Operands: [LocalVariable result, LocalVariable source]
+                Operands: [LocalVariable copyResult, LocalVariable source]
             }
-            && ReferenceEquals(result, local))
+            && ReferenceEquals(copyResult, local))
             return ResolveExactAllocatedSzArrayType(
                 source, definitions, visited, remainingDepth - 1);
 
