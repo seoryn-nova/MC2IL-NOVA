@@ -371,11 +371,16 @@ public static class MetadataInitGuardRemover
 
         // branchTarget is taken when the condition is true. The has_cctor bit
         // being set requires the cctor_finished check, not the initialized fast path.
-        merge = trueWhenSet
+        var selectedMerge = trueWhenSet
             ? guard.Successors.First(successor => !ReferenceEquals(successor, branchTarget))
             : branchTarget;
-        finishedCheck = guard.Successors.First(successor => !ReferenceEquals(successor, merge));
-        return !ReferenceEquals(merge, finishedCheck);
+        var selectedFinishedCheck = guard.Successors.First(successor => !ReferenceEquals(successor, selectedMerge));
+        if (ReferenceEquals(selectedMerge, selectedFinishedCheck))
+            return false;
+
+        merge = selectedMerge;
+        finishedCheck = selectedFinishedCheck;
+        return true;
     }
 
     private static bool TryGetArmV7SlowPath(
