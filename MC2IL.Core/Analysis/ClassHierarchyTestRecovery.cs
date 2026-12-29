@@ -19,8 +19,11 @@ internal static class ClassHierarchyTestRecovery
         var graph = method.ControlFlowGraph!;
         if (method.AppContext is { MetadataVersion: 24.1f, InstructionSet: ArmV7InstructionSet })
         {
-            foreach (var block in graph.Blocks)
-                if (block.BlockType == BlockType.TwoWay)
+            // Recovery may remove now-unreachable helper blocks from the CFG.
+            // Iterate over a stable snapshot and skip blocks removed by an earlier
+            // rewrite instead of mutating graph.Blocks during its enumerator.
+            foreach (var block in graph.Blocks.ToArray())
+                if (graph.Blocks.Contains(block) && block.BlockType == BlockType.TwoWay)
                     RecoverArmV7Guard(method, graph, block);
             return;
         }
