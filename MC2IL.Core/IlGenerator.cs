@@ -3835,8 +3835,8 @@ public static class IlGenerator
             // alias component. Any external value, constant initialization, load,
             // call result, or unrelated operation invalidates the whole component.
             if (instruction.OpCode == OpCode.Move
-                && instruction.Operands is [LocalVariable destination, LocalVariable source]
-                && aliasGroup.Contains(destination)
+                && instruction.Operands is [LocalVariable moveDestination, LocalVariable source]
+                && aliasGroup.Contains(moveDestination)
                 && aliasGroup.Contains(source))
                 continue;
 
