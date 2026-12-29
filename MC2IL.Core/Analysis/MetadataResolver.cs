@@ -3298,6 +3298,38 @@ public static class MetadataResolver
             var targetOperand = instruction.Operands[0];
             var assembly = resolved.DeclaringType?.DeclaringAssembly ?? method.DeclaringType?.DeclaringAssembly;
 
+            // Capture the paired MethodInfo load before AAPCS argument remapping. The
+            // remapper may remove/reorder the hidden argument; the native read still needs
+            // to be tracked so the dead-load pass can remove it when it has no other use.
+            Instruction? methodInfoRead = null;
+            LocalVariable? methodInfoLocal = null;
+            var methodInfoAmbiguous = false;
+            for (var i = 1; i < instruction.Operands.Count; i++)
+            {
+                if (SlotLoad(instruction.Operands[i]) is not { } methodInfoLoad
+                    || !ReferenceEquals(methodInfoLoad.Base, klassLocal)
+                    || methodInfoLoad.Addend != target.Addend + pointerSize
+                    || instruction.Operands[i] is not LocalVariable info
+                    || !definitions.TryGetValue(info, out var read))
+                    continue;
+
+                if (methodInfoLocal != null && !ReferenceEquals(methodInfoLocal, info))
+                {
+                    methodInfoAmbiguous = true;
+                    methodInfoRead = null;
+                    methodInfoLocal = null;
+                    break;
+                }
+
+                methodInfoLocal = info;
+                methodInfoRead = read;
+            }
+
+            if (methodInfoAmbiguous)
+                TraceVTable($"METHODINFO_CAPTURE ambiguous paired loads for target={target}");
+            else
+                TraceVTable($"METHODINFO_CAPTURE local={methodInfoLocal}; read={methodInfoRead}; expectedOffset=0x{target.Addend + pointerSize:X}");
+
             if (isTailCall)
             {
                 var callingConventions = resolved.AppContext.InstructionSet.CallingConventionResolver;
@@ -3313,20 +3345,16 @@ public static class MetadataResolver
                 resolved.AppContext.InstructionSet.CallingConventionResolver?.RemapRawArguments(instruction, resolved, method);
             }
 
-            Instruction? methodInfoRead = null;
-            // the MethodInfo field is also the same method, name it, for cleanliness and so it can
-            // serve as a hidden final parameter if needed
-            for (var i = 1; i < instruction.Operands.Count && assembly != null; i++)
-            {
-                if (SlotLoad(instruction.Operands[i]) is { } methodInfoLoad
-                    && ReferenceEquals(methodInfoLoad.Base, klassLocal)
-                    && methodInfoLoad.Addend == target.Addend + pointerSize)
-                {
-                    if (instruction.Operands[i] is LocalVariable info)
-                        definitions.TryGetValue(info, out methodInfoRead);
-                    instruction.SetOperand(i, new RuntimeMethodInfoAnalysisContext(resolved, assembly));
-                }
-            }
+            // Keep the symbolic MethodInfo annotation when the raw hidden operand survived
+            // remapping. If remapping consumed it, methodInfoRead above still identifies the
+            // exact native instruction for the dead-dispatch-load analysis.
+            if (methodInfoLocal != null && assembly != null)
+                for (var i = 1; i < instruction.Operands.Count; i++)
+                    if (ReferenceEquals(instruction.Operands[i], methodInfoLocal))
+                    {
+                        instruction.SetOperand(i, new RuntimeMethodInfoAnalysisContext(resolved, assembly));
+                        break;
+                    }
 
             // The native call dispatched through this object's vtable. A reference-type
             // callvirt preserves dispatch and the null check performed by the klass load.
