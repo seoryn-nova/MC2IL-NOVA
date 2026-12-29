@@ -362,8 +362,7 @@ internal static class ClassHierarchyTestRecovery
                 // resolved from that original native helper below.
                 if (instruction.OpCode == OpCode.Newobj)
                 {
-                    if (instruction.Destination is not LocalVariable
-                        || instruction.Operands is not [TypeAnalysisContext constructorType]
+                    if (instruction.Operands is not [LocalVariable, TypeAnalysisContext constructorType]
                         || constructorType.FullName != "System.InvalidCastException")
                     {
                         detail = $"native cast failure block {current.ID} contains an unexpected constructor: {instruction}";
@@ -450,8 +449,7 @@ internal static class ClassHierarchyTestRecovery
         {
             if (factoryOperation is not
                 {
-                    Operands: [TypeAnalysisContext constructorType],
-                    Destination: LocalVariable constructedException
+                    Operands: [LocalVariable constructedException, TypeAnalysisContext constructorType]
                 }
                 || !MetadataResolver.IsSameType(constructorType, thrownType))
             {
