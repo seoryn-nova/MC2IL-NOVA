@@ -780,6 +780,9 @@ public class IlGeneratorTests
         var firstValue = new LocalVariable("firstValue", new Register(null, "r5"), systemInt32);
         var secondValue = new LocalVariable("secondValue", new Register(null, "r6"), systemInt32);
         var unusedObjectOffset = new LocalVariable("unusedObjectOffset", new Register(null, "r7"));
+        var externalObject = new LocalVariable("externalObject", new Register(null, "r8"), systemObject);
+        var mixedAlias = new LocalVariable("mixedAlias", new Register(null, "r9"));
+        var mixedValue = new LocalVariable("mixedValue", new Register(null, "r10"), systemInt32);
 
         caller.ControlFlowGraph = new ISILControlFlowGraph([
             new Instruction(0, OpCode.Add, firstAddress, self, Imm(52)),
@@ -793,11 +796,15 @@ public class IlGeneratorTests
             new Instruction(8, OpCode.Move, firstValue, new MemoryOperand(mergedAddress)),
             new Instruction(9, OpCode.Move, secondValue, new MemoryOperand(derivedAddress)),
             new Instruction(10, OpCode.Add, unusedObjectOffset, self, Imm(16)),
-            new Instruction(11, OpCode.Return)
+            new Instruction(11, OpCode.Add, mixedAlias, self, Imm(24)),
+            new Instruction(12, OpCode.Move, mixedAlias, externalObject),
+            new Instruction(13, OpCode.Move, mixedValue, new MemoryOperand(mixedAlias)),
+            new Instruction(14, OpCode.Return)
         ]);
         caller.Locals = [
             self, derivedAddress, firstAddress, secondAddress, stackSlot,
-            mergedAddress, firstValue, secondValue, unusedObjectOffset
+            mergedAddress, firstValue, secondValue, unusedObjectOffset,
+            externalObject, mixedAlias, mixedValue
         ];
         caller.ParameterLocals = [self];
         caller.AnalysisWarnings = [];
@@ -841,6 +848,9 @@ public class IlGeneratorTests
         Assert.That(locals[caller.Locals.IndexOf(unusedObjectOffset)].VariableType.FullName,
             Is.EqualTo("System.Object"),
             "object-plus-constant without a proven native-memory use must not be reclassified");
+        Assert.That(locals[caller.Locals.IndexOf(mixedAlias)].VariableType.FullName,
+            Is.EqualTo("System.Object"),
+            "a candidate whose Move alias is also defined by an external managed-object value must not be reclassified");
         Assert.That(methodDefinition.CilMethodBody.ComputeMaxStack(), Is.GreaterThanOrEqualTo(1));
     }
 
