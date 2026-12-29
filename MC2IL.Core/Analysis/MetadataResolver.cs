@@ -1043,7 +1043,8 @@ public static class MetadataResolver
             var instructionLocations = BuildInstructionLocationMap(method.ControlFlowGraph!);
             foreach (var call in instructions)
             {
-                if (!call.IsCall || call.Operands.Count == 0
+                if (call.OpCode is not (OpCode.Call or OpCode.CallVoid)
+                    || call.Operands.Count == 0
                     || call.Operands[0] is not MethodAnalysisContext targetMethod
                     || !instructionLocations.TryGetValue(call, out var callLocation))
                     continue;
@@ -1095,10 +1096,10 @@ public static class MetadataResolver
                     call.SetOperand(
                         firstArgumentIndex + parameterIndex,
                         new AddressOf(new FieldReference(field, receiver, field.Offset)));
-                    if (traceFfnova)
-                        TraceFfnovaFieldResolution(method,
-                            $"ARMV7_ITERATOR_BYREF_FIELD_ARGUMENT call={call.Index}; "
-                            + $"callee={targetMethod.FullName}; parameter={parameterIndex}; "
+                    if (method.ShouldTraceFfnovaSemantic)
+                        Console.Error.WriteLine(
+                            $"[FFNOVA_ITERATOR_BYREF_FIELD_ARGUMENT] method={method.FullName}; "
+                            + $"call={call.Index}; callee={targetMethod.FullName}; parameter={parameterIndex}; "
                             + $"receiver={receiver.Name}; field={field.DeclaringType.FullName}::{field.Name}; "
                             + $"offset=0x{fieldOffset:X}; elementType={field.FieldType.FullName}; size={fieldSize}");
                 }
