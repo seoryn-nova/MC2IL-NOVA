@@ -1024,6 +1024,7 @@ public static class MetadataResolver
         Dictionary<LocalVariable, (LocalVariable Base, long Offset)>? fieldAddresses = null;
         Dictionary<LocalVariable, Instruction>? fieldAccessDefinitions = null;
         Dictionary<LocalVariable, Instruction>? uniqueFieldAccessDefinitions = null;
+        Dictionary<LocalVariable, Instruction[]>? iteratorFieldAddressDefinitions = null;
 
         foreach (var instruction in instructions)
         {
@@ -1115,6 +1116,28 @@ public static class MetadataResolver
                             TraceFfnovaFieldResolution(method, "SKIP ARMv7 static address fold due to offset overflow");
                         }
                     }
+                    else if (TryResolveArmV7IteratorFieldAddress(
+                                 method, local, memory.Addend, instruction.MemoryAccessSize,
+                                 iteratorFieldAddressDefinitions ??= BuildFieldAddressDefinitionMap(instructions),
+                                 out var iteratorReceiver, out var iteratorFieldOffset))
+                    {
+                        try
+                        {
+                            memory.Base = iteratorReceiver;
+                            memory.Addend = checked(memory.Addend + iteratorFieldOffset);
+                            instruction.SetOperand(i, memory);
+                            local = iteratorReceiver;
+                            if (traceFfnova)
+                                TraceFfnovaFieldResolution(method,
+                                    $"ARMV7_ITERATOR_FIELD_FOLD receiver={iteratorReceiver.Name}; "
+                                    + $"offset=0x{iteratorFieldOffset:X}; memory={memory}");
+                        }
+                        catch (OverflowException)
+                        {
+                            TraceFfnovaFieldResolution(method,
+                                "SKIP ARMv7 iterator field-address fold due to offset overflow");
+                        }
+                    }
                     else if (TryResolveArmV7LoadGameProcessFieldAddress(
                                  method, local,
                                  uniqueFieldAccessDefinitions ??= BuildUniqueFieldAccessDefinitionMap(instructions),
@@ -1128,13 +1151,13 @@ public static class MetadataResolver
                             local = sceneListReceiver;
                             if (traceFfnova)
                                 TraceFfnovaFieldResolution(method,
-                                    $"ARMV7_ITERATOR_FIELD_FOLD receiver={sceneListReceiver.Name}; "
+                                    $"ARMV7_ITERATOR_SCENE_LIST_FOLD receiver={sceneListReceiver.Name}; "
                                     + $"offset=0x{sceneListOffset:X}; memory={memory}");
                         }
                         catch (OverflowException)
                         {
                             TraceFfnovaFieldResolution(method,
-                                "SKIP ARMv7 iterator scene-list address fold due to offset overflow");
+                                "SKIP ARMv7 legacy scene-list address fold due to offset overflow");
                         }
                     }
                 }
@@ -2438,6 +2461,231 @@ public static class MetadataResolver
                 => ReferenceEquals(firstSource, secondSource) && firstOffset.Value == secondOffset.Value,
             _ => false
         };
+    }
+
+    private static Dictionary<LocalVariable, Instruction[]> BuildFieldAddressDefinitionMap(
+        List<Instruction> instructions) =>
+        instructions
+            .Where(instruction => instruction.Destination is LocalVariable)
+            .GroupBy(instruction => (LocalVariable)instruction.Destination!)
+            .ToDictionary(group => group.Key, group => group.ToArray());
+
+    private static bool TryResolveArmV7IteratorFieldAddress(
+        MethodAnalysisContext method,
+        LocalVariable address,
+        long memoryAddend,
+        int? memoryAccessSize,
+        IReadOnlyDictionary<LocalVariable, Instruction[]> definitions,
+        out LocalVariable receiver,
+        out long offset)
+    {
+        receiver = null!;
+        offset = 0;
+
+        if (method.Name != "MoveNext"
+            || method.DeclaringType is not { } declaringType
+            || !IteratorFactoryRecovery.IsIteratorType(declaringType)
+            || method.AppContext.InstructionSet is not ArmV7InstructionSet
+            || !method.AppContext.Binary.is32Bit
+            || method.AppContext.MetadataVersion != 24.1f
+            || memoryAccessSize is not { } accessSize)
+            return false;
+
+        if (!TryResolveArmV7ThisAddress(
+                address, definitions, declaringType, new HashSet<LocalVariable>(),
+                0, out var resolvedReceiver, out var resolvedOffset)
+            || resolvedReceiver == null)
+            return false;
+
+        long fieldOffset;
+        try
+        {
+            fieldOffset = checked(resolvedOffset + memoryAddend);
+        }
+        catch (OverflowException)
+        {
+            return false;
+        }
+
+        if (fieldOffset is < 0 or > int.MaxValue
+            || FindUniqueInstanceFieldAtOffset(declaringType, (int)fieldOffset) is not { } field)
+            return false;
+
+        var pointerSize = method.AppContext.Binary.PointerSizeBytes;
+        int fieldSize;
+        try
+        {
+            fieldSize = field.FieldType.IsValueType
+                ? TypeSizes.UnboxedSize(field.FieldType, pointerSize)
+                : pointerSize;
+        }
+        catch
+        {
+            return false;
+        }
+
+        if (fieldSize != accessSize)
+            return false;
+
+        receiver = resolvedReceiver;
+        offset = resolvedOffset;
+        if (method.ShouldTraceFfnovaSemantic)
+            Console.WriteLine(
+                $"[FFNOVA_ITERATOR_FIELD_ADDRESS_RESOLVED] method={method.FullName}; local={address.Name}; "
+                + $"receiver={receiver.Name}; addressOffset=0x{offset:X}; field={field.DeclaringType.FullName}::{field.Name}; "
+                + $"fieldOffset=0x{fieldOffset:X}; fieldType={field.FieldType.FullName}; accessSize={accessSize}");
+        return true;
+    }
+
+    private static bool TryResolveArmV7ThisAddress(
+        LocalVariable current,
+        IReadOnlyDictionary<LocalVariable, Instruction[]> definitions,
+        TypeAnalysisContext declaringType,
+        HashSet<LocalVariable> visiting,
+        int depth,
+        out LocalVariable receiver,
+        out long offset)
+    {
+        receiver = null!;
+        offset = 0;
+        if (depth >= 16)
+            return false;
+
+        if (!visiting.Add(current))
+            return true;
+
+        try
+        {
+            if (current.IsThis
+                && ReferenceEquals(current.Type, declaringType)
+                && IlGenerator.IsManagedReference(current.Type))
+            {
+                receiver = current;
+                return true;
+            }
+
+            if (!definitions.TryGetValue(current, out var currentDefinitions)
+                || currentDefinitions.Length == 0)
+                return false;
+
+            LocalVariable? mergedReceiver = null;
+            long? mergedOffset = null;
+            foreach (var definition in currentDefinitions)
+            {
+                if (definition.Destination is not LocalVariable destination
+                    || !ReferenceEquals(destination, current))
+                    return false;
+
+                if (!TryResolveArmV7ThisAddressDefinition(
+                        definition, definitions, declaringType, visiting, depth + 1,
+                        out var candidateReceiver, out var candidateOffset))
+                    return false;
+
+                // A recursive loop-back edge is neutral. At least one non-cyclic
+                // concrete definition must still establish the receiver and offset.
+                if (candidateReceiver == null)
+                    continue;
+
+                if (mergedReceiver != null
+                    && (!ReferenceEquals(mergedReceiver, candidateReceiver)
+                        || mergedOffset != candidateOffset))
+                    return false;
+
+                mergedReceiver ??= candidateReceiver;
+                mergedOffset ??= candidateOffset;
+            }
+
+            if (mergedReceiver == null || mergedOffset == null)
+                return false;
+
+            receiver = mergedReceiver;
+            offset = mergedOffset.Value;
+            return true;
+        }
+        finally
+        {
+            visiting.Remove(current);
+        }
+    }
+
+    private static bool TryResolveArmV7ThisAddressDefinition(
+        Instruction definition,
+        IReadOnlyDictionary<LocalVariable, Instruction[]> definitions,
+        TypeAnalysisContext declaringType,
+        HashSet<LocalVariable> visiting,
+        int depth,
+        out LocalVariable receiver,
+        out long offset)
+    {
+        receiver = null!;
+        offset = 0;
+
+        if (definition is { OpCode: OpCode.Move, Operands: [_, LocalVariable source] })
+            return TryResolveArmV7ThisAddress(
+                source, definitions, declaringType, visiting, depth + 1,
+                out receiver, out offset);
+
+        if (definition is { OpCode: OpCode.Phi, Operands.Count: > 1 })
+        {
+            LocalVariable? mergedReceiver = null;
+            long? mergedOffset = null;
+            for (var operandIndex = 1; operandIndex < definition.Operands.Count; operandIndex++)
+            {
+                if (definition.Operands[operandIndex] is not LocalVariable incoming
+                    || !TryResolveArmV7ThisAddress(
+                        incoming, definitions, declaringType, visiting, depth + 1,
+                        out var incomingReceiver, out var incomingOffset))
+                    return false;
+
+                if (incomingReceiver == null)
+                    continue;
+
+                if (mergedReceiver != null
+                    && (!ReferenceEquals(mergedReceiver, incomingReceiver)
+                        || mergedOffset != incomingOffset))
+                    return false;
+
+                mergedReceiver ??= incomingReceiver;
+                mergedOffset ??= incomingOffset;
+            }
+
+            if (mergedReceiver == null || mergedOffset == null)
+                return false;
+
+            receiver = mergedReceiver;
+            offset = mergedOffset.Value;
+            return true;
+        }
+
+        if (definition is not
+                { OpCode: OpCode.Add, OperandWidth: 32,
+                    Operands: [_, LocalVariable baseAddress, var immediateOperand] }
+            || !TryResolveArmV7ThisAddress(
+                baseAddress, definitions, declaringType, visiting, depth + 1,
+                out var baseReceiver, out var parentOffset)
+            || !TryResolveImmediateOperand(immediateOperand,
+                definitions.ToDictionary(pair => pair.Key,
+                    pair => pair.Value.Length == 1 ? pair.Value[0] : null!),
+                out var addend))
+            return false;
+
+        if (baseReceiver == null)
+            return true;
+
+        try
+        {
+            var resolvedOffset = checked(parentOffset + addend);
+            if (resolvedOffset is < 0 or > int.MaxValue)
+                return false;
+
+            receiver = baseReceiver;
+            offset = resolvedOffset;
+            return true;
+        }
+        catch (OverflowException)
+        {
+            return false;
+        }
     }
 
     private static bool TryResolveArmV7LoadGameProcessFieldAddress(
