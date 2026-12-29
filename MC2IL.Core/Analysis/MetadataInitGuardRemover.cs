@@ -196,6 +196,17 @@ public static class MetadataInitGuardRemover
                     allowVerifiedUnity2018HalfwordFlag,
                     out var flagLoad, out var klass, out var trueWhenSet))
             {
+                if (TryRemoveArmV7FinishedOnlyGuard(
+                        cfg, guard, condition, definitions, cctorFinishedOffset,
+                        rawClassInitTargets, out var finishedOnlyLoad, out var finishedOnlyReason))
+                {
+                    if (traceTarget)
+                        Console.WriteLine($"[ARMV7_CCTOR_FINISHED_ONLY_REMOVE] guard={guard.ID}; load={finishedOnlyLoad}; reason={finishedOnlyReason}");
+                    discardedLoads.Add(finishedOnlyLoad);
+                    removedGuardCount++;
+                    continue;
+                }
+
                 if (traceTarget)
                 {
                     var chain = new List<string>();
@@ -211,7 +222,7 @@ public static class MetadataInitGuardRemover
                     }
                     Console.WriteLine(
                         $"[ARMV7_CCTOR_REJECT] guard={guard.ID}; condition={condition}; "
-                        + $"chain={string.Join(" || ", chain)}");
+                        + $"chain={string.Join(" || ", chain)}; finished-only={finishedOnlyReason}");
                 }
                 TraceSkip("has-cctor-test-not-recognized");
                 continue;
@@ -387,6 +398,75 @@ public static class MetadataInitGuardRemover
         // exact values tested by the surrounding guard. If several such paths exist,
         // their common target is retained as additional corroboration.
         return new HashSet<ulong>(matches.Where(pair => pair.Value.Count >= 1).Select(pair => pair.Key));
+    }
+
+    private static bool TryRemoveArmV7FinishedOnlyGuard(
+        ISILControlFlowGraph cfg,
+        Block guard,
+        LocalVariable condition,
+        Dictionary<LocalVariable, Instruction> definitions,
+        long cctorFinishedOffset,
+        HashSet<ulong> validatedClassInitTargets,
+        out Instruction finishedLoad,
+        out string rejectionReason)
+    {
+        finishedLoad = null!;
+        rejectionReason = string.Empty;
+        if (validatedClassInitTargets.Count == 0
+            || guard.Successors.Count != 2
+            || guard.Instructions.LastOrDefault() is not
+                { OpCode: OpCode.ConditionalJump, Operands: [Block ready, LocalVariable branchCondition] }
+            || !ReferenceEquals(branchCondition, condition)
+            || !guard.Successors.Contains(ready)
+            || !definitions.TryGetValue(condition, out var comparison)
+            || comparison is not { OpCode: OpCode.CheckNotEqual, Operands: [_, LocalVariable value, Immediate { Value: 0 }] }
+            || !definitions.TryGetValue(value, out finishedLoad)
+            || finishedLoad is not { OpCode: OpCode.Move, MemoryAccessSize: 4, Operands: [_, MemoryOperand
+                { Base: LocalVariable klass, Index: null, Scale: 0, Addend: var finishedOffset }] }
+            || finishedOffset != cctorFinishedOffset)
+        {
+            rejectionReason = "not an exact cctor_finished != 0 guard";
+            return false;
+        }
+
+        var slow = guard.Successors.First(successor => !ReferenceEquals(successor, ready));
+        if (slow.Predecessors is not [var predecessor] || !ReferenceEquals(predecessor, guard)
+            || slow.Successors is not [var continuation] || !ReferenceEquals(continuation, ready))
+        {
+            rejectionReason = $"slow path does not uniquely reconverge: predecessors={slow.Predecessors.Count}, successors={slow.Successors.Count}";
+            return false;
+        }
+
+        if (!guard.Instructions.All(instruction => instruction == comparison || instruction == finishedLoad
+                || instruction is { OpCode: OpCode.ConditionalJump }
+                || IsSideEffectFree(instruction)
+                    && instruction is not { OpCode: OpCode.Move, Operands: [_, MemoryOperand] }))
+        {
+            rejectionReason = "guard contains an unverified side effect";
+            return false;
+        }
+
+        bool IsVerifiedCall(Instruction candidate) =>
+            IsValidatedArmV7ClassInitCall(candidate, validatedClassInitTargets, klass, value, definitions);
+
+        if (!TryCollectRegion(cfg, guard, slow, ready, false, null, null, out var region,
+                additionalClassInitCall: IsVerifiedCall,
+                additionalRuntimeMemoryLoad: candidate =>
+                    IsEquivalentStaticFieldReload(candidate, guard, ready, [slow], definitions, klass)))
+        {
+            rejectionReason = "class-init slow path failed bounded region/data-flow validation";
+            return false;
+        }
+
+        if (!region.SelectMany(block => block.Instructions).Any(IsVerifiedCall))
+        {
+            rejectionReason = "validated Class::Init call is absent from slow path";
+            return false;
+        }
+
+        Excise(cfg, guard, slow, ready, region);
+        rejectionReason = $"verified Class::Init target(s)={string.Join(",", validatedClassInitTargets.Select(target => $"0x{target:X}"))}";
+        return true;
     }
 
     internal static bool TryResolveArmV7ClassInitConvergence(
