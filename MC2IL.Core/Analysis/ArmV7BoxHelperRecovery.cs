@@ -62,34 +62,91 @@ internal static class ArmV7BoxHelperRecovery
 
     internal static bool TryRewrite(MethodAnalysisContext method, Instruction instruction)
     {
-        var appContext = method.AppContext;
-        if (appContext.InstructionSet is not ArmV7InstructionSet
-            || appContext.MetadataVersion != 24.1f
-            || !appContext.Binary.IsLittleEndian
-            || instruction.OpCode != OpCode.Call
-            || instruction.Operands.Count < 4
+        if (instruction.Operands.Count == 0
             || instruction.Operands[0] is not Immediate target
-            || target.UnsignedValue != FreeFire1622BoxHelperAddress
-            || instruction.Operands[1] is not LocalVariable destination
-            || instruction.Operands[2] is not TypeAnalysisContext boxedType
-            || instruction.Operands[3] is not AddressOf { Target: LocalVariable value })
+            || target.UnsignedValue != FreeFire1622BoxHelperAddress)
             return false;
+
+        void Trace(string message)
+            => Console.WriteLine(
+                $"[FFNOVA_BOX_HELPER_TRACE] Method={method.FullNameWithSignature} {message}");
+
+        var appContext = method.AppContext;
+        Trace($"ENTER opcode={instruction.OpCode}; operands={instruction.Operands.Count}; "
+            + $"values=[{string.Join(" | ", instruction.Operands)}]");
+
+        if (appContext.InstructionSet is not ArmV7InstructionSet)
+        {
+            Trace($"REJECT instructionSet={appContext.InstructionSet.GetType().Name}");
+            return false;
+        }
+        if (appContext.MetadataVersion != 24.1f || !appContext.Binary.IsLittleEndian)
+        {
+            Trace($"REJECT metadata={appContext.MetadataVersion}; littleEndian={appContext.Binary.IsLittleEndian}");
+            return false;
+        }
+        if (instruction.OpCode != OpCode.Call || instruction.Operands.Count < 4)
+        {
+            Trace($"REJECT opcode={instruction.OpCode}; operandCount={instruction.Operands.Count}");
+            return false;
+        }
+        if (instruction.Operands[1] is not LocalVariable destination)
+        {
+            Trace($"REJECT destinationClrType={instruction.Operands[1].GetType().FullName}");
+            return false;
+        }
+        if (instruction.Operands[2] is not TypeAnalysisContext boxedType)
+        {
+            Trace($"REJECT typeArgumentClrType={instruction.Operands[2].GetType().FullName}; "
+                + $"typeArgument={instruction.Operands[2]}");
+            return false;
+        }
+        if (instruction.Operands[3] is not AddressOf { Target: LocalVariable value })
+        {
+            Trace($"REJECT sourceClrType={instruction.Operands[3].GetType().FullName}; "
+                + $"source={instruction.Operands[3]}");
+            return false;
+        }
+
+        var sourceType = value.Type;
+        var destinationType = destination.Type;
+        Trace($"SHAPE destinationType={destinationType?.GetType().Name}:{destinationType?.FullName}; "
+            + $"boxedType={boxedType.GetType().Name}:{boxedType.FullName}; boxedIsValue={boxedType.IsValueType}; "
+            + $"sourceType={sourceType?.GetType().Name}:{sourceType?.FullName}; "
+            + $"sourceIsValue={sourceType?.IsValueType}");
 
         // This helper can also return a reference unchanged. Only rewrite the
         // observed value-type form, where the managed byref's exact type matches
         // the explicit Il2CppClass/Type argument at the callsite.
-        if (!boxedType.IsValueType
-            || value.Type is not { IsValueType: true } sourceType
-            || !string.Equals(sourceType.FullName, boxedType.FullName, StringComparison.Ordinal)
-            || destination.Type is not { FullName: "System.Object" })
+        if (!boxedType.IsValueType)
+        {
+            Trace("REJECT boxed type is not a value type.");
             return false;
+        }
+        if (sourceType is not { IsValueType: true }
+            || !string.Equals(sourceType.FullName, boxedType.FullName, StringComparison.Ordinal))
+        {
+            Trace("REJECT source byref does not carry the exact boxed value type.");
+            return false;
+        }
+        if (destinationType is not { FullName: "System.Object" })
+        {
+            Trace("REJECT destination is not System.Object.");
+            return false;
+        }
 
         if (!appContext.Binary.TryMapVirtualAddressToRaw(FreeFire1622BoxHelperAddress, out var rawOffset))
+        {
+            Trace("REJECT helper address is not file-backed.");
             return false;
+        }
 
         var content = appContext.Binary.GetRawBinaryContent();
         if (rawOffset < 0 || rawOffset > content.Length - FreeFire1622BoxHelperBytes.Length)
+        {
+            Trace($"REJECT helper bytes out of range rawOffset={rawOffset}; length={content.Length}.");
             return false;
+        }
 
         var nativeBytes = content.Slice((int)rawOffset, FreeFire1622BoxHelperBytes.Length);
         if (!MatchesFreeFire1622BoxHelperFingerprint(
@@ -98,7 +155,10 @@ internal static class ArmV7BoxHelperRecovery
                 appContext.Binary.IsLittleEndian,
                 FreeFire1622BoxHelperAddress,
                 nativeBytes))
+        {
+            Trace("REJECT original 148-byte helper fingerprint mismatch.");
             return false;
+        }
 
         // OpCode.Box consumes [destination, boxed type, byref value]. IlGenerator
         // already lowers this to a genuine CIL box instruction and loads the
@@ -106,6 +166,7 @@ internal static class ArmV7BoxHelperRecovery
         var byrefValue = instruction.Operands[3];
         instruction.OpCode = OpCode.Box;
         instruction.SetOperands([destination, boxedType, byrefValue]);
+        Trace($"ACCEPT Box type={boxedType.FullName}; source={value}; destination={destination}.");
         return true;
     }
 }
