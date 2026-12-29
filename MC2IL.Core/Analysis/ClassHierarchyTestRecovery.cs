@@ -511,8 +511,11 @@ internal static class ClassHierarchyTestRecovery
         // call that remains reachable (for example an independent unwind cleanup).
         graph.RemoveUnreachableBlocks();
         var reachableInstructions = new HashSet<Instruction>(graph.Instructions);
-        var removedCallWarnings = callInstructions
-            .Where(instruction => !reachableInstructions.Contains(instruction))
+        var removedCallWarnings = helperOperations
+            .Where(instruction => instruction.IsCall
+                && instruction.Operands.Count > 0
+                && instruction.Operands[0] is Immediate
+                && !reachableInstructions.Contains(instruction))
             .Select(instruction =>
             {
                 var target = (Immediate)instruction.Operands[0];
