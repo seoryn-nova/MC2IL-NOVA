@@ -113,6 +113,15 @@ public static class IlGenerator
             if (local.Type == null && InferUnknownMemoryLoadType(local, context) is { } inferredType)
                 local.Type = inferredType;
 
+        // Recover scalar integer results of native Add/Subtract operations when
+        // every definition preserves the same known integral operand type. This
+        // prevents stack-category mismatches for 32-bit counters loaded from
+        // iterator fields, while explicitly excluding IntPtr/UIntPtr arithmetic.
+        foreach (var local in context.Locals)
+            if ((local.Type == null || local.Type.FullName == "System.Object")
+                && InferUnknownIntegerArithmeticType(local, context) is { } arithmeticType)
+                local.Type = arithmeticType;
+
         // ARMv7 IL2CPP frequently scales a type-hierarchy depth by four before
         // adding it to an unknown native hierarchy pointer. Keep that scaled
         // offset an I4 local instead of falling back to System.Object. Require
@@ -3680,6 +3689,57 @@ public static class IlGenerator
         instructions.Add(CilOpCodes.Initobj, type.ToTypeSignature().ToTypeDefOrRef());
         instructions.Add(CilOpCodes.Ldloc, value);
     }
+
+    private static TypeAnalysisContext? InferUnknownIntegerArithmeticType(
+        LocalVariable local, MethodAnalysisContext context)
+    {
+        var instructions = context.ControlFlowGraph!.Instructions;
+        var definitions = instructions
+            .Where(instruction => ReferenceEquals(instruction.Destination, local))
+            .ToArray();
+        if (definitions.Length == 0)
+            return null;
+
+        TypeAnalysisContext? inferredType = null;
+        foreach (var instruction in definitions)
+        {
+            if (instruction is not
+                {
+                    OpCode: OpCode.Add or OpCode.Subtract,
+                    Operands: [LocalVariable, var left, var right]
+                })
+                return null;
+
+            var leftType = OperandType(left);
+            var rightType = OperandType(right);
+            TypeAnalysisContext? candidate = null;
+
+            if (right is Immediate && IsIntegralArithmeticType(leftType))
+                candidate = leftType;
+            else if (left is Immediate && IsIntegralArithmeticType(rightType))
+                candidate = rightType;
+            else if (IsIntegralArithmeticType(leftType)
+                && IsIntegralArithmeticType(rightType)
+                && leftType!.FullName == rightType!.FullName)
+                candidate = leftType;
+
+            if (candidate == null)
+                return null;
+
+            if (inferredType != null && inferredType.FullName != candidate.FullName)
+                return null;
+
+            inferredType = candidate;
+        }
+
+        return inferredType;
+    }
+
+    private static bool IsIntegralArithmeticType(TypeAnalysisContext? type) =>
+        type?.FullName is "System.Byte" or "System.SByte"
+            or "System.Int16" or "System.UInt16"
+            or "System.Int32" or "System.UInt32"
+            or "System.Int64" or "System.UInt64";
 
     private static TypeAnalysisContext? InferUnknownMemoryLoadType(LocalVariable local, MethodAnalysisContext context)
     {
