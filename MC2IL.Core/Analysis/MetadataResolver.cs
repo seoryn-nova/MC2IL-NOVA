@@ -2118,7 +2118,9 @@ public static class MetadataResolver
         var firstArgument = callInstruction.Operands.Count > firstArgumentIndex
             ? callInstruction.Operands[firstArgumentIndex]
             : null;
-        Trace($"ENTER opcode={callInstruction.OpCode}; operands={callInstruction.Operands.Count}; "
+        var nativeCallAddress = callInstruction.NativeAddress is { } nativeAddress
+            ? $"0x{nativeAddress:X8}" : "<none>";
+        Trace($"ENTER nativeAddress={nativeCallAddress}; opcode={callInstruction.OpCode}; operands={callInstruction.Operands.Count}; "
             + $"firstArgumentIndex={firstArgumentIndex}; firstArgument={firstArgument}; call={callInstruction}");
         if (!TryResolveImmediateOperand(firstArgument, definitions, out var firstArgumentValue)
             || firstArgumentValue != 0)
