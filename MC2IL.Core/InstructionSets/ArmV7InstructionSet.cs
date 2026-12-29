@@ -9,6 +9,8 @@ using MC2IL.Core.Il2CppApiFunctions;
 using MC2IL.Core.ISIL;
 using MC2IL.Core.Model.Contexts;
 using MC2IL.Core.Utils;
+using LibMC2IL;
+using LibMC2IL.Elf;
 
 namespace MC2IL.Core.InstructionSets;
 
@@ -326,6 +328,14 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
 
         public List<Instruction> Lift()
         {
+            var wordJumpTables = ArmV7WordJumpTable.Find(native, method.AppContext.Binary, _thumb);
+            var jumpTablesBySetup = wordJumpTables.ToDictionary(table => unchecked((long)table.SetupAddress));
+            var jumpTablesByScale = wordJumpTables.ToDictionary(table => unchecked((long)table.ScaleAddress));
+            var jumpTablesByLoad = wordJumpTables.ToDictionary(table => unchecked((long)table.LoadAddress));
+            var jumpTablesByDispatch = wordJumpTables.ToDictionary(table => unchecked((long)table.DispatchAddress));
+            var jumpTableDataAddresses = wordJumpTables.SelectMany(table => table.TableWordAddresses)
+                .Select(address => unchecked((long)address)).ToHashSet();
+
             var resetAt = new HashSet<long>();
             foreach (var instruction in native)
                 if (instruction.Id is ArmInstructionId.ARM_INS_B or ArmInstructionId.ARM_INS_CBZ or ArmInstructionId.ARM_INS_CBNZ
@@ -366,7 +376,42 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
 
                 if (resetAt.Contains(instruction.Address)) _constants.Clear();
                 var start = _result.Count;
-                if (instruction.Id == ArmInstructionId.Invalid)
+                var isJumpTableDispatch = false;
+                if (jumpTableDataAddresses.Contains(instruction.Address))
+                {
+                    // These words are the inline read-only offsets consumed by the
+                    // validated ADD-PC jump table, not executable ARM instructions.
+                    Add(OpCode.Nop);
+                }
+                else if (jumpTablesBySetup.ContainsKey(instruction.Address)
+                    || jumpTablesByLoad.ContainsKey(instruction.Address))
+                {
+                    // The address calculation and indexed load are replaced by direct
+                    // managed control-flow edges emitted at the dispatch instruction.
+                    Add(OpCode.Nop);
+                }
+                else if (jumpTablesByScale.TryGetValue(instruction.Address, out var scaleTable))
+                {
+                    // Preserve the original switch selector before LSL overwrites rN
+                    // with a byte offset into the native word table.
+                    Move(Reg(scaleTable.SelectorRegister),
+                        new Register(null, scaleTable.IndexRegister));
+                }
+                else if (jumpTablesByDispatch.TryGetValue(instruction.Address, out var dispatchTable))
+                {
+                    _constants.Clear();
+                    var selector = Reg(dispatchTable.SelectorRegister);
+                    var conditionRegister = Reg($"armJumpTableCondition_{dispatchTable.DispatchAddress:X}");
+                    for (var caseIndex = 0; caseIndex < dispatchTable.Targets.Length - 1; caseIndex++)
+                    {
+                        Add(OpCode.CheckEqual, conditionRegister, selector, new Immediate(caseIndex)).OperandWidth = 32;
+                        Branch(unchecked((long)dispatchTable.Targets[caseIndex]), conditionRegister);
+                    }
+                    Branch(unchecked((long)dispatchTable.Targets[^1]), null);
+                    _constants.Clear();
+                    isJumpTableDispatch = true;
+                }
+                else if (instruction.Id == ArmInstructionId.Invalid)
                     Unsupported(instruction);
                 else
                 {
@@ -401,7 +446,7 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
                 if (_result.Count == start) Add(OpCode.Nop);
                 if (!_labels.ContainsKey(instruction.Address)) _labels.Add(instruction.Address, _result[start]);
 
-                if (IsUnconditionalLinearTerminator(instruction))
+                if (isJumpTableDispatch || IsUnconditionalLinearTerminator(instruction))
                 {
                     if (!TryResumePendingBranch(ref instructionIndex))
                         break;
