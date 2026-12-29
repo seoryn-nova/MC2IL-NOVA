@@ -196,7 +196,6 @@ internal static class ClassHierarchyTestRecovery
 
         Trace("MEMBERSHIP_ACCEPT", "exact ARMv7 type hierarchy and receiver check matched");
         var miss = membershipBlock.Successors.First(block => block != match);
-        var depthFailure = depthFailure;
         if (!ReferenceEquals(depthFailure, miss))
         {
             Trace("CAST_FAILURE_REJECT", "depth and hierarchy failures do not converge on one native failure path");
@@ -293,7 +292,8 @@ internal static class ClassHierarchyTestRecovery
         // The native failure path must be linear up to the block that both the
         // successful type-check path and the failed-check path would otherwise join.
         // Only NOPs, register/local Moves, and the four exact helper calls are allowed.
-        if (matchJoin(membershipBlock, miss) is not { } join)
+        var join = membershipBlock.Successors.FirstOrDefault(block => !ReferenceEquals(block, miss));
+        if (join == null || !join.Predecessors.Contains(membershipBlock))
         {
             detail = "could not identify the common post-cast continuation";
             return false;
@@ -418,16 +418,6 @@ internal static class ClassHierarchyTestRecovery
 
         detail = $"rewrote the converged native cast-failure path ({string.Join(" -> ", pathBlocks.Select(block => block.ID))}) from the proven 7C5514/790650/78F670/7CBA24 chain to new System.InvalidCastException(); throw";
         return true;
-
-        static Block? matchJoin(Block membership, Block failure)
-        {
-            if (membership.Successors.Count != 2)
-                return null;
-
-            var nonFailure = membership.Successors.FirstOrDefault(successor => !ReferenceEquals(successor, failure));
-            return nonFailure?.Predecessors.Contains(membership) == true ? nonFailure : null;
-        }
-    }
 
     private static LocalVariable? LoadBase(Instruction instruction, long offset, int size) =>
         instruction is { OpCode: OpCode.Move, Operands: [LocalVariable, MemoryOperand
