@@ -1987,6 +1987,20 @@ public static class MetadataResolver
                     continue;
                 }
 
+                // The original Free Fire 1.62.2 LoadPendingGame cast-failure sequence
+                // calls the raise helper and then frees its temporary message buffer.
+                // Rewriting the raise call to a terminal Throw here removes the cleanup
+                // and hides the complete four-helper path from ClassHierarchyTestRecovery.
+                // Defer only this exact Unity 2018.4/metadata-24.1 ARMv7 method+target pair;
+                // the later cast matcher validates builder, factory, raiser and cleanup
+                // arguments before it replaces the two failure edges with a managed throw.
+                if (ThrowHelperRecovery.ShouldDeferFreeFire1622LoadPendingGameRaiser(
+                        method.AppContext.MetadataVersion,
+                        method.AppContext.InstructionSet is ArmV7InstructionSet,
+                        method.UnderlyingPointer,
+                        target))
+                    continue;
+
                 // Not a managed method at all. Exception-name strings are only a hint: native helpers
                 // can reference exception types without throwing them, so require either a proven
                 // exception-raiser call graph or a returned exception object that is actually thrown.
