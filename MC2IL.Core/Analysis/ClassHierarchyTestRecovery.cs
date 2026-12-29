@@ -196,16 +196,6 @@ internal static class ClassHierarchyTestRecovery
 
         Trace("MEMBERSHIP_ACCEPT", "exact ARMv7 type hierarchy and receiver check matched");
         var miss = membershipBlock.Successors.First(block => block != match);
-        if (!ReferenceEquals(depthFailure, miss))
-        {
-            Trace("CAST_FAILURE_TOPOLOGY",
-                $"depthFailure={depthFailure.ID} pred=[{string.Join(",", depthFailure.Predecessors.Select(block => block.ID))}] succ=[{string.Join(",", depthFailure.Successors.Select(block => block.ID))}] instructions=[{string.Join(" || ", depthFailure.Instructions.Select(instruction => instruction.ToString()))}] "
-                + $"membershipMiss={miss.ID} pred=[{string.Join(",", miss.Predecessors.Select(block => block.ID))}] succ=[{string.Join(",", miss.Successors.Select(block => block.ID))}] instructions=[{string.Join(" || ", miss.Instructions.Select(instruction => instruction.ToString()))}] "
-                + $"membershipMatch={match.ID}");
-            Trace("CAST_FAILURE_REJECT", "depth and hierarchy failures do not enter the same native failure block directly");
-            return;
-        }
-
         if (!TryRewriteArmV7InvalidCastFailure(method, graph, depthBlock, membershipBlock, depthFailure, miss,
                 targetType, out var castFailureDetail))
         {
@@ -284,19 +274,55 @@ internal static class ClassHierarchyTestRecovery
             return false;
         }
 
-        if (!ReferenceEquals(depthFailure, miss)
-            || miss.Predecessors.Count != 2
-            || !miss.Predecessors.Contains(depthBlock)
-            || !miss.Predecessors.Contains(membershipBlock)
-            || miss.Successors.Count != 1)
+        // Unity's ARMv7 CFG builder can preserve the two native conditional
+        // failure edges as separate one-instruction jump blocks, even though
+        // both branches target the same native helper continuation. Accept
+        // either a directly converged block or two exact jump-only wrappers.
+        var failureBlock = miss;
+        if (ReferenceEquals(depthFailure, miss))
         {
-            detail = $"native failure block topology differs: predecessors={miss.Predecessors.Count}, successors={miss.Successors.Count}";
-            return false;
+            if (miss.Predecessors.Count != 2
+                || !miss.Predecessors.Contains(depthBlock)
+                || !miss.Predecessors.Contains(membershipBlock)
+                || miss.Successors.Count != 1)
+            {
+                detail = $"converged failure block topology differs: predecessors={miss.Predecessors.Count}, successors={miss.Successors.Count}";
+                return false;
+            }
+        }
+        else
+        {
+            if (depthFailure.Predecessors.Count != 1
+                || !depthFailure.Predecessors.Contains(depthBlock)
+                || miss.Predecessors.Count != 1
+                || !miss.Predecessors.Contains(membershipBlock)
+                || depthFailure.Successors.Count != 1
+                || miss.Successors.Count != 1
+                || !ReferenceEquals(depthFailure.Successors[0], miss.Successors[0])
+                || depthFailure.Instructions is not [var depthFailureJump]
+                || depthFailureJump is not { OpCode: OpCode.Jump, Operands: [Block depthFailureTarget] }
+                || !ReferenceEquals(depthFailureTarget, depthFailure.Successors[0])
+                || miss.Instructions is not [var membershipFailureJump]
+                || membershipFailureJump is not { OpCode: OpCode.Jump, Operands: [Block membershipFailureTarget] }
+                || !ReferenceEquals(membershipFailureTarget, miss.Successors[0]))
+            {
+                detail = $"separate failure entries are not exact jump-only wrappers: depth={depthFailure.ID}, membership={miss.ID}";
+                return false;
+            }
+
+            failureBlock = depthFailure.Successors[0];
+            if (failureBlock.Predecessors.Count != 2
+                || !failureBlock.Predecessors.Contains(depthFailure)
+                || !failureBlock.Predecessors.Contains(miss))
+            {
+                detail = $"shared native failure continuation {failureBlock.ID} has unexpected predecessors";
+                return false;
+            }
         }
 
-        // The native failure path must be linear up to the block that both the
-        // successful type-check path and the failed-check path would otherwise join.
-        // Only NOPs, register/local Moves, and the four exact helper calls are allowed.
+        // The common helper continuation must be linear until the successful
+        // cast's join block. Only NOPs, local/register Moves and the four
+        // exact native helper calls are allowed.
         var join = membershipBlock.Successors.FirstOrDefault(block => !ReferenceEquals(block, miss));
         if (join == null || !join.Predecessors.Contains(membershipBlock))
         {
@@ -307,7 +333,7 @@ internal static class ClassHierarchyTestRecovery
         var pathBlocks = new List<Block>();
         var callInstructions = new List<Instruction>();
         var visited = new HashSet<Block>();
-        var current = miss;
+        var current = failureBlock;
         while (!ReferenceEquals(current, join))
         {
             if (!visited.Add(current) || pathBlocks.Count >= 8)
@@ -316,7 +342,7 @@ internal static class ClassHierarchyTestRecovery
                 return false;
             }
 
-            if (!ReferenceEquals(current, miss) && current.Predecessors.Count != 1)
+            if (!ReferenceEquals(current, failureBlock) && current.Predecessors.Count != 1)
             {
                 detail = $"native cast failure path has an unexpected side entry at block {current.ID}";
                 return false;
@@ -409,17 +435,17 @@ internal static class ClassHierarchyTestRecovery
         // allocate the exact exception type identified in the native factory, then throw it.
         // This also prevents opaque helper implementation details from keeping native
         // Il2CppClass/layout pointers live after the hierarchy test has been replaced.
-        foreach (var successor in miss.Successors.ToArray())
-            graph.RemoveEdge(miss, successor);
+        foreach (var successor in failureBlock.Successors.ToArray())
+            graph.RemoveEdge(failureBlock, successor);
 
         // Throw(TypeAnalysisContext) emits a real parameterless exception
         // constructor followed by CIL throw; a standalone Newobj would need
         // a paired constructor call in the ISIL representation.
-        miss.Instructions =
+        failureBlock.Instructions =
         [
             new Instruction(-1, OpCode.Throw, [thrownType])
         ];
-        miss.CalculateBlockType();
+        failureBlock.CalculateBlockType();
 
         // ResolveCalls recorded these as opaque-call warnings before this later
         // CFG proof removed the entire native helper chain. Remove only the four
@@ -437,7 +463,7 @@ internal static class ClassHierarchyTestRecovery
             warning.StartsWith(warningPrefix, StringComparison.Ordinal)
             && removedCallTargets.Any(target => warning.IndexOf(target, StringComparison.Ordinal) >= 0));
 
-        detail = $"rewrote the converged native cast-failure path ({string.Join(" -> ", pathBlocks.Select(block => block.ID))}) from the proven 7C5514/790650/78F670/7CBA24 chain to throw System.InvalidCastException";
+        detail = $"rewrote the shared native cast-failure continuation {failureBlock.ID} ({string.Join(" -> ", pathBlocks.Select(block => block.ID))}) from the proven 7C5514/790650/78F670/7CBA24 chain to throw System.InvalidCastException";
         return true;
     }
 
