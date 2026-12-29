@@ -57,7 +57,7 @@ public class ArmV7ClassInitGuardLiftingTests
         finished.Successors.Add(merge);
 
         var selected = MetadataInitGuardRemover.TryResolveArmV7ClassInitConvergence(
-            guard, merge, finished, merge, out var resolvedMerge, out var continuation);
+            guard, merge, finished, merge, out var resolvedMerge, out var continuation, out var rejection);
 
         Assert.That(selected, Is.True);
         Assert.That(resolvedMerge, Is.SameAs(merge));
@@ -84,7 +84,7 @@ public class ArmV7ClassInitGuardLiftingTests
         fastPath.Instructions.Add(new Instruction(11, OpCode.Jump, [merge]));
 
         var selected = MetadataInitGuardRemover.TryResolveArmV7ClassInitConvergence(
-            guard, fastPath, finished, merge, out var resolvedMerge, out var continuation);
+            guard, fastPath, finished, merge, out var resolvedMerge, out var continuation, out var rejection);
 
         Assert.That(selected, Is.True);
         Assert.That(resolvedMerge, Is.SameAs(merge));
@@ -110,14 +110,14 @@ public class ArmV7ClassInitGuardLiftingTests
 
         Assert.That(
             MetadataInitGuardRemover.TryResolveArmV7ClassInitConvergence(
-                guard, fastPath, finished, merge, out _, out _),
+                guard, fastPath, finished, merge, out _, out _, out _),
             Is.False);
 
         fastPath.Instructions.RemoveAt(0);
         fastPath.Predecessors.Add(otherPredecessor);
         Assert.That(
             MetadataInitGuardRemover.TryResolveArmV7ClassInitConvergence(
-                guard, fastPath, finished, merge, out _, out _),
+                guard, fastPath, finished, merge, out _, out _, out _),
             Is.False);
     }
 
