@@ -232,18 +232,29 @@ public static class MetadataInitGuardRemover
                 TraceSkip($"finished-check-predecessor count={finishedCheck.Predecessors.Count}");
                 continue;
             }
-            if (finishedCheck.Successors.Count != 2 || !finishedCheck.Successors.Contains(merge))
-            {
-                TraceSkip($"finished-check-successors count={finishedCheck.Successors.Count}; contains-merge={finishedCheck.Successors.Contains(merge)}");
-                continue;
-            }
-            if (finishedCheck.Instructions.LastOrDefault() is not
+            if (finishedCheck.Successors.Count != 2
+                || finishedCheck.Instructions.LastOrDefault() is not
                     { OpCode: OpCode.ConditionalJump, Operands: [Block ready, LocalVariable finished] } branch)
             {
-                TraceSkip("finished-check-branch-not-recognized");
+                TraceSkip($"finished-check-successors-or-branch-invalid count={finishedCheck.Successors.Count}");
                 continue;
             }
-            if (ready != merge)
+
+            // Most builds branch directly from the has_cctor guard to the same
+            // merge used by the cctor_finished check. This Unity 2018.4 iterator
+            // instead has a one-block fast-path trampoline: the has_cctor-clear
+            // edge jumps directly to the finished-check's ready target, while
+            // the has_cctor-set edge checks cctor_finished then enters the cctor
+            // slow path. Accept only that exact NOP/JUMP trampoline shape.
+            if (!TryResolveArmV7ClassInitConvergence(
+                    guard, merge, finishedCheck, ready,
+                    out merge, out var fastPathContinuation))
+            {
+                TraceSkip($"finished-check-successors count={finishedCheck.Successors.Count}; "
+                    + $"contains-direct-merge={finishedCheck.Successors.Contains(merge)}; ready={ready.ID}");
+                continue;
+            }
+            if (!finishedCheck.Successors.Contains(merge) || ready != merge)
             {
                 TraceSkip($"finished-check-ready-target={ready.ID}; expected={merge.ID}");
                 continue;
@@ -317,7 +328,7 @@ public static class MetadataInitGuardRemover
 
             if (traceTarget)
                 Console.WriteLine($"[ARMV7_CCTOR_REMOVE] guard={guard.ID}; finished={finishedCheck.ID}; slow={slow.ID}; merge={merge.ID}; flag={flagLoad}; class={klass}");
-            Excise(cfg, guard, finishedCheck, merge, region);
+            Excise(cfg, guard, finishedCheck, merge, region, fastPathContinuation);
             removedGuardCount++;
             discardedLoads.Add(flagLoad);
             if (definitions.TryGetValue(klass, out var reload)
@@ -376,6 +387,53 @@ public static class MetadataInitGuardRemover
         // exact values tested by the surrounding guard. If several such paths exist,
         // their common target is retained as additional corroboration.
         return new HashSet<ulong>(matches.Where(pair => pair.Value.Count >= 1).Select(pair => pair.Key));
+    }
+
+    internal static bool TryResolveArmV7ClassInitConvergence(
+        Block guard,
+        Block directFastPath,
+        Block finishedCheck,
+        Block readyTarget,
+        out Block merge,
+        out Block? fastPathContinuation)
+    {
+        merge = null!;
+        fastPathContinuation = null;
+
+        if (finishedCheck.Successors.Count != 2
+            || !finishedCheck.Successors.Contains(readyTarget))
+            return false;
+
+        // Existing layout: both branches already target the same merge.
+        if (ReferenceEquals(directFastPath, readyTarget)
+            && finishedCheck.Successors.Contains(directFastPath))
+        {
+            merge = directFastPath;
+            return true;
+        }
+
+        // Alternate Unity 2018.4 layout observed in Free Fire 1.62.2:
+        // the direct has_cctor-clear edge reaches a dedicated fast-path block
+        // containing no operation other than NOPs and one unconditional jump
+        // to the finished-check's ready target. Retain that block as the guard's
+        // continuation; remove only the cctor-check/slow path after region proof.
+        if (directFastPath == guard || directFastPath == finishedCheck
+            || directFastPath.Predecessors is not [var directPredecessor]
+            || !ReferenceEquals(directPredecessor, guard)
+            || directFastPath.Successors is not [var fastSuccessor]
+            || !ReferenceEquals(fastSuccessor, readyTarget))
+            return false;
+
+        var meaningful = directFastPath.Instructions
+            .Where(instruction => instruction.OpCode != OpCode.Nop)
+            .ToArray();
+        if (meaningful is not [{ OpCode: OpCode.Jump, Operands: [Block target] }]
+            || !ReferenceEquals(target, readyTarget))
+            return false;
+
+        merge = readyTarget;
+        fastPathContinuation = directFastPath;
+        return true;
     }
 
     internal static bool TrySelectArmV7ClassInitGuardEdges(
