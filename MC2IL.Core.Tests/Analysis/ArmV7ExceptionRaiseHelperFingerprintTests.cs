@@ -46,28 +46,37 @@ public class ArmV7ExceptionRaiseHelperFingerprintTests
     public void DefersOnlyTheExactLoadPendingGameRaiserAndCleanupCallsite()
     {
         Assert.That(
-            ThrowHelperRecovery.ShouldDeferFreeFire1622LoadPendingGameRaiser(
+            ThrowHelperRecovery.ShouldDeferFreeFire1622CastRaiser(
                 24.1f, true, 0x01F640F4UL, 0x0078F670UL),
             Is.True);
         Assert.That(
-            ThrowHelperRecovery.ShouldDeferFreeFire1622LoadPendingGameRaiser(
+            ThrowHelperRecovery.ShouldDeferFreeFire1622CastRaiser(
                 24.1f, true, 0x01F640F5UL, 0x0078F671UL),
             Is.True, "ARM/Thumb low-bit tags are normalized");
+        Assert.That(
+            ThrowHelperRecovery.ShouldDeferFreeFire1622CastRaiser(
+                24.1f, true, 0x00A11110UL, 0x0078F670UL),
+            Is.True, "the exact original COWGameEntry.Awake cast uses the same verified raiser");
 
         Assert.That(
-            ThrowHelperRecovery.ShouldDeferFreeFire1622LoadPendingGameRaiser(
+            ThrowHelperRecovery.ShouldDeferFreeFire1622CastRaiser(
+                24.1f, true, 0x00A11114UL, 0x0078F670UL),
+            Is.False, "nearby methods are not admitted");
+
+        Assert.That(
+            ThrowHelperRecovery.ShouldDeferFreeFire1622CastRaiser(
                 24.0f, true, 0x01F640F4UL, 0x0078F670UL),
             Is.False);
         Assert.That(
-            ThrowHelperRecovery.ShouldDeferFreeFire1622LoadPendingGameRaiser(
+            ThrowHelperRecovery.ShouldDeferFreeFire1622CastRaiser(
                 24.1f, false, 0x01F640F4UL, 0x0078F670UL),
             Is.False);
         Assert.That(
-            ThrowHelperRecovery.ShouldDeferFreeFire1622LoadPendingGameRaiser(
+            ThrowHelperRecovery.ShouldDeferFreeFire1622CastRaiser(
                 24.1f, true, 0x01F640F0UL, 0x0078F670UL),
             Is.False);
         Assert.That(
-            ThrowHelperRecovery.ShouldDeferFreeFire1622LoadPendingGameRaiser(
+            ThrowHelperRecovery.ShouldDeferFreeFire1622CastRaiser(
                 24.1f, true, 0x01F640F4UL, 0x0078F674UL),
             Is.False);
     }
