@@ -204,7 +204,7 @@ public static class MetadataInitGuardRemover
                     for (var depth = 0; depth < 8 && current is LocalVariable local
                         && visited.Add(local) && definitions.TryGetValue(local, out var producer); depth++)
                     {
-                        chain.Add($"{local.Name}:{local.Register} type={local.Type?.GetType().Name}:{local.Type?.FullName} <= {producer}");
+                        chain.Add($"{local.Name}:{local.Register} type={local.Type?.GetType().Name}:{local.Type?.FullName} <= {producer}; accessSize={producer.MemoryAccessSize?.ToString() ?? "<null>"}; width={producer.OperandWidth?.ToString() ?? "<null>"}");
                         if (producer.Operands.Count < 2 || producer.Operands[1] is not LocalVariable next)
                             break;
                         current = next;
