@@ -1027,6 +1027,24 @@ public static class MetadataResolver
         Dictionary<LocalVariable, Instruction[]>? iteratorFieldAddressDefinitions = null;
         Dictionary<Instruction, (Block Block, int Index)>? iteratorInstructionLocations = null;
 
+        // A loop/branch Phi can merge two valid addresses of different fields in
+        // the same iterator type (for example this+0x20 and this+0x34, both
+        // ResourceID[]). The per-use resolver below correctly refuses to call
+        // that one unique address. Convert the load itself into a value Phi,
+        // resolving each incoming address on its own predecessor edge.
+        if (method.Name == "MoveNext"
+            && method.DeclaringType is { } iteratorPhiOwner
+            && IteratorFactoryRecovery.IsIteratorType(iteratorPhiOwner)
+            && method.AppContext.InstructionSet is ArmV7InstructionSet
+            && method.AppContext.Binary.is32Bit
+            && method.AppContext.MetadataVersion == 24.1f)
+        {
+            changed |= ResolveArmV7IteratorPhiFieldLoads(
+                method, instructions,
+                iteratorFieldAddressDefinitions ??= BuildFieldAddressDefinitionMap(instructions),
+                iteratorInstructionLocations ??= BuildInstructionLocationMap(method.ControlFlowGraph!));
+        }
+
         // ARMv7 iterator state machines sometimes pass addresses of their own
         // fields directly as ref/out call arguments. Those are not MemoryOperands,
         // so the memory-field pass above cannot turn them into managed field refs.
@@ -2586,6 +2604,166 @@ public static class MetadataResolver
                 => ReferenceEquals(firstSource, secondSource) && firstOffset.Value == secondOffset.Value,
             _ => false
         };
+    }
+
+    private static bool ResolveArmV7IteratorPhiFieldLoads(
+        MethodAnalysisContext method,
+        List<Instruction> instructions,
+        IReadOnlyDictionary<LocalVariable, Instruction[]> definitions,
+        IReadOnlyDictionary<Instruction, (Block Block, int Index)> instructionLocations)
+    {
+        var graph = method.ControlFlowGraph!;
+        var phiDefinitions = new Dictionary<LocalVariable, (Instruction Phi, Block Block)>();
+        foreach (var block in graph.Blocks)
+        {
+            foreach (var instruction in block.Instructions)
+            {
+                if (instruction is { OpCode: OpCode.Phi, Operands: [LocalVariable destination, ..] })
+                    phiDefinitions[destination] = (instruction, block);
+            }
+        }
+
+        if (phiDefinitions.Count == 0)
+            return false;
+
+        var usedNumbers = new HashSet<int>(method.Locals.Select(local => local.Register.Number));
+        foreach (var instruction in instructions)
+            foreach (var operand in instruction.Operands)
+                if (operand is LocalVariable local)
+                    usedNumbers.Add(local.Register.Number);
+
+        var nextNumber = 0;
+        var changed = false;
+        foreach (var load in instructions.ToArray())
+        {
+            if (load is not
+                {
+                    OpCode: OpCode.Move,
+                    MemoryAccessSize: { } accessSize,
+                    Operands: [LocalVariable destination,
+                        MemoryOperand { Base: LocalVariable address, Index: null, Scale: 0, Addend: var memoryAddend }]
+                }
+                || !phiDefinitions.TryGetValue(address, out var selection)
+                || !instructionLocations.TryGetValue(load, out var loadLocation)
+                || !ReferenceEquals(selection.Block, loadLocation.Block)
+                || selection.Phi.Operands.Count != selection.Block.Predecessors.Count + 1
+                || selection.Block.Predecessors.Count == 0)
+                continue;
+
+            LocalVariable? commonReceiver = null;
+            TypeAnalysisContext? commonFieldType = null;
+            var selectedFields = new List<FieldAnalysisContext>(selection.Block.Predecessors.Count);
+            var safe = true;
+
+            for (var input = 1; input < selection.Phi.Operands.Count; input++)
+            {
+                if (selection.Phi.Operands[input] is not LocalVariable incoming)
+                {
+                    safe = false;
+                    break;
+                }
+
+                var predecessor = selection.Block.Predecessors[input - 1];
+                if (!TryResolveArmV7ThisAddressAtUse(
+                        incoming, predecessor, predecessor.Instructions.Count,
+                        instructionLocations, definitions, method.DeclaringType!,
+                        new HashSet<(LocalVariable Local, Block Block, int BeforeIndex)>(),
+                        0, out var receiver, out var addressOffset)
+                    || receiver == null)
+                {
+                    if (method.ShouldTraceFfnovaSemantic)
+                        Console.Error.WriteLine(
+                            $"[FFNOVA_ITERATOR_PHI_FIELD_REJECT_EDGE] method={method.FullName}; "
+                            + $"load={load.Index}; phi={selection.Phi.Index}; edge={input - 1}; "
+                            + $"pred=B{predecessor.ID}; incoming={incoming.Name}; "
+                            + $"resolvedReceiver=<none>; resolvedOffset=<none>");
+                    safe = false;
+                    break;
+                }
+
+                long fieldOffset;
+                try
+                {
+                    fieldOffset = checked(addressOffset + memoryAddend);
+                }
+                catch (OverflowException)
+                {
+                    safe = false;
+                    break;
+                }
+
+                if (fieldOffset is < 0 or > int.MaxValue
+                    || FindUniqueInstanceFieldAtOffset(method.DeclaringType!, (int)fieldOffset)
+                        is not { } field)
+                {
+                    if (method.ShouldTraceFfnovaSemantic)
+                        Console.Error.WriteLine(
+                            $"[FFNOVA_ITERATOR_PHI_FIELD_REJECT_FIELD] method={method.FullName}; "
+                            + $"load={load.Index}; edge={input - 1}; pred=B{predecessor.ID}; "
+                            + $"incoming={incoming.Name}; receiver={receiver.Name}; "
+                            + $"addressOffset=0x{addressOffset:X}; fieldOffset=0x{fieldOffset:X}; "
+                            + $"memoryAddend=0x{memoryAddend:X}");
+                    safe = false;
+                    break;
+                }
+
+                if (commonReceiver != null && !ReferenceEquals(commonReceiver, receiver)
+                    || commonFieldType != null && !IsSameType(commonFieldType, field.FieldType))
+                {
+                    safe = false;
+                    break;
+                }
+
+                commonReceiver ??= receiver;
+                commonFieldType ??= field.FieldType;
+                selectedFields.Add(field);
+            }
+
+            var pointerSize = method.AppContext.Binary.PointerSizeBytes;
+            var fieldSizeMatches = commonFieldType != null
+                && (commonFieldType.IsValueType
+                    ? TypeSizes.UnboxedSize(commonFieldType, pointerSize) == accessSize
+                    : pointerSize == accessSize);
+            var destinationTypeMatches = commonFieldType != null
+                && (destination.Type == null || IsSameType(destination.Type, commonFieldType));
+
+            if (!safe || commonReceiver == null || commonFieldType == null
+                || selectedFields.Count != selection.Block.Predecessors.Count
+                || !fieldSizeMatches || !destinationTypeMatches)
+                continue;
+
+            while (!usedNumbers.Add(nextNumber))
+                nextNumber++;
+            var selectedValue = new LocalVariable(
+                $"iteratorPhiField{nextNumber}",
+                new Register(nextNumber, $"iteratorPhiField{nextNumber}"),
+                commonFieldType);
+            method.Locals.Add(selectedValue);
+
+            var fieldReads = selectedFields
+                .Select(field => (IOperand)new FieldReference(field, commonReceiver, field.Offset))
+                .ToList();
+            var valuePhi = new Instruction(-1, OpCode.Phi, [selectedValue, .. fieldReads]);
+            var insertAt = selection.Block.Instructions.FindIndex(instruction =>
+                instruction.OpCode != OpCode.Phi);
+            selection.Block.Instructions.Insert(
+                insertAt < 0 ? selection.Block.Instructions.Count : insertAt,
+                valuePhi);
+
+            load.SetOperands(destination, selectedValue);
+            load.MemoryAccessSize = null;
+            load.OperandWidth = null;
+            changed = true;
+
+            if (method.ShouldTraceFfnovaSemantic)
+                Console.Error.WriteLine(
+                    $"[FFNOVA_ITERATOR_PHI_FIELD_RESOLVED] method={method.FullName}; "
+                    + $"load={load.Index}; phi={selection.Phi.Index}; "
+                    + $"fields={string.Join(",", selectedFields.Select(field => $"{field.Name}@0x{field.Offset:X}"))}; "
+                    + $"type={commonFieldType.FullName}; receiver={commonReceiver.Name}; accessSize={accessSize}");
+        }
+
+        return changed;
     }
 
     private static Dictionary<LocalVariable, Instruction[]> BuildFieldAddressDefinitionMap(
