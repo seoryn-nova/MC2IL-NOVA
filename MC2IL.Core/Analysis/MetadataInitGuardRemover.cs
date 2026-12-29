@@ -263,7 +263,7 @@ public static class MetadataInitGuardRemover
             {
                 TraceSkip($"finished-check-successors count={finishedCheck.Successors.Count}; "
                     + $"contains-direct-merge={finishedCheck.Successors.Contains(merge)}; ready={ready.ID}; "
-                    + $"direct-fast-path={directFastPath.ID}; instructions={string.Join(",", directFastPath.Instructions.Select(instruction => $"{instruction.OpCode}[{instruction.Operands.Count}]"))}");
+                    + $"guard-successors={string.Join(",", guard.Successors.Select(successor => successor.ID))}");
                 continue;
             }
             if (!finishedCheck.Successors.Contains(merge) || ready != merge)
@@ -327,7 +327,7 @@ public static class MetadataInitGuardRemover
             if (!region.SelectMany(block => block.Instructions).Any(i =>
                     InitializesClass(i, klass, definitions) || IsValidatedRawClassInitCall(i)))
             {
-                TraceSkip($"initializer-region-has-no-validated-class-init slow={slow.ID}; calls={string.Join(" | ", region.SelectMany(block => block.Instructions).Where(instruction => instruction.IsCall))}");
+                TraceSkip($"initializer-region-has-no-validated-class-init slow={slow.ID}; calls={string.Join(" | ", region.SelectMany(block => block.Instructions).Where(instruction => instruction.IsCall).Select(instruction => $"{instruction.OpCode}[{instruction.Operands.Count}]"))}");
                 continue;
             }
 
