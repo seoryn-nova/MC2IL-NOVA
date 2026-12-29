@@ -3782,6 +3782,14 @@ public static class IlGenerator
             && (offsetCandidate is Immediate || IntegerOperandType(OperandType(offsetCandidate)) != null))
             return true;
 
+        // ARMv7 iterator state machines often form addresses of their own
+        // compiler-generated fields as this-plus-constant. The this local can
+        // lose its analysis type after register/stack SSA merges, so retain the
+        // native-address classification when the result is later dereferenced.
+        // IsUnknownNativeAddress performs that dereference/use gate for us.
+        if (pointerCandidate is LocalVariable { IsThis: true } && offsetCandidate is Immediate)
+            return true;
+
         // A managed reference plus an integer only represents lowered native address arithmetic
         // when the result is subsequently dereferenced or used as an indirect call target.
         return pointerType is { IsValueType: false }
