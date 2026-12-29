@@ -65,7 +65,7 @@ public static class KeyFunctionRecovery
             else if (ArrayNewFunctions.Contains(keyFunction))
                 RewriteArrayNew(instruction);
             else if (IsInstanceFunctions.Contains(keyFunction))
-                RewriteIsInstance(instruction);
+                RewriteIsInstance(instruction, method);
             else if (keyFunction == nameof(BaseKeyFunctionAddresses.il2cpp_codegen_write_barrier))
                 RemoveWriteBarrier(instruction);
             else if (RaiseExceptionFunctions.Contains(keyFunction))
@@ -198,16 +198,65 @@ public static class KeyFunctionRecovery
         return byParameterCount.Count == 1 ? byParameterCount[0] : null;
     }
 
-    private static void RewriteIsInstance(Instruction instruction)
+    private static void RewriteIsInstance(Instruction instruction, MethodAnalysisContext method)
     {
         // Native Object::IsInst takes the candidate object and its target Il2CppClass.
-        // Keep the resolved managed type so IL generation emits a typed CIL isinst.
+        // Preserve the managed target type; an Il2CppClass* itself is not a CIL type.
         if (instruction.OpCode != OpCode.Call
-            || instruction.Operands is not [_, var result, var value, TypeAnalysisContext targetType, ..])
+            || instruction.Operands is not [_, var result, var value, var targetClass, ..])
+            return;
+
+        var targetType = ResolveIsInstanceTargetType(method, targetClass);
+        if (targetType == null)
             return;
 
         instruction.OpCode = OpCode.IsInstance;
         instruction.SetOperands(result, value, targetType);
+    }
+
+    private static TypeAnalysisContext? ResolveIsInstanceTargetType(
+        MethodAnalysisContext method, IOperand targetClass)
+    {
+        // Some ARMv7 call sites pass a direct class-metadata value. Convert its
+        // RuntimeClassType wrapper back to the managed type it represents.
+        if (targetClass is RuntimeClassTypeAnalysisContext runtimeClass)
+            return runtimeClass.RepresentedType;
+
+        if (targetClass is TypeAnalysisContext directType)
+            return directType;
+
+        if (targetClass is not LocalVariable targetClassLocal)
+            return null;
+
+        if (targetClassLocal.Type is RuntimeClassTypeAnalysisContext localRuntimeClass)
+            return localRuntimeClass.RepresentedType;
+        if (targetClassLocal.Type is TypeAnalysisContext localDirectType)
+            return localDirectType;
+
+        // For array covariance checks, IL2CPP loads Il2CppClass::element_class
+        // from offset 0x20 of the array's runtime class. The source local retains
+        // the array's represented managed type, so this offset has a precise
+        // managed meaning: the array element type.
+        foreach (var definition in method.ControlFlowGraph!.Instructions)
+        {
+            if (definition.OpCode != OpCode.Move
+                || !ReferenceEquals(definition.Destination, targetClassLocal)
+                || definition.Operands.Count < 2
+                || definition.Operands[1] is not MemoryOperand
+                {
+                    Base: LocalVariable { Type: RuntimeClassTypeAnalysisContext baseRuntimeClass },
+                    Index: null,
+                    Addend: 0x20,
+                    Scale: 0
+                })
+                continue;
+
+            if (baseRuntimeClass.RepresentedType is WrappedTypeAnalysisContext arrayType
+                && (arrayType is ArrayTypeAnalysisContext || arrayType is SzArrayTypeAnalysisContext))
+                return arrayType.ElementType;
+        }
+
+        return null;
     }
 
     private static void RewriteArrayNew(Instruction instruction)
