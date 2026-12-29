@@ -95,7 +95,15 @@ internal static class ArmV7BoxHelperRecovery
             Trace($"REJECT destinationClrType={instruction.Operands[1].GetType().FullName}");
             return false;
         }
-        if (instruction.Operands[2] is not TypeAnalysisContext boxedType)
+        var boxedType = instruction.Operands[2] switch
+        {
+            // Before/after metadata resolution the explicit typeof operand can
+            // be represented as Il2CppClass<T>, not as a managed System.Type.
+            RuntimeClassTypeAnalysisContext runtimeClass => runtimeClass.RepresentedType,
+            TypeAnalysisContext type => type,
+            _ => null
+        };
+        if (boxedType == null)
         {
             Trace($"REJECT typeArgumentClrType={instruction.Operands[2].GetType().FullName}; "
                 + $"typeArgument={instruction.Operands[2]}");
@@ -109,22 +117,29 @@ internal static class ArmV7BoxHelperRecovery
         }
 
         var sourceType = value.Type;
+        var sourceValueType = sourceType switch
+        {
+            ByRefTypeAnalysisContext byReference => byReference.ElementType,
+            PinnedTypeAnalysisContext pinned => pinned.ElementType,
+            _ => sourceType
+        };
         var destinationType = destination.Type;
         Trace($"SHAPE destinationType={destinationType?.GetType().Name}:{destinationType?.FullName}; "
             + $"boxedType={boxedType.GetType().Name}:{boxedType.FullName}; boxedIsValue={boxedType.IsValueType}; "
             + $"sourceType={sourceType?.GetType().Name}:{sourceType?.FullName}; "
-            + $"sourceIsValue={sourceType?.IsValueType}");
+            + $"sourceElementType={sourceValueType?.GetType().Name}:{sourceValueType?.FullName}; "
+            + $"sourceIsValue={sourceValueType?.IsValueType}");
 
         // This helper can also return a reference unchanged. Only rewrite the
-        // observed value-type form, where the managed byref's exact type matches
-        // the explicit Il2CppClass/Type argument at the callsite.
+        // observed value-type form, where the managed byref's exact element type
+        // matches the represented type behind the native Il2CppClass handle.
         if (!boxedType.IsValueType)
         {
-            Trace("REJECT boxed type is not a value type.");
+            Trace("REJECT represented boxed type is not a value type.");
             return false;
         }
-        if (sourceType is not { IsValueType: true }
-            || !string.Equals(sourceType.FullName, boxedType.FullName, StringComparison.Ordinal))
+        if (sourceValueType is not { IsValueType: true }
+            || !string.Equals(sourceValueType.FullName, boxedType.FullName, StringComparison.Ordinal))
         {
             Trace("REJECT source byref does not carry the exact boxed value type.");
             return false;
