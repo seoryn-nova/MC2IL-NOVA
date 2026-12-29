@@ -1,5 +1,6 @@
 using System;
 using System.Linq;
+using System.Reflection;
 using Gee.External.Capstone;
 using Gee.External.Capstone.Arm;
 using MC2IL.Core.InstructionSets;
@@ -11,10 +12,13 @@ namespace MC2IL.Core.Tests;
 
 public class ArmV7ClassInitGuardLiftingTests
 {
-    private sealed class SyntheticMethod : MethodAnalysisContext
+    private ApplicationAnalysisContext _appContext = null!;
+
+    [OneTimeSetUp]
+    public void OneTimeSetup()
     {
-        public SyntheticMethod() : base(null!) { }
-        public override ulong UnderlyingPointer => 0x00A123CC;
+        MC2ILApi.ResetInternalState();
+        _appContext = TestGameLoader.LoadSimple2019Game();
     }
 
     [Test]
@@ -32,7 +36,13 @@ public class ArmV7ClassInitGuardLiftingTests
         //   nop
         var bytes = Convert.FromHexString(
             "BF10D0E5020011E30300000A701090E5000051E30000001A598BF5EB0000A0E1");
-        var method = new SyntheticMethod { RawBytes = new MC2IL.Core.BinarySlice(bytes) };
+        var method = new InjectedMethodAnalysisContext(
+            _appContext.SystemTypes.SystemObjectType,
+            "FreeFire1622ClassInitGuard",
+            _appContext.SystemTypes.SystemVoidType,
+            MethodAttributes.Public | MethodAttributes.Static,
+            []);
+        method.RawBytes = new MC2IL.Core.BinarySlice(bytes);
 
         using var disassembler = CapstoneDisassembler.CreateArmDisassembler(ArmDisassembleMode.Arm);
         disassembler.EnableInstructionDetails = true;
