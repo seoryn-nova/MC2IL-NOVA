@@ -333,8 +333,9 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
             var jumpTablesByScale = wordJumpTables.ToDictionary(table => unchecked((long)table.ScaleAddress));
             var jumpTablesByLoad = wordJumpTables.ToDictionary(table => unchecked((long)table.LoadAddress));
             var jumpTablesByDispatch = wordJumpTables.ToDictionary(table => unchecked((long)table.DispatchAddress));
-            var jumpTableDataAddresses = wordJumpTables.SelectMany(table => table.TableWordAddresses)
-                .Select(address => unchecked((long)address)).ToHashSet();
+            var jumpTableDataAddresses = new HashSet<long>(wordJumpTables
+                .SelectMany(table => table.TableWordAddresses)
+                .Select(address => unchecked((long)address)));
 
             var resetAt = new HashSet<long>();
             foreach (var instruction in native)
