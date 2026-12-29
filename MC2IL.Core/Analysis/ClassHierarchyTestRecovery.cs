@@ -199,14 +199,29 @@ internal static class ClassHierarchyTestRecovery
 
         Trace("MEMBERSHIP_ACCEPT", "exact ARMv7 type hierarchy and receiver check matched");
         var miss = membershipBlock.Successors.First(block => block != match);
-        if (!TryRewriteArmV7InvalidCastFailure(method, graph, depthBlock, membershipBlock, depthFailure, miss,
-                targetType, out var castFailureDetail))
+        var isOriginalLoadPendingGame = (method.UnderlyingPointer & ~1UL) == 0x01F640F4UL;
+        if (isOriginalLoadPendingGame)
         {
-            Trace("CAST_FAILURE_REJECT", castFailureDetail);
+            if (!TryRewriteArmV7InvalidCastFailure(method, graph, depthBlock, membershipBlock, depthFailure, miss,
+                    targetType, out var castFailureDetail))
+            {
+                Trace("CAST_FAILURE_REJECT", castFailureDetail);
+                return;
+            }
+            Trace("CAST_FAILURE_REWRITE", castFailureDetail);
+            graph.RemoveUnreachableBlocks();
+        }
+        else if (!HasEquivalentNullFailurePaths(depthFailure, miss))
+        {
+            Trace("NULL_FAILURE_REJECT",
+                $"depthFailure={depthFailure.ID} miss={miss.ID}; failure paths do not converge through a move-only null-result bridge");
             return;
         }
-        Trace("CAST_FAILURE_REWRITE", castFailureDetail);
-        graph.RemoveUnreachableBlocks();
+        else
+        {
+            Trace("NULL_FAILURE_ACCEPT",
+                $"depthFailure={depthFailure.ID} and miss={miss.ID} converge through a move-only null-result bridge; preserve null-on-failure semantics");
+        }
 
         var replaced = new HashSet<Instruction>(depthInstructions.Concat(membershipInstructions));
         var nativeLocals = new HashSet<LocalVariable>(replaced.Select(i => i.Destination).OfType<LocalVariable>());
@@ -527,6 +542,28 @@ internal static class ClassHierarchyTestRecovery
 
         detail = $"rewrote failure edge block(s) [{string.Join(",", throwBlocks.Select(block => block.ID))}] ({string.Join(" -> ", pathBlocks.Select(block => block.ID))}) to throw System.InvalidCastException before the native helper chain";
         return true;
+    }
+
+    private static bool HasEquivalentNullFailurePaths(Block depthFailure, Block miss)
+    {
+        if (ReferenceEquals(depthFailure, miss))
+            return true;
+
+        // A common IL2CPP isinst sequence can encode the two failure cases
+        // differently: insufficient hierarchy depth branches directly to the
+        // continuation, while a failed ancestor comparison first copies null
+        // into the result local. Only collapse that shape when the membership
+        // miss block is a move-only bridge into the exact depth-failure block.
+        if (miss.Successors.Count != 1 || !ReferenceEquals(miss.Successors[0], depthFailure))
+            return false;
+
+        var instructions = miss.Instructions.Where(instruction => instruction.OpCode != OpCode.Nop).ToArray();
+        return instructions.Length > 0 && instructions.All(instruction =>
+            instruction.OpCode == OpCode.Move
+            && instruction.Destination is LocalVariable
+            && instruction.Operands.Count == 2
+            && (instruction.Operands[1] is Immediate { Value: 0 }
+                || instruction.Operands[1] is LocalVariable));
     }
 
     private static LocalVariable? LoadBase(Instruction instruction, long offset, int size) =>
