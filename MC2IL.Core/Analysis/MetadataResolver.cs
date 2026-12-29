@@ -1996,24 +1996,37 @@ public static class MetadataResolver
         // The same exact per-call CFG proof is reused; this pass does not infer by address.
         foreach (var block in cfg.Blocks.ToArray())
         {
-            if (block.BlockType is not (BlockType.Call or BlockType.TailCall)
-                || block.Instructions.LastOrDefault() is not { IsCall: true } call
-                || call.Operands[0] is not Immediate target)
+            if (block.BlockType is not (BlockType.Call or BlockType.TailCall))
                 continue;
 
-            var address = target.UnsignedValue;
-            if (keyFunctions.IsKeyFunctionAddress(address)
-                || method.AppContext.MethodsByAddress.ContainsKey(address)
-                || method.AppContext.MethodsByAddress.ContainsKey(address & ~1UL))
-                continue;
+            // Call-block merging can place multiple native calls and ordinary instructions
+            // in one block. Inspect calls in execution order: a proven null-throw helper may
+            // precede stores and a second helper call. Rewriting only the final call leaves
+            // those now-unreachable instructions alive (and can emit unsafe pointer writes).
+            foreach (var call in block.Instructions.ToArray())
+            {
+                if (call is not { IsCall: true }
+                    || call.Operands[0] is not Immediate target)
+                    continue;
 
-            if (!TryResolveProvenNullReceiverThrow(method, block, call, out var exceptionType))
-                continue;
+                var address = target.UnsignedValue;
+                if (keyFunctions.IsKeyFunctionAddress(address)
+                    || method.AppContext.MethodsByAddress.ContainsKey(address)
+                    || method.AppContext.MethodsByAddress.ContainsKey(address & ~1UL))
+                    continue;
 
-            call.OpCode = OpCode.Throw;
-            call.SetOperands(exceptionType);
-            cfg.MarkThrowAsTerminator(call);
-            changed = true;
+                if (!TryResolveProvenNullReceiverThrow(method, block, call, out var exceptionType))
+                    continue;
+
+                call.OpCode = OpCode.Throw;
+                call.SetOperands(exceptionType);
+                cfg.MarkThrowAsTerminator(call);
+                changed = true;
+
+                // MarkThrowAsTerminator splits the remaining instructions into a
+                // fall-through block; they are unreachable after the proven throw.
+                break;
+            }
         }
 
         if (changed)
