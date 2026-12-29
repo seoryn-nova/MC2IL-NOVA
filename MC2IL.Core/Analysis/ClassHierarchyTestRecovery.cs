@@ -323,12 +323,11 @@ internal static class ClassHierarchyTestRecovery
             }
         }
 
-        // Validate only the helper path up to and including its fourth call.
-        // The following block can be a shared normal/exception continuation
-        // (for example a cleanup landing pad) and must remain untouched.
-        var expectedTargets = new ulong[] { 0x007C5514, 0x00790650, 0x0078F670, 0x007CBA24 };
+        // The exception helper may already have been recovered to Newobj by
+        // ThrowHelperRecovery. Accept that exact pre-lifted form as the second
+        // operation, but keep the original call-sequence, type and data-flow gates.
         var pathBlocks = new List<Block>();
-        var callInstructions = new List<Instruction>();
+        var helperOperations = new List<Instruction>();
         var visited = new HashSet<Block>();
         var current = failureBlock;
         while (true)
@@ -357,7 +356,23 @@ internal static class ClassHierarchyTestRecovery
                 if (instruction.OpCode == OpCode.Nop)
                     continue;
 
-                if (instruction.IsCall)
+                // ThrowHelperRecovery can replace the original 0x00790650 call
+                // with this exact typed constructor. It is accepted only in the
+                // factory position and only for the exception independently
+                // resolved from that original native helper below.
+                if (instruction.OpCode == OpCode.Newobj)
+                {
+                    if (instruction.Destination is not LocalVariable
+                        || instruction.Operands is not [TypeAnalysisContext constructorType]
+                        || constructorType.FullName != "System.InvalidCastException")
+                    {
+                        detail = $"native cast failure block {current.ID} contains an unexpected constructor: {instruction}";
+                        return false;
+                    }
+
+                    helperOperations.Add(instruction);
+                }
+                else if (instruction.IsCall)
                 {
                     if (instruction.Operands.Count < 2
                         || instruction.Operands[0] is not Immediate)
@@ -365,65 +380,109 @@ internal static class ClassHierarchyTestRecovery
                         detail = $"native cast failure block {current.ID} contains a non-native call";
                         return false;
                     }
-                    callInstructions.Add(instruction);
-                    continue;
+
+                    helperOperations.Add(instruction);
+                }
+                else
+                {
+                    // These are argument/register moves only. Memory writes,
+                    // stores, control-flow, and unrelated operations remain
+                    // rejected so the transformation cannot skip side effects.
+                    if (instruction.OpCode == OpCode.Move && instruction.Destination is LocalVariable)
+                        continue;
+
+                    detail = $"native cast failure block {current.ID} contains an unexpected operation: {instruction}";
+                    return false;
                 }
 
-                // These are argument/register moves only. Memory writes, stores,
-                // additional control-flow, or unrelated operations make the pattern
-                // ambiguous and are deliberately rejected.
-                if (instruction.OpCode == OpCode.Move && instruction.Destination is LocalVariable)
-                    continue;
-
-                detail = $"native cast failure block {current.ID} contains an unexpected operation: {instruction}";
-                return false;
+                // Stop exactly at the fourth proven helper operation; do not
+                // inspect a following shared normal/exception continuation.
+                if (helperOperations.Count == 4)
+                    break;
             }
 
-            if (callInstructions.Count == expectedTargets.Length)
+            if (helperOperations.Count == 4)
                 break;
-            if (callInstructions.Count > expectedTargets.Length)
+            if (helperOperations.Count > 4)
             {
-                detail = "native cast failure path contains more than the four proven helper calls";
+                detail = "native cast failure path contains more than four proven helper operations";
                 return false;
             }
 
             current = current.Successors[0];
         }
-        if (callInstructions.Count != expectedTargets.Length)
+
+        if (helperOperations.Count != 4)
         {
-            detail = $"expected four native cast helper calls, found {callInstructions.Count}";
+            detail = $"expected four native cast helper operations, found {helperOperations.Count}";
             return false;
         }
 
-        for (var i = 0; i < expectedTargets.Length; i++)
+        var builder = helperOperations[0];
+        var factoryOperation = helperOperations[1];
+        var raiser = helperOperations[2];
+        var cleanup = helperOperations[3];
+
+        if (!builder.IsCall
+            || builder.Operands[0] is not Immediate builderTarget
+            || (builderTarget.UnsignedValue & ~1UL) != 0x007C5514
+            || !raiser.IsCall
+            || raiser.Operands[0] is not Immediate raiserTarget
+            || (raiserTarget.UnsignedValue & ~1UL) != 0x0078F670
+            || !cleanup.IsCall
+            || cleanup.Operands[0] is not Immediate cleanupTarget
+            || (cleanupTarget.UnsignedValue & ~1UL) != 0x007CBA24)
         {
-            if (callInstructions[i].Operands[0] is not Immediate callTarget
-                || (callTarget.UnsignedValue & ~1UL) != expectedTargets[i])
-            {
-                detail = $"native cast helper #{i + 1} did not match 0x{expectedTargets[i]:X8}";
-                return false;
-            }
+            detail = "native cast helper operations did not match builder, exception raiser, and cleanup order";
+            return false;
         }
 
-        var builder = callInstructions[0];
-        var factory = callInstructions[1];
-        var raiser = callInstructions[2];
-        var cleanup = callInstructions[3];
-
-        if (ThrowHelperRecovery.GetThrownException(method.AppContext, 0x00790650) is not { } thrownType
-            || thrownType.FullName != "System.InvalidCastException")
+        var thrownType = ThrowHelperRecovery.GetThrownException(method.AppContext, 0x00790650);
+        if (thrownType is null || thrownType.FullName != "System.InvalidCastException")
         {
             detail = "0x790650 was not independently resolved as System.InvalidCastException";
             return false;
         }
 
+        LocalVariable factoryResult;
+        var preRecoveredFactory = factoryOperation.OpCode == OpCode.Newobj;
+        if (preRecoveredFactory)
+        {
+            if (factoryOperation is not
+                {
+                    Operands: [TypeAnalysisContext constructorType],
+                    Destination: LocalVariable constructedException
+                }
+                || !MetadataResolver.IsSameType(constructorType, thrownType))
+            {
+                detail = "pre-recovered 0x790650 constructor did not produce the independently resolved InvalidCastException type";
+                return false;
+            }
+
+            factoryResult = constructedException;
+        }
+        else
+        {
+            if (!factoryOperation.IsCall
+                || factoryOperation.Operands[0] is not Immediate factoryTarget
+                || (factoryTarget.UnsignedValue & ~1UL) != 0x00790650
+                || factoryOperation.Destination is not LocalVariable nativeFactoryResult)
+            {
+                detail = "factory step was neither the original 0x790650 call nor its exact InvalidCastException constructor";
+                return false;
+            }
+
+            factoryResult = nativeFactoryResult;
+        }
+
         if (builder.Operands.Count <= 2
             || builder.Operands[2] is not AddressOf { Target: LocalVariable messageStorage }
-            || factory.Operands.Count <= 2
-            || !ReferenceEquals(factory.Operands[2], messageStorage)
-            || !factory.Operands.Any(operand =>
-                operand is TypeAnalysisContext factoryTarget && MetadataResolver.IsSameType(factoryTarget, targetType))
-            || factory.Destination is not LocalVariable factoryResult
+            || (!preRecoveredFactory
+                && (factoryOperation.Operands.Count <= 2
+                    || !ReferenceEquals(factoryOperation.Operands[2], messageStorage)
+                    || !factoryOperation.Operands.Any(operand =>
+                        operand is TypeAnalysisContext factoryTarget
+                        && MetadataResolver.IsSameType(factoryTarget, targetType))))
             || raiser.Operands.Count <= 2
             || !ReferenceEquals(raiser.Operands[2], factoryResult)
             || cleanup.Operands.Count <= 2
@@ -452,8 +511,11 @@ internal static class ClassHierarchyTestRecovery
         // call that remains reachable (for example an independent unwind cleanup).
         graph.RemoveUnreachableBlocks();
         var reachableInstructions = new HashSet<Instruction>(graph.Instructions);
-        var removedCallWarnings = callInstructions
-            .Where(instruction => !reachableInstructions.Contains(instruction))
+        var removedCallWarnings = helperOperations
+            .Where(instruction => instruction.IsCall
+                && instruction.Operands.Count > 0
+                && instruction.Operands[0] is Immediate
+                && !reachableInstructions.Contains(instruction))
             .Select(instruction =>
             {
                 var target = (Immediate)instruction.Operands[0];
