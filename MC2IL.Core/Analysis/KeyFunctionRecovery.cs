@@ -310,6 +310,28 @@ public static class KeyFunctionRecovery
             && ReferenceEquals(newArrayResult, local))
             return arrayType;
 
+        // In Unity 2018.4 ARMv7, the native SZArrayNew call can retain
+        // additional ABI-only operands (rgctx/hidden arguments) after the
+        // typed array class and length. KeyFunctionRecovery intentionally
+        // refuses to rewrite that wider call shape yet, but its exact result
+        // local and typed SZARRAY class still prove the allocation producer.
+        // Accept only these named array allocators, only at operand 1's exact
+        // result local, and only with a concrete SZARRAY type operand.
+        if (definition is
+            {
+                OpCode: OpCode.Call,
+                Operands:
+                [
+                    StringLiteral { Value: var allocatorName },
+                    LocalVariable allocationResult,
+                    SzArrayTypeAnalysisContext allocatedArrayType,
+                    ..
+                ]
+            }
+            && ArrayNewFunctions.Contains(allocatorName)
+            && ReferenceEquals(allocationResult, local))
+            return allocatedArrayType;
+
         // Follow only a direct SSA copy. A phi, field load, method result, or
         // widened object/array assignment is not sufficient proof of exact type.
         if (definition is
