@@ -50,7 +50,7 @@ internal static class ClassHierarchyTestRecovery
             || targetDepthLoad.Destination is not LocalVariable targetDepth
             || depthComparison is not { OpCode: OpCode.CheckLessUnsigned or OpCode.CheckGreaterOrEqualUnsigned, OperandWidth: 32,
                 Operands: [LocalVariable depthCondition, LocalVariable actualDepth, LocalVariable requiredDepth] }
-            || actualDepth != objectDepthLoad.Destination || requiredDepth != targetDepth
+            || actualDepth != targetDepth || requiredDepth != objectDepthLoad.Destination
             || depthBranch is not { OpCode: OpCode.ConditionalJump, Operands: [Block depthBranchTarget, LocalVariable depthTest] }
             || depthTest != depthCondition || depthBlock.Successors.Count != 2 || !depthBlock.Successors.Contains(depthBranchTarget))
             return;
@@ -71,7 +71,7 @@ internal static class ClassHierarchyTestRecovery
                 var ancestorLoad, var compareClass, var membershipBranch]
             || !ReferenceEquals(LoadBase(hierarchyLoad, HierarchyOffset, PointerSize), objectClassLoad.Destination)
             || scaleDepth is not { OpCode: OpCode.ShiftLeft, OperandWidth: 64,
-                Operands: [LocalVariable scaled, LocalVariable depth, Immediate { Value: 3 }] } || depth != targetDepth
+                Operands: [LocalVariable scaled, LocalVariable depth, Immediate { Value: 3 }] } || depth != objectDepthLoad.Destination
             || addAddress is not { OpCode: OpCode.Add, OperandWidth: null or 64,
                 Operands: [LocalVariable ancestorAddress, LocalVariable hierarchy, LocalVariable offset] }
             || hierarchy != hierarchyLoad.Destination || offset != scaled
@@ -146,8 +146,8 @@ internal static class ClassHierarchyTestRecovery
             || targetClassLoad.MemoryAccessSize is not (null or pointerSize)
             || targetType is not { Definition: not null, IsInterface: false, IsValueType: false, GenericParameters.Count: 0 }
             || targetType.IsDelegate
-            || !ReferenceEquals(LoadBase(objectDepthLoad, hierarchyDepthOffset, 1), objectClassLoad.Destination)
-            || !ReferenceEquals(LoadBase(targetDepthLoad, hierarchyDepthOffset, 1), targetClass)
+            || !ReferenceEquals(LoadBase(objectDepthLoad, hierarchyDepthOffset, 1), targetClass)
+            || !ReferenceEquals(LoadBase(targetDepthLoad, hierarchyDepthOffset, 1), objectClassLoad.Destination)
             || targetDepthLoad.Destination is not LocalVariable targetDepth
             || depthComparison is not { OpCode: OpCode.CheckLessUnsigned, OperandWidth: 32,
                 Operands: [LocalVariable depthCondition, LocalVariable actualDepth, LocalVariable requiredDepth] }
