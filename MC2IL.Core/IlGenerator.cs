@@ -122,7 +122,8 @@ public static class IlGenerator
                 local.Type = offsetType;
 
         foreach (var local in context.Locals)
-            if (local.Type == null && IsUnknownNativeAddress(local, context))
+            if ((local.Type == null || local.Type.FullName == "System.Object")
+                && IsUnknownNativeAddress(local, context))
                 local.Type = context.AppContext.SystemTypes.SystemIntPtrType;
 
         // Map ISIL locals to IL
