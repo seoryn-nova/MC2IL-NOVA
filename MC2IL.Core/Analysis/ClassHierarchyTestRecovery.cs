@@ -690,8 +690,10 @@ internal static class ClassHierarchyTestRecovery
             || !TryTraceNullMovePath(miss, out var missPath))
             return false;
 
-        foreach (var (candidateJoin, depthNulls) in depthPath)
+        foreach (var depthPathEntry in depthPath)
         {
+            var candidateJoin = depthPathEntry.Key;
+            var depthNulls = depthPathEntry.Value;
             if (!missPath.TryGetValue(candidateJoin, out var missNulls))
                 continue;
 
