@@ -14,12 +14,23 @@ public static class RgctxResolver
     public static bool Run(MethodAnalysisContext method)
         => Run(method, method.ControlFlowGraph!.Instructions);
 
+    internal static int GetMethodRgctxOffset(bool is32Bit, float metadataVersion)
+    {
+        // Unity 2018.4 / metadata 24.1 ARMv7 MethodInfo layout places
+        // MethodInfo::rgctx_data at +0x18. The following pointer at +0x1C
+        // is genericMethod/genericContainer, not the RGCTX table.
+        if (is32Bit && metadataVersion == 24.1f)
+            return 0x18;
+
+        return is32Bit ? 0x1C : 0x38;
+    }
+
     internal static bool Run(MethodAnalysisContext method, List<Instruction> instructions)
     {
         var is32Bit = method.AppContext.Binary.is32Bit;
         var klassOffset = is32Bit ? 0x10 : 0x20;
         var rgctxOffset = is32Bit ? 0x60 : 0xC0;
-        var methodRgctxOffset = is32Bit ? 0x1C : 0x38; // MethodInfo::rgctx_data
+        var methodRgctxOffset = GetMethodRgctxOffset(is32Bit, method.AppContext.MetadataVersion);
         var pointerSize = is32Bit ? 4 : 8;
 
         var changed = false;
