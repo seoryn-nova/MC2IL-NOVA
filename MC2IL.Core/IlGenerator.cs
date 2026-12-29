@@ -113,6 +113,14 @@ public static class IlGenerator
             if (local.Type == null && InferUnknownMemoryLoadType(local, context) is { } inferredType)
                 local.Type = inferredType;
 
+        // ARMv7 IL2CPP frequently scales a type-hierarchy depth by four before
+        // adding it to an unknown native hierarchy pointer. Keep that scaled
+        // offset an I4 local instead of falling back to System.Object. Require
+        // every definition and use to match this exact pointer-indexing shape.
+        foreach (var local in context.Locals)
+            if (local.Type == null && InferUnknownArmV7ScaledPointerOffsetType(local, context) is { } offsetType)
+                local.Type = offsetType;
+
         foreach (var local in context.Locals)
             if (local.Type == null && IsUnknownNativeAddress(local, context))
                 local.Type = context.AppContext.SystemTypes.SystemIntPtrType;
@@ -3685,6 +3693,46 @@ public static class IlGenerator
             return types.SystemIntPtrType;
 
         return unsignedUse && !signedUse ? types.SystemUInt64Type : types.SystemInt64Type;
+    }
+
+    private static TypeAnalysisContext? InferUnknownArmV7ScaledPointerOffsetType(
+        LocalVariable local, MethodAnalysisContext context)
+    {
+        if (context.AppContext is not { MetadataVersion: 24.1f, InstructionSet: ArmV7InstructionSet })
+            return null;
+
+        var instructions = context.ControlFlowGraph!.Instructions;
+        var definitions = instructions
+            .Where(instruction => ReferenceEquals(instruction.Destination, local))
+            .ToArray();
+        if (definitions.Length == 0 || definitions.Any(instruction =>
+                instruction is not
+                {
+                    OpCode: OpCode.ShiftLeft,
+                    OperandWidth: 32,
+                    Operands: [LocalVariable, LocalVariable, Immediate]
+                }))
+            return null;
+
+        var uses = instructions.Where(instruction => InstructionUsesLocal(instruction, local)).ToArray();
+        if (uses.Length == 0)
+            return null;
+
+        foreach (var use in uses)
+        {
+            if (use is not
+                {
+                    OpCode: OpCode.Add,
+                    Operands: [LocalVariable pointerResult, _, LocalVariable offset]
+                }
+                || !ReferenceEquals(offset, local)
+                || !instructions.Any(candidate => candidate.Operands.Any(operand =>
+                    operand is MemoryOperand { Base: LocalVariable memoryBase }
+                    && ReferenceEquals(memoryBase, pointerResult))))
+                return null;
+        }
+
+        return context.AppContext.SystemTypes.SystemUInt32Type;
     }
 
     private static bool InstructionUsesLocal(Instruction instruction, LocalVariable local)
