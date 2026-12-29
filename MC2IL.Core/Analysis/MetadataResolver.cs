@@ -1243,6 +1243,25 @@ public static class MetadataResolver
                     }
                 }
 
+                    if (local.Type == null
+                        && method.AppContext.InstructionSet is ArmV7InstructionSet
+                        && method.AppContext.MetadataVersion == 24.1f
+                        && method.Name == "MoveNext"
+                        && method.DeclaringType is { } iteratorDeclaringType
+                        && IteratorFactoryRecovery.IsIteratorType(iteratorDeclaringType)
+                        && TryInferArmV7IteratorFieldValueType(
+                            local, instruction,
+                            iteratorFieldAddressDefinitions ??= BuildFieldAddressDefinitionMap(instructions),
+                            iteratorInstructionLocations ??= BuildInstructionLocationMap(method.ControlFlowGraph!),
+                            out var inferredFieldValueType))
+                    {
+                        local.Type = inferredFieldValueType;
+                        if (method.ShouldTraceFfnovaSemantic)
+                            Console.WriteLine(
+                                $"[FFNOVA_ITERATOR_FIELD_VALUE_TYPE] method={method.FullName}; "
+                                + $"local={local.Name}; type={inferredFieldValueType.FullName}; use={instruction.Index}");
+                    }
+
                 if (local.Type == null)
                 {
                     TraceFfnovaFieldResolution(method, $"UNRESOLVED base type; addend=0x{memory.Addend:X}; local={local.Name}; register={local.Register}");
@@ -2572,6 +2591,100 @@ public static class MetadataResolver
         return result;
     }
 
+    private static bool TryInferArmV7IteratorFieldValueType(
+        LocalVariable local,
+        Instruction useInstruction,
+        IReadOnlyDictionary<LocalVariable, Instruction[]> definitions,
+        IReadOnlyDictionary<Instruction, (Block Block, int Index)> instructionLocations,
+        out TypeAnalysisContext valueType)
+    {
+        valueType = null!;
+        if (!instructionLocations.TryGetValue(useInstruction, out var useLocation)
+            || !TryFindReachingDefinitions(
+                local, useLocation.Block, useLocation.Index, out var reachingDefinitions))
+            return false;
+
+        TypeAnalysisContext? commonType = null;
+        foreach (var definition in reachingDefinitions)
+        {
+            TypeAnalysisContext? candidate = definition switch
+            {
+                { OpCode: OpCode.Move, Operands: [_, FieldReference field] }
+                    => field.Field.FieldType,
+                { OpCode: OpCode.Move, Operands: [_, TypeAnalysisContext type] }
+                    => type,
+                { OpCode: OpCode.Move, Operands: [_, LocalVariable source] }
+                    => source.Type,
+                { OpCode: OpCode.Phi, Operands.Count: > 1 }
+                    => InferPhiType(definition, definitions, new HashSet<LocalVariable>()),
+                _ => null
+            };
+
+            if (candidate == null
+                || candidate is RuntimeClassTypeAnalysisContext
+                    or RuntimeMethodInfoAnalysisContext
+                    or RuntimeFieldInfoAnalysisContext
+                    or StaticFieldStorageTypeAnalysisContext)
+                return false;
+
+            if (commonType != null && !IsSameType(commonType, candidate))
+                return false;
+
+            commonType ??= candidate;
+        }
+
+        if (commonType == null)
+            return false;
+
+        valueType = commonType;
+        return true;
+
+        TypeAnalysisContext? InferPhiType(
+            Instruction phi,
+            IReadOnlyDictionary<LocalVariable, Instruction[]> localDefinitions,
+            HashSet<LocalVariable> visited)
+        {
+            if (phi.Destination is not LocalVariable destination
+                || !visited.Add(destination)
+                || phi.Operands.Count < 2)
+                return null;
+
+            TypeAnalysisContext? merged = null;
+            for (var i = 1; i < phi.Operands.Count; i++)
+            {
+                if (phi.Operands[i] is not LocalVariable incoming)
+                    return null;
+
+                TypeAnalysisContext? incomingType = incoming.Type;
+                if (incomingType == null
+                    && localDefinitions.TryGetValue(incoming, out var incomingDefinitions)
+                    && incomingDefinitions.Length == 1)
+                {
+                    var producer = incomingDefinitions[0];
+                    incomingType = producer switch
+                    {
+                        { OpCode: OpCode.Move, Operands: [_, FieldReference field] }
+                            => field.Field.FieldType,
+                        { OpCode: OpCode.Move, Operands: [_, TypeAnalysisContext type] }
+                            => type,
+                        { OpCode: OpCode.Move, Operands: [_, LocalVariable source] }
+                            => source.Type,
+                        _ => null
+                    };
+                }
+
+                if (incomingType == null
+                    || merged != null && !IsSameType(merged, incomingType))
+                    return null;
+
+                merged ??= incomingType;
+            }
+
+            visited.Remove(destination);
+            return merged;
+        }
+    }
+
     private static bool TryResolveArmV7IteratorFieldAddress(
         MethodAnalysisContext method,
         Instruction useInstruction,
@@ -2830,6 +2943,53 @@ public static class MetadataResolver
             return TryResolveArmV7ThisAddressAtUse(
                 source, definitionBlock, definitionIndex, instructionLocations,
                 definitions, declaringType, visiting, depth + 1, out receiver, out offset);
+
+        if (definition.OpCode == OpCode.Phi)
+        {
+            // Phi operands are ordered exactly like the predecessor list:
+            // operand 0 is the destination and operand i+1 is the value
+            // arriving from predecessor i. Resolve each value at the end
+            // of its own predecessor, not at the Phi block, so stack slots
+            // reused by different branches retain their true per-edge value.
+            if (definition.Operands.Count != definitionBlock.Predecessors.Count + 1
+                || definition.Operands.Count < 2)
+                return false;
+
+            LocalVariable? mergedReceiver = null;
+            long? mergedOffset = null;
+            for (var operandIndex = 1; operandIndex < definition.Operands.Count; operandIndex++)
+            {
+                if (definition.Operands[operandIndex] is not LocalVariable incoming)
+                    return false;
+
+                var predecessor = definitionBlock.Predecessors[operandIndex - 1];
+                if (!TryResolveArmV7ThisAddressAtUse(
+                        incoming, predecessor, predecessor.Instructions.Count,
+                        instructionLocations, definitions, declaringType, visiting,
+                        depth + 1, out var incomingReceiver, out var incomingOffset))
+                    return false;
+
+                // Loop-carried self references are neutral. A concrete incoming
+                // path must still establish a unique iterator receiver and offset.
+                if (incomingReceiver == null)
+                    continue;
+
+                if (mergedReceiver != null
+                    && (!ReferenceEquals(mergedReceiver, incomingReceiver)
+                        || mergedOffset != incomingOffset))
+                    return false;
+
+                mergedReceiver ??= incomingReceiver;
+                mergedOffset ??= incomingOffset;
+            }
+
+            if (mergedReceiver == null || mergedOffset == null)
+                return false;
+
+            receiver = mergedReceiver;
+            offset = mergedOffset.Value;
+            return true;
+        }
 
         if (definition is not
                 { OpCode: OpCode.Add, OperandWidth: 32,
