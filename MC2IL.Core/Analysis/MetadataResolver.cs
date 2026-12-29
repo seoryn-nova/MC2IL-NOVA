@@ -2377,7 +2377,14 @@ public static class MetadataResolver
         {
             if (candidate.Destination is not LocalVariable destination)
                 continue;
-            if (!definitions.TryAdd(destination, candidate))
+            if (definitions.TryAdd(destination, candidate))
+                continue;
+
+            // A loop may materialize the same object-relative pointer once on the
+            // entry edge and again on the latch. Keep a definition only when both
+            // computations are structurally identical; all other multi-def locals
+            // remain ambiguous and are rejected by the address resolver.
+            if (!AreEquivalentArmV7AddressDefinitions(definitions[destination], candidate))
                 ambiguous.Add(destination);
         }
 
@@ -2385,6 +2392,30 @@ public static class MetadataResolver
             definitions.Remove(destination);
 
         return definitions;
+    }
+
+    private static bool AreEquivalentArmV7AddressDefinitions(
+        Instruction first, Instruction second)
+    {
+        if (first.OpCode != second.OpCode || first.OperandWidth != second.OperandWidth
+            || first.Operands.Count != second.Operands.Count
+            || first.Destination is not LocalVariable firstDestination
+            || second.Destination is not LocalVariable secondDestination
+            || !ReferenceEquals(firstDestination, secondDestination))
+            return false;
+
+        return first switch
+        {
+            { OpCode: OpCode.Move, Operands: [_, LocalVariable firstSource] }
+                when second is { OpCode: OpCode.Move, Operands: [_, LocalVariable secondSource] }
+                => ReferenceEquals(firstSource, secondSource),
+            { OpCode: OpCode.Add, OperandWidth: 32,
+                Operands: [_, LocalVariable firstSource, Immediate firstOffset] }
+                when second is { OpCode: OpCode.Add, OperandWidth: 32,
+                    Operands: [_, LocalVariable secondSource, Immediate secondOffset] }
+                => ReferenceEquals(firstSource, secondSource) && firstOffset.Value == secondOffset.Value,
+            _ => false
+        };
     }
 
     private static bool TryResolveArmV7LoadGameProcessSceneListAddress(
