@@ -1,3 +1,4 @@
+using MC2IL.Core.Analysis;
 using NUnit.Framework;
 
 namespace MC2IL.Core.Tests;
