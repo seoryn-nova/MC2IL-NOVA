@@ -26,10 +26,41 @@ internal sealed record ArmV7WordJumpTable(
     internal static IReadOnlyList<ArmV7WordJumpTable> Find(
         IReadOnlyList<ArmInstruction> instructions,
         Il2CppBinary binary,
-        bool thumb)
+        bool thumb,
+        ulong methodAddress)
     {
-        if (thumb || binary is not ElfFile elf || instructions.Count < 6)
+        var trace = methodAddress == 0x01F64B20;
+        if (trace)
+        {
+            Console.WriteLine($"ARMV7_WORD_JUMPTABLE_TRACE method=0x{methodAddress:X} binary={binary.GetType().FullName} thumb={thumb} decoded={instructions.Count}");
+            foreach (var instruction in instructions)
+            {
+                var address = unchecked((ulong)instruction.Address);
+                if (address < 0x01F64B74 || address > 0x01F64B88)
+                    continue;
+                var operands = instruction.Details.Operands;
+                var details = new string[operands.Length];
+                for (var operandIndex = 0; operandIndex < operands.Length; operandIndex++)
+                    details[operandIndex] = DescribeOperand(operands[operandIndex]);
+                Console.WriteLine($"ARMV7_WORD_JUMPTABLE_INSN address=0x{address:X} id={instruction.Id} mnemonic={instruction.Mnemonic} condition={instruction.Details.ConditionCode} operands=[{string.Join("; ", details)}]");
+            }
+        }
+
+        if (thumb)
+        {
+            if (trace) Console.WriteLine("ARMV7_WORD_JUMPTABLE_REJECT thumb-mode");
             return Array.Empty<ArmV7WordJumpTable>();
+        }
+        if (binary is not ElfFile elf)
+        {
+            if (trace) Console.WriteLine("ARMV7_WORD_JUMPTABLE_REJECT binary-is-not-ElfFile");
+            return Array.Empty<ArmV7WordJumpTable>();
+        }
+        if (instructions.Count < 6)
+        {
+            if (trace) Console.WriteLine("ARMV7_WORD_JUMPTABLE_REJECT insufficient-decoded-instructions");
+            return Array.Empty<ArmV7WordJumpTable>();
+        }
 
         var byAddress = new Dictionary<ulong, ArmInstruction>(instructions.Count);
         foreach (var instruction in instructions)
@@ -45,31 +76,74 @@ internal sealed record ArmV7WordJumpTable(
             var load = instructions[i + 4];
             var dispatch = instructions[i + 5];
 
-            if (!AreContiguous(compare, guard, setup, scale, load, dispatch)
-                || compare.Id != ArmInstructionId.ARM_INS_CMP
-                || compare.Details.Operands is not [{ Type: ArmOperandType.Register } compareIndex,
-                    { Type: ArmOperandType.Immediate } caseCount]
-                || caseCount.Immediate is < 1 or > 63
-                || guard.Id != ArmInstructionId.ARM_INS_B
-                || guard.Details.ConditionCode != ArmConditionCode.ARM_CC_HI
-                || guard.Details.Operands is not [{ Type: ArmOperandType.Immediate } fallbackOperand]
-                || setup.Id != ArmInstructionId.ARM_INS_ADD
-                || setup.Details.Operands is not [{ Type: ArmOperandType.Register } baseDestination,
-                    { Type: ArmOperandType.Register, Register.Name: "pc" },
-                    { Type: ArmOperandType.Immediate } tableDisplacement]
-                || tableDisplacement.Immediate is < 0 or > 4095
-                || scale.Id != ArmInstructionId.ARM_INS_LSL
-                || scale.Details.Operands is not [{ Type: ArmOperandType.Register } scaledDestination,
-                    { Type: ArmOperandType.Register } scaledSource,
-                    { Type: ArmOperandType.Immediate, Immediate: 2 }]
-                || load.Id != ArmInstructionId.ARM_INS_LDR
-                || load.Details.Operands is not [{ Type: ArmOperandType.Register } loadedOffset,
-                    { Type: ArmOperandType.Memory } memoryOperand]
-                || dispatch.Id != ArmInstructionId.ARM_INS_ADD
-                || dispatch.Details.Operands is not [{ Type: ArmOperandType.Register, Register.Name: "pc" },
-                    { Type: ArmOperandType.Register } dispatchOffset,
-                    { Type: ArmOperandType.Register } dispatchBase])
+            var candidate = trace && compare.Address == 0x01F64B74;
+            if (candidate)
+                Console.WriteLine($"ARMV7_WORD_JUMPTABLE_CANDIDATE contiguous={AreContiguous(compare, guard, setup, scale, load, dispatch)} ids={compare.Id},{guard.Id},{setup.Id},{scale.Id},{load.Id},{dispatch.Id}");
+
+            if (!AreContiguous(compare, guard, setup, scale, load, dispatch))
+            {
+                if (candidate) Console.WriteLine("ARMV7_WORD_JUMPTABLE_REJECT non-contiguous-sequence");
                 continue;
+            }
+            if (compare.Id != ArmInstructionId.ARM_INS_CMP)
+            {
+                if (candidate) Console.WriteLine("ARMV7_WORD_JUMPTABLE_REJECT compare-id");
+                continue;
+            }
+            if (compare.Details.Operands is not [{ Type: ArmOperandType.Register } var compareIndex,
+                { Type: ArmOperandType.Immediate } var caseCount])
+            {
+                if (candidate) Console.WriteLine("ARMV7_WORD_JUMPTABLE_REJECT compare-operands");
+                continue;
+            }
+            if (caseCount.Immediate is < 1 or > 63)
+            {
+                if (candidate) Console.WriteLine($"ARMV7_WORD_JUMPTABLE_REJECT case-count value={caseCount.Immediate}");
+                continue;
+            }
+            if (guard.Id != ArmInstructionId.ARM_INS_B
+                || guard.Details.ConditionCode != ArmConditionCode.ARM_CC_HI)
+            {
+                if (candidate) Console.WriteLine($"ARMV7_WORD_JUMPTABLE_REJECT guard id={guard.Id} condition={guard.Details.ConditionCode}");
+                continue;
+            }
+            if (guard.Details.Operands is not [{ Type: ArmOperandType.Immediate } var fallbackOperand])
+            {
+                if (candidate) Console.WriteLine("ARMV7_WORD_JUMPTABLE_REJECT fallback-operands");
+                continue;
+            }
+            if (setup.Id != ArmInstructionId.ARM_INS_ADD
+                || setup.Details.Operands is not [{ Type: ArmOperandType.Register } var baseDestination,
+                    { Type: ArmOperandType.Register, Register.Name: "pc" },
+                    { Type: ArmOperandType.Immediate } var tableDisplacement]
+                || tableDisplacement.Immediate is < 0 or > 4095)
+            {
+                if (candidate) Console.WriteLine($"ARMV7_WORD_JUMPTABLE_REJECT setup id={setup.Id} operands={string.Join("; ", Array.ConvertAll(setup.Details.Operands, DescribeOperand))}");
+                continue;
+            }
+            if (scale.Id != ArmInstructionId.ARM_INS_LSL
+                || scale.Details.Operands is not [{ Type: ArmOperandType.Register } var scaledDestination,
+                    { Type: ArmOperandType.Register } var scaledSource,
+                    { Type: ArmOperandType.Immediate, Immediate: 2 }])
+            {
+                if (candidate) Console.WriteLine($"ARMV7_WORD_JUMPTABLE_REJECT scale id={scale.Id} operands={string.Join("; ", Array.ConvertAll(scale.Details.Operands, DescribeOperand))}");
+                continue;
+            }
+            if (load.Id != ArmInstructionId.ARM_INS_LDR
+                || load.Details.Operands is not [{ Type: ArmOperandType.Register } var loadedOffset,
+                    { Type: ArmOperandType.Memory } var memoryOperand])
+            {
+                if (candidate) Console.WriteLine($"ARMV7_WORD_JUMPTABLE_REJECT load id={load.Id} operands={string.Join("; ", Array.ConvertAll(load.Details.Operands, DescribeOperand))}");
+                continue;
+            }
+            if (dispatch.Id != ArmInstructionId.ARM_INS_ADD
+                || dispatch.Details.Operands is not [{ Type: ArmOperandType.Register, Register.Name: "pc" },
+                    { Type: ArmOperandType.Register } var dispatchOffset,
+                    { Type: ArmOperandType.Register } var dispatchBase])
+            {
+                if (candidate) Console.WriteLine($"ARMV7_WORD_JUMPTABLE_REJECT dispatch id={dispatch.Id} operands={string.Join("; ", Array.ConvertAll(dispatch.Details.Operands, DescribeOperand))}");
+                continue;
+            }
 
             var indexName = compareIndex.Register.Name;
             var baseName = baseDestination.Register.Name;
@@ -84,7 +158,10 @@ internal sealed record ArmV7WordJumpTable(
                 (memory.Base?.Name == baseName && memory.Index?.Name == indexName)
                 || (memory.Base?.Name == indexName && memory.Index?.Name == baseName);
             if (!usesExpectedIndexAndBase || memory.Displacement != 0)
+            {
+                if (candidate) Console.WriteLine($"ARMV7_WORD_JUMPTABLE_REJECT memory base={memory.Base?.Name} index={memory.Index?.Name} displacement={memory.Displacement} expected={baseName}/{indexName}");
                 continue;
+            }
 
             var setupAddress = unchecked((ulong)setup.Address);
             var scaleAddress = unchecked((ulong)scale.Address);
@@ -95,7 +172,10 @@ internal sealed record ArmV7WordJumpTable(
                 continue;
             var tableAddress = architecturalPc + unchecked((ulong)tableDisplacement.Immediate);
             if (tableAddress != dispatchAddress + 4)
+            {
+                if (candidate) Console.WriteLine($"ARMV7_WORD_JUMPTABLE_REJECT table-address table=0x{tableAddress:X} dispatch-next=0x{dispatchAddress + 4:X}");
                 continue;
+            }
 
             var entryCount = checked((int)caseCount.Immediate + 1);
             if (tableAddress > ulong.MaxValue - unchecked((ulong)(entryCount * sizeof(uint))))
@@ -105,7 +185,10 @@ internal sealed record ArmV7WordJumpTable(
             if (!byAddress.TryGetValue(fallback, out var fallbackInstruction)
                 || fallbackInstruction.Id == ArmInstructionId.Invalid
                 || fallback <= dispatchAddress)
+            {
+                if (candidate) Console.WriteLine($"ARMV7_WORD_JUMPTABLE_REJECT fallback target=0x{fallback:X} present={byAddress.ContainsKey(fallback)} dispatch=0x{dispatchAddress:X}");
                 continue;
+            }
 
             var targets = new ulong[entryCount];
             var dataAddresses = new ulong[entryCount];
@@ -118,6 +201,7 @@ internal sealed record ArmV7WordJumpTable(
                     || encodedOffset == 0 || encodedOffset > uint.MaxValue
                     || tableAddress > uint.MaxValue - encodedOffset)
                 {
+                    if (candidate) Console.WriteLine($"ARMV7_WORD_JUMPTABLE_REJECT table-read entry={entryIndex} address=0x{entryAddress:X} value=0x{encodedOffset:X}");
                     valid = false;
                     break;
                 }
@@ -127,6 +211,7 @@ internal sealed record ArmV7WordJumpTable(
                     || !byAddress.TryGetValue(targetAddress, out var targetInstruction)
                     || targetInstruction.Id == ArmInstructionId.Invalid)
                 {
+                    if (candidate) Console.WriteLine($"ARMV7_WORD_JUMPTABLE_REJECT target entry={entryIndex} target=0x{targetAddress:X} aligned={(targetAddress & 3) == 0} present={byAddress.ContainsKey(targetAddress)} id={(byAddress.TryGetValue(targetAddress, out var rejectedTarget) ? rejectedTarget.Id : ArmInstructionId.Invalid)} tableEnd=0x{tableEnd:X}");
                     valid = false;
                     break;
                 }
@@ -135,6 +220,7 @@ internal sealed record ArmV7WordJumpTable(
 
             if (!valid)
                 continue;
+            if (candidate) Console.WriteLine($"ARMV7_WORD_JUMPTABLE_TABLE_VALID base=0x{tableAddress:X} entries={targets.Length} fallback=0x{fallback:X} targets={string.Join(",", Array.ConvertAll(targets, target => $"0x{target:X}"))}");
 
             // Destinations must not jump back into the machinery that snapshots
             // the selector or performs the indirect dispatch.
@@ -155,6 +241,17 @@ internal sealed record ArmV7WordJumpTable(
         }
 
         return tables;
+    }
+
+    private static string DescribeOperand(ArmOperand operand)
+    {
+        return operand.Type switch
+        {
+            ArmOperandType.Register => $"register:{operand.Register.Name}",
+            ArmOperandType.Immediate => $"immediate:0x{unchecked((ulong)operand.Immediate):X}",
+            ArmOperandType.Memory => $"memory:base={operand.Memory.Base?.Name ?? "null"},index={operand.Memory.Index?.Name ?? "null"},displacement={operand.Memory.Displacement},scale={operand.Memory.Scale}",
+            _ => operand.Type.ToString()
+        };
     }
 
     private static bool AreContiguous(params ArmInstruction[] instructions)
