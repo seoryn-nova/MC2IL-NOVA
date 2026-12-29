@@ -365,6 +365,9 @@ internal static class ClassHierarchyTestRecovery
                     continue;
                 if (instruction.OpCode == OpCode.Move && instruction.Destination is LocalVariable)
                     continue;
+                if (instruction is { OpCode: OpCode.Jump, Operands: [Block target] }
+                    && ReferenceEquals(target, successCurrent.Successors[0]))
+                    continue;
 
                 detail = $"successful BaseGame cast path contains a non-local operation before its common join: {instruction}";
                 return false;
@@ -414,6 +417,9 @@ internal static class ClassHierarchyTestRecovery
             foreach (var instruction in current.Instructions)
             {
                 if (instruction.OpCode == OpCode.Nop)
+                    continue;
+                if (instruction is { OpCode: OpCode.Jump, Operands: [Block target] }
+                    && ReferenceEquals(target, current.Successors[0]))
                     continue;
 
                 if (instruction.IsCall)
