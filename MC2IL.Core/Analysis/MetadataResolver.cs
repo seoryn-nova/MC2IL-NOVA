@@ -1005,7 +1005,7 @@ public static class MetadataResolver
     {
         var traceFfnova = IsFfnovaFieldTraceTarget(method);
         if (traceFfnova && method.FullName == "COW.COWGameEntry::RefreshConfigData")
-            Console.Error.WriteLine($"[FFNOVA_FIELD_PASS_ENTER] method={method.FullName}; instructions={instructions.Count}; locals={method.ControlFlowGraph?.Locals.Count ?? -1}");
+            Console.Error.WriteLine($"[FFNOVA_FIELD_PASS_ENTER] method={method.FullName}; instructions={instructions.Count}; locals={method.Locals.Count}");
         if (traceFfnova)
         {
             var declaringType = method.DeclaringType;
