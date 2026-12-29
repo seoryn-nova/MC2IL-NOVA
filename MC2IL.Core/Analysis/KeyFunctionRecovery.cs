@@ -230,12 +230,14 @@ public static class KeyFunctionRecovery
             if (instruction.Destination is LocalVariable destination)
                 definitions[destination] = instruction;
 
+        var candidateLoads = 0;
+        var exactArrayProducers = 0;
+        var rewrittenLoads = 0;
         foreach (var instruction in instructions)
         {
             if (instruction is not
                 {
                     OpCode: OpCode.Move,
-                    MemoryAccessSize: 4,
                     Operands: [LocalVariable destination, MemoryOperand
                     {
                         Base: LocalVariable arrayObject,
@@ -246,14 +248,46 @@ public static class KeyFunctionRecovery
                 })
                 continue;
 
-            if (ResolveExactAllocatedSzArrayType(arrayObject, definitions, new HashSet<LocalVariable>(), 8)
-                is not { } exactArrayType)
+            // A known non-pointer-width read is not an Il2CppClass* load. Some
+            // lifted A32 LDR call paths leave the width unset, so accept null
+            // only when the exact producer and zero-offset object-header proof
+            // below independently identify the source as a freshly allocated
+            // SZARRAY.
+            if (instruction.MemoryAccessSize is not (null or 4))
                 continue;
 
+            candidateLoads++;
+            var exactArrayType = ResolveExactAllocatedSzArrayType(
+                arrayObject, definitions, new HashSet<LocalVariable>(), 8);
+            if (exactArrayType == null)
+            {
+                if (method.FullName == "COW.COWGameEntry::Start"
+                    && arrayObject.Type?.FullName == "System.String[]")
+                {
+                    var producer = definitions.TryGetValue(arrayObject, out var sourceDefinition)
+                        ? $"{sourceDefinition.OpCode}: {string.Join(" | ", sourceDefinition.Operands)}"
+                        : "<no unique local definition>";
+                    Logger.WarnNewline(
+                        $"[FFNOVA_ARRAY_CLASS_HEADER] rejected candidate local={arrayObject.Name}; " +
+                        $"width={instruction.MemoryAccessSize?.ToString() ?? "unknown"}; " +
+                        $"type={arrayObject.Type.FullName}; producer={producer}");
+                }
+                continue;
+            }
+
+            exactArrayProducers++;
             var runtimeClass = new RuntimeClassTypeAnalysisContext(
                 exactArrayType, exactArrayType.DeclaringAssembly);
             destination.Type = runtimeClass;
             instruction.SetOperands(destination, runtimeClass);
+            rewrittenLoads++;
+        }
+
+        if (method.FullName == "COW.COWGameEntry::Start")
+        {
+            Logger.InfoNewline(
+                $"[FFNOVA_ARRAY_CLASS_HEADER] candidates={candidateLoads}; " +
+                $"exactArrayProducers={exactArrayProducers}; rewritten={rewrittenLoads}");
         }
     }
 
