@@ -139,6 +139,63 @@ public class ArmV7ClassInitGuardLiftingTests
     }
 
     [Test]
+    public void CollapsesOuterHasCctorGuardAfterVerifiedFinishedOnlySlowPathWasRemoved()
+    {
+        var guard = new Block { ID = 1 };
+        var finishedOnly = new Block { ID = 2 };
+        var merge = new Block { ID = 3 };
+        var classPointer = new LocalVariable(
+            "classPointer", new Register(0, "r0"), _appContext.SystemTypes.SystemObjectType);
+
+        guard.Successors.AddRange([finishedOnly, merge]);
+        finishedOnly.Predecessors.Add(guard);
+        finishedOnly.Successors.Add(merge);
+        finishedOnly.Instructions.Add(new Instruction(10, OpCode.Nop, []));
+        finishedOnly.Instructions.Add(new Instruction(11, OpCode.Jump, [merge]));
+
+        var accepted = MetadataInitGuardRemover.IsVerifiedArmV7FinishedOnlyContinuation(
+            guard, finishedOnly, merge, classPointer, classPointer,
+            new System.Collections.Generic.Dictionary<LocalVariable, Instruction>());
+
+        Assert.That(accepted, Is.True,
+            "A previously validated cctor_finished slow path can leave a one-way block to the outer guard's exact merge.");
+    }
+
+    [Test]
+    public void RejectsFinishedOnlyContinuationForDifferentClassOrDifferentMerge()
+    {
+        var guard = new Block { ID = 1 };
+        var finishedOnly = new Block { ID = 2 };
+        var merge = new Block { ID = 3 };
+        var otherMerge = new Block { ID = 4 };
+        var classPointer = new LocalVariable(
+            "classPointer", new Register(0, "r0"), _appContext.SystemTypes.SystemObjectType);
+        var unrelatedClass = new LocalVariable(
+            "unrelatedClass", new Register(1, "r1"), _appContext.SystemTypes.SystemObjectType);
+
+        guard.Successors.AddRange([finishedOnly, merge]);
+        finishedOnly.Predecessors.Add(guard);
+        finishedOnly.Successors.Add(merge);
+        finishedOnly.Instructions.Add(new Instruction(11, OpCode.Jump, [merge]));
+
+        var definitions = new System.Collections.Generic.Dictionary<LocalVariable, Instruction>();
+        Assert.That(
+            MetadataInitGuardRemover.IsVerifiedArmV7FinishedOnlyContinuation(
+                guard, finishedOnly, merge, classPointer, unrelatedClass, definitions),
+            Is.False);
+        Assert.That(
+            MetadataInitGuardRemover.IsVerifiedArmV7FinishedOnlyContinuation(
+                guard, finishedOnly, otherMerge, classPointer, classPointer, definitions),
+            Is.False);
+
+        finishedOnly.Successors.Add(otherMerge);
+        Assert.That(
+            MetadataInitGuardRemover.IsVerifiedArmV7FinishedOnlyContinuation(
+                guard, finishedOnly, merge, classPointer, classPointer, definitions),
+            Is.False);
+    }
+
+    [Test]
     public void PreservesTstBeqAndCmpBneInUnity2018ClassInitGuard()
     {
         // Exact ARMv7 sequence from Free Fire 1.62.2 COW.COWGameEntry::RefreshConfigData:
