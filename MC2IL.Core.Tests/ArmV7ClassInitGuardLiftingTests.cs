@@ -3,6 +3,7 @@ using System.Linq;
 using System.Reflection;
 using Gee.External.Capstone;
 using Gee.External.Capstone.Arm;
+using MC2IL.Core.Graphs;
 using MC2IL.Core.InstructionSets;
 using MC2IL.Core.ISIL;
 using MC2IL.Core.Model.Contexts;
@@ -19,6 +20,43 @@ public class ArmV7ClassInitGuardLiftingTests
     {
         MC2ILApi.ResetInternalState();
         _appContext = TestGameLoader.LoadSimple2019Game();
+    }
+
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public void SelectsCorrectClassInitGuardEdgesForBothFlagPolarities(bool trueWhenSet)
+    {
+        var branchTarget = new Block { ID = 10 };
+        var fallThrough = new Block { ID = 11 };
+        var guard = new Block { ID = 9 };
+        guard.Successors.Add(branchTarget);
+        guard.Successors.Add(fallThrough);
+
+        var selected = MetadataInitGuardRemover.TrySelectArmV7ClassInitGuardEdges(
+            guard, branchTarget, trueWhenSet, out var merge, out var finishedCheck);
+
+        Assert.That(selected, Is.True);
+        Assert.That(merge, Is.SameAs(trueWhenSet ? fallThrough : branchTarget));
+        Assert.That(finishedCheck, Is.SameAs(trueWhenSet ? branchTarget : fallThrough));
+        Assert.That(merge, Is.Not.SameAs(finishedCheck));
+    }
+
+    [Test]
+    public void RejectsClassInitGuardWithAmbiguousBranchTarget()
+    {
+        var branchTarget = new Block { ID = 10 };
+        var other = new Block { ID = 11 };
+        var unrelated = new Block { ID = 12 };
+        var guard = new Block { ID = 9 };
+        guard.Successors.Add(branchTarget);
+        guard.Successors.Add(other);
+        guard.Successors.Add(unrelated);
+
+        var selected = MetadataInitGuardRemover.TrySelectArmV7ClassInitGuardEdges(
+            guard, branchTarget, trueWhenSet: true, out _, out _);
+
+        Assert.That(selected, Is.False);
     }
 
     [Test]
