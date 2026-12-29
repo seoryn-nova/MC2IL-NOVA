@@ -634,9 +634,10 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
             if (!string.Equals(Environment.GetEnvironmentVariable("MC2IL_FFNOVA_SEMANTIC_TRACE"), "1", StringComparison.Ordinal))
                 return false;
 
-            var explicitTarget = Environment.GetEnvironmentVariable("MC2IL_FFNOVA_SEMANTIC_TRACE_TARGET");
-            if (!string.IsNullOrWhiteSpace(explicitTarget)
-                && string.Equals(FullName, explicitTarget, StringComparison.Ordinal))
+            var explicitTargets = Environment.GetEnvironmentVariable("MC2IL_FFNOVA_SEMANTIC_TRACE_TARGET");
+            if (!string.IsNullOrWhiteSpace(explicitTargets)
+                && explicitTargets.Split(';').Any(target =>
+                    string.Equals(FullName, target.Trim(), StringComparison.Ordinal)))
                 return true;
 
             return (DeclaringType?.FullName is "COW.UISutoritoMainController" or "COW.UIWeaponSkinLobbyMainController")
