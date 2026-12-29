@@ -320,21 +320,15 @@ internal static class ClassHierarchyTestRecovery
             }
         }
 
-        // The common helper continuation must be linear until the successful
-        // cast's join block. Only NOPs, local/register Moves and the four
-        // exact native helper calls are allowed.
-        var join = membershipBlock.Successors.FirstOrDefault(block => !ReferenceEquals(block, miss));
-        if (join == null || !join.Predecessors.Contains(membershipBlock))
-        {
-            detail = "could not identify the common post-cast continuation";
-            return false;
-        }
-
+        // Validate only the helper path up to and including its fourth call.
+        // The following block can be a shared normal/exception continuation
+        // (for example a cleanup landing pad) and must remain untouched.
+        var expectedTargets = new ulong[] { 0x007C5514, 0x00790650, 0x0078F670, 0x007CBA24 };
         var pathBlocks = new List<Block>();
         var callInstructions = new List<Instruction>();
         var visited = new HashSet<Block>();
         var current = failureBlock;
-        while (!ReferenceEquals(current, join))
+        while (true)
         {
             if (!visited.Add(current) || pathBlocks.Count >= 8)
             {
@@ -344,13 +338,13 @@ internal static class ClassHierarchyTestRecovery
 
             if (!ReferenceEquals(current, failureBlock) && current.Predecessors.Count != 1)
             {
-                detail = $"native cast failure path has an unexpected side entry at block {current.ID}";
+                detail = $"native cast failure helper path has an unexpected side entry at block {current.ID}";
                 return false;
             }
 
             if (current.Successors.Count != 1)
             {
-                detail = $"native cast failure path branches at block {current.ID}";
+                detail = $"native cast failure helper block {current.ID} does not have one continuation";
                 return false;
             }
 
@@ -382,10 +376,16 @@ internal static class ClassHierarchyTestRecovery
                 return false;
             }
 
+            if (callInstructions.Count == expectedTargets.Length)
+                break;
+            if (callInstructions.Count > expectedTargets.Length)
+            {
+                detail = "native cast failure path contains more than the four proven helper calls";
+                return false;
+            }
+
             current = current.Successors[0];
         }
-
-        var expectedTargets = new ulong[] { 0x007C5514, 0x00790650, 0x0078F670, 0x007CBA24 };
         if (callInstructions.Count != expectedTargets.Length)
         {
             detail = $"expected four native cast helper calls, found {callInstructions.Count}";
@@ -431,39 +431,38 @@ internal static class ClassHierarchyTestRecovery
             return false;
         }
 
-        // Model the proven native failure branch as the managed semantics it implements:
-        // allocate the exact exception type identified in the native factory, then throw it.
-        // This also prevents opaque helper implementation details from keeping native
-        // Il2CppClass/layout pointers live after the hierarchy test has been replaced.
-        foreach (var successor in failureBlock.Successors.ToArray())
-            graph.RemoveEdge(failureBlock, successor);
-
-        // Throw(TypeAnalysisContext) emits a real parameterless exception
-        // constructor followed by CIL throw; a standalone Newobj would need
-        // a paired constructor call in the ISIL representation.
-        failureBlock.Instructions =
-        [
-            new Instruction(-1, OpCode.Throw, [thrownType])
-        ];
-        failureBlock.CalculateBlockType();
-
-        // ResolveCalls recorded these as opaque-call warnings before this later
-        // CFG proof removed the entire native helper chain. Remove only the four
-        // exact warnings whose call instructions are now unreachable and deleted.
-        var removedCallTargets = new[]
+        // Throw directly on both proven type-check failure edges, before the
+        // native message builder allocates its temporary buffer. This preserves
+        // unrelated predecessors of the post-helper cleanup/normal continuation.
+        var throwBlocks = ReferenceEquals(depthFailure, miss)
+            ? new[] { miss }
+            : new[] { depthFailure, miss };
+        foreach (var throwBlock in throwBlocks)
         {
-            "Target=0x007C5514 ",
-            "Target=0x00790650 ",
-            "Target=0x0078F670 ",
-            "Target=0x007CBA24 ",
-            "Target=0x007CBA25 "
-        };
+            var throwInstruction = new Instruction(-1, OpCode.Throw, [thrownType]);
+            throwBlock.Instructions = [throwInstruction];
+            graph.MarkThrowAsTerminator(throwInstruction);
+        }
+
+        // Removing the now-unreachable native helper path also removes only the
+        // call sites that were proven above. Keep warnings for any same-target
+        // call that remains reachable (for example an independent unwind cleanup).
+        graph.RemoveUnreachableBlocks();
+        var reachableInstructions = new HashSet<Instruction>(graph.Instructions);
+        var removedCallWarnings = callInstructions
+            .Where(instruction => !reachableInstructions.Contains(instruction))
+            .Select(instruction =>
+            {
+                var target = (Immediate)instruction.Operands[0];
+                return $"Target=0x{target.UnsignedValue:X8} OpCode={instruction.OpCode} Index={instruction.Index}.";
+            })
+            .ToArray();
         var warningPrefix = $"CALL_TARGET_UNRESOLVED Method={method.FullNameWithSignature} ";
         method.AnalysisWarnings.RemoveAll(warning =>
             warning.StartsWith(warningPrefix, StringComparison.Ordinal)
-            && removedCallTargets.Any(target => warning.IndexOf(target, StringComparison.Ordinal) >= 0));
+            && removedCallWarnings.Any(key => warning.IndexOf(key, StringComparison.Ordinal) >= 0));
 
-        detail = $"rewrote the shared native cast-failure continuation {failureBlock.ID} ({string.Join(" -> ", pathBlocks.Select(block => block.ID))}) from the proven 7C5514/790650/78F670/7CBA24 chain to throw System.InvalidCastException";
+        detail = $"rewrote failure edge block(s) [{string.Join(",", throwBlocks.Select(block => block.ID))}] ({string.Join(" -> ", pathBlocks.Select(block => block.ID))}) to throw System.InvalidCastException before the native helper chain";
         return true;
     }
 
