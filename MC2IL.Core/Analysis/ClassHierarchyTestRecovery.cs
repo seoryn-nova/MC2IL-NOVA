@@ -320,20 +320,75 @@ internal static class ClassHierarchyTestRecovery
             }
         }
 
-        // The common helper continuation must be linear until the successful
-        // cast's join block. Only NOPs, local/register Moves and the four
-        // exact native helper calls are allowed.
-        var join = membershipBlock.Successors.FirstOrDefault(block => !ReferenceEquals(block, miss));
-        if (join == null || !join.Predecessors.Contains(membershipBlock))
+        // Find the first real merge between the successful cast edge and the
+        // native failure continuation. In the original 1.62.2 CFG, the success
+        // edge first enters a pure local-copy block, while the failure helper
+        // chain and the null-instance path converge at a later join block.
+        // Treating the first success block as the join would incorrectly reject
+        // that valid topology (or risk cutting through the success assignment).
+        var successStart = membershipBlock.Successors.FirstOrDefault(block => !ReferenceEquals(block, miss));
+        if (successStart == null)
         {
-            detail = "could not identify the common post-cast continuation";
+            detail = "could not identify the successful BaseGame cast edge";
             return false;
         }
 
+        var successPathBlocks = new List<Block>();
+        var successVisited = new HashSet<Block>();
+        var successCurrent = successStart;
+        var successPrevious = membershipBlock;
+        Block? join = null;
+        while (successPathBlocks.Count < 8)
+        {
+            if (!successVisited.Add(successCurrent))
+            {
+                detail = "successful BaseGame cast path loops before its common join";
+                return false;
+            }
+
+            if (successCurrent.Predecessors.Count != 1
+                || !successCurrent.Predecessors.Contains(successPrevious))
+            {
+                join = successCurrent;
+                break;
+            }
+
+            if (successCurrent.Successors.Count != 1)
+            {
+                detail = $"successful BaseGame cast path branches before its common join at block {successCurrent.ID}";
+                return false;
+            }
+
+            foreach (var instruction in successCurrent.Instructions)
+            {
+                if (instruction.OpCode == OpCode.Nop)
+                    continue;
+                if (instruction.OpCode == OpCode.Move && instruction.Destination is LocalVariable)
+                    continue;
+
+                detail = $"successful BaseGame cast path contains a non-local operation before its common join: {instruction}";
+                return false;
+            }
+
+            successPathBlocks.Add(successCurrent);
+            successPrevious = successCurrent;
+            successCurrent = successCurrent.Successors[0];
+        }
+
+        if (join == null || !join.Predecessors.Contains(successPrevious))
+        {
+            detail = "could not prove a bounded common join for success and cast-failure paths";
+            return false;
+        }
+
+        // The native cast-failure helper continuation is linear up to that
+        // proven join. Its only non-local operations may be the four exact
+        // native helper calls validated below.
         var pathBlocks = new List<Block>();
         var callInstructions = new List<Instruction>();
         var visited = new HashSet<Block>();
         var current = failureBlock;
+        Block? failurePrevious = null;
         while (!ReferenceEquals(current, join))
         {
             if (!visited.Add(current) || pathBlocks.Count >= 8)
@@ -342,9 +397,10 @@ internal static class ClassHierarchyTestRecovery
                 return false;
             }
 
-            if (!ReferenceEquals(current, failureBlock) && current.Predecessors.Count != 1)
+            if (!ReferenceEquals(current, failureBlock)
+                && (current.Predecessors.Count != 1 || !current.Predecessors.Contains(failurePrevious)))
             {
-                detail = $"native cast failure path has an unexpected side entry at block {current.ID}";
+                detail = $"native cast failure path has an unexpected side entry at block {current.ID}: predecessors=[{string.Join(",", current.Predecessors.Select(block => block.ID))}], previous={failurePrevious?.ID}";
                 return false;
             }
 
@@ -382,7 +438,14 @@ internal static class ClassHierarchyTestRecovery
                 return false;
             }
 
+            failurePrevious = current;
             current = current.Successors[0];
+        }
+
+        if (failurePrevious == null || !join.Predecessors.Contains(failurePrevious))
+        {
+            detail = "common post-cast join is not reached by the validated native failure continuation";
+            return false;
         }
 
         var expectedTargets = new ulong[] { 0x007C5514, 0x00790650, 0x0078F670, 0x007CBA24 };
