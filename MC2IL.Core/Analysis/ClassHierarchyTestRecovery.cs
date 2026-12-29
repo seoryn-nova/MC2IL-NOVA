@@ -368,7 +368,7 @@ internal static class ClassHierarchyTestRecovery
         if (candidates.Count != 1)
         {
             if (candidates.Count != 0)
-                Trace("AWAKE_SHADER_CAST_REJECT", $"expected one exact cast block, found {candidates.Count}");
+                Console.WriteLine($"[FFNOVA_AWAKE_SHADER_CAST_REJECT] pointer=0x{(method.UnderlyingPointer & ~1UL):X8}; expectedOneExactBlock={candidates.Count}");
             return;
         }
 
@@ -378,7 +378,7 @@ internal static class ClassHierarchyTestRecovery
                 candidate.Failure, candidate.Failure,
                 candidate.TargetType, out var detail))
         {
-            Trace("AWAKE_SHADER_CAST_REJECT", detail);
+            Console.WriteLine($"[FFNOVA_AWAKE_SHADER_CAST_REJECT] pointer=0x{(method.UnderlyingPointer & ~1UL):X8}; {detail}");
             method.AnalysisWarnings.Add(
                 $"FFNOVA_ARMV7_AWAKE_SHADER_CAST_REJECTED Method={method.FullNameWithSignature} {detail}");
             return;
@@ -388,9 +388,9 @@ internal static class ClassHierarchyTestRecovery
         candidate.Comparison.SetOperand(classOperandIndex, candidate.Receiver);
         DeadCodeEliminator.Run(graph, new HashSet<Instruction> { candidate.ClassLoad });
 
-        Trace("AWAKE_SHADER_CAST_REWRITE",
-            $"receiver={candidate.Receiver.Name}; target={candidate.TargetType.FullName}; "
-            + $"failure=B{candidate.Failure.ID}; {detail}");
+        Console.WriteLine(
+            $"[FFNOVA_AWAKE_SHADER_CAST_REWRITE] receiver={candidate.Receiver.Name}; "
+            + $"target={candidate.TargetType.FullName}; failure=B{candidate.Failure.ID}; {detail}");
     }
 
     private static bool TryGetAwakeRuntimeTypeComparison(
@@ -402,29 +402,27 @@ internal static class ClassHierarchyTestRecovery
         condition = null!;
         targetType = null!;
 
-        if (instruction is
-            {
-                OpCode: OpCode.CheckEqual,
-                OperandWidth: 32,
-                Operands: [LocalVariable result, LocalVariable comparedClass, TypeAnalysisContext type]
-            }
-            && ReferenceEquals(comparedClass, classPointer))
+        if (instruction.OpCode != OpCode.CheckEqual
+            || instruction.OperandWidth != 32
+            || instruction.Operands.Count != 3
+            || instruction.Operands[0] is not LocalVariable result)
+            return false;
+
+        if (instruction.Operands[1] is LocalVariable leftClass
+            && instruction.Operands[2] is TypeAnalysisContext rightType
+            && ReferenceEquals(leftClass, classPointer))
         {
             condition = result;
-            targetType = type;
+            targetType = rightType;
             return true;
         }
 
-        if (instruction is
-            {
-                OpCode: OpCode.CheckEqual,
-                OperandWidth: 32,
-                Operands: [LocalVariable result, TypeAnalysisContext type, LocalVariable comparedClass]
-            }
-            && ReferenceEquals(comparedClass, classPointer))
+        if (instruction.Operands[1] is TypeAnalysisContext leftType
+            && instruction.Operands[2] is LocalVariable rightClass
+            && ReferenceEquals(rightClass, classPointer))
         {
             condition = result;
-            targetType = type;
+            targetType = leftType;
             return true;
         }
 
