@@ -115,7 +115,7 @@ public static class MetadataInitGuardRemover
         => RemoveArmV7CctorGuardsCore(method.ControlFlowGraph!, hasCctorFlagOffset, cctorFinishedOffset,
             traceTarget: method.DeclaringType?.FullName switch
             {
-                "COW.COWGameEntry" => method.Name == "Awake",
+                "COW.COWGameEntry" => method.Name is "Awake" or "RefreshConfigData",
                 "COW.UIModelCustomRoom" => method.Name == "InitDefaultCSSettingFromConfig",
                 "COW.RoomCreateRuleDataManager" => method.Name is "GetFirstMapConfig" or "GetCSShopWeaponList",
                 _ => false,
@@ -128,6 +128,8 @@ public static class MetadataInitGuardRemover
         bool traceTarget, float metadataVersion, bool classInitHelperFingerprintVerified)
     {
         var definitions = new Dictionary<LocalVariable, Instruction>();
+        var skippedGuardReasons = new Dictionary<string, int>(StringComparer.Ordinal);
+        var removedGuardCount = 0;
         foreach (var instruction in cfg.Instructions)
             if (instruction.Destination is LocalVariable local)
                 definitions[local] = instruction;
@@ -138,17 +140,11 @@ public static class MetadataInitGuardRemover
             foreach (var block in cfg.Blocks)
             {
                 var relevant = block.Instructions.Any(instruction =>
-                    instruction.OpCode == OpCode.ConditionalJump
-                    || instruction.IsCall
-                    || instruction.Operands.OfType<MemoryOperand>().Any(memory =>
+                    instruction.Operands.OfType<MemoryOperand>().Any(memory =>
                         memory.Addend == hasCctorFlagOffset
                         || (metadataVersion == 24.1f && classInitHelperFingerprintVerified
                             && memory.Addend == hasCctorFlagOffset - 1)
-                        || memory.Addend == cctorFinishedOffset)
-                    || instruction.Operands.OfType<StringLiteral>().Any(literal =>
-                        literal.Value.Contains("class_init", StringComparison.OrdinalIgnoreCase))
-                    || instruction.Operands.OfType<MethodAnalysisContext>().Any(target =>
-                        target.Name.Contains("class_init", StringComparison.OrdinalIgnoreCase)));
+                        || memory.Addend == cctorFinishedOffset));
                 if (!relevant)
                     continue;
                 Console.WriteLine($"[ARMV7_CCTOR_TRACE] block={block.ID}; predecessors={string.Join(",", block.Predecessors.Select(x => x.ID))}; successors={string.Join(",", block.Successors.Select(x => x.ID))}");
@@ -174,8 +170,12 @@ public static class MetadataInitGuardRemover
         {
             void TraceSkip(string reason)
             {
-                if (traceTarget)
-                    Console.WriteLine($"[ARMV7_CCTOR_SKIP] method={guard.ID}; reason={reason}; predecessors={string.Join(",", guard.Predecessors.Select(block => block.ID))}; successors={string.Join(",", guard.Successors.Select(block => block.ID))}");
+                if (!traceTarget)
+                    return;
+
+                skippedGuardReasons[reason] = skippedGuardReasons.TryGetValue(reason, out var count)
+                    ? count + 1
+                    : 1;
             }
 
             if (guard.Successors.Count != 2
@@ -293,6 +293,7 @@ public static class MetadataInitGuardRemover
             if (traceTarget)
                 Console.WriteLine($"[ARMV7_CCTOR_REMOVE] guard={guard.ID}; finished={finishedCheck.ID}; slow={slow.ID}; merge={merge.ID}; flag={flagLoad}; class={klass}");
             Excise(cfg, guard, finishedCheck, merge, region);
+            removedGuardCount++;
             discardedLoads.Add(flagLoad);
             if (definitions.TryGetValue(klass, out var reload)
                 && reload is { OpCode: OpCode.Move, MemoryAccessSize: 4, Operands: [_, MemoryOperand
@@ -305,6 +306,13 @@ public static class MetadataInitGuardRemover
         }
         if (discardedLoads.Count != 0)
             DeadCodeEliminator.Run(cfg, discardedLoads);
+
+        if (traceTarget)
+        {
+            var skipped = string.Join("; ", skippedGuardReasons.OrderBy(pair => pair.Key)
+                .Select(pair => $"{pair.Key}={pair.Value}"));
+            Console.WriteLine($"[ARMV7_CCTOR_SUMMARY] removed={removedGuardCount}; discardedLoads={discardedLoads.Count}; skipped={skipped}");
+        }
     }
 
     internal static HashSet<ulong> FindArmV7ClassInitTargets(
