@@ -258,7 +258,9 @@ internal static class ClassHierarchyTestRecovery
         else if (!HasEquivalentNullFailurePaths(depthFailure, miss))
         {
             Trace("NULL_FAILURE_REJECT",
-                $"depthFailure={depthFailure.ID} miss={miss.ID}; failure paths do not converge through a move-only null-result bridge");
+                $"depthFailure={depthFailure.ID} miss={miss.ID}; "
+                + $"depthFlow={DescribeFailureRegion(depthFailure)}; "
+                + $"missFlow={DescribeFailureRegion(miss)}");
             return;
         }
         else
@@ -630,6 +632,36 @@ internal static class ClassHierarchyTestRecovery
             return false;
 
         return branchCondition == secondNotResult;
+    }
+
+    private static string DescribeFailureRegion(Block start)
+    {
+        var pending = new Queue<(Block Block, int Depth)>();
+        var visited = new HashSet<Block>();
+        var descriptions = new List<string>();
+        pending.Enqueue((start, 0));
+        while (pending.Count > 0 && descriptions.Count < 16)
+        {
+            var (block, depth) = pending.Dequeue();
+            if (!visited.Add(block))
+                continue;
+
+            var instructions = block.Instructions
+                .Where(instruction => instruction.OpCode != OpCode.Nop)
+                .Select(instruction => instruction.ToString());
+            descriptions.Add(
+                $"B{block.ID}[depth={depth};type={block.BlockType};"
+                + $"pred={string.Join(",", block.Predecessors.Select(item => item.ID))};"
+                + $"succ={string.Join(",", block.Successors.Select(item => item.ID))};"
+                + $"ops={string.Join(" || ", instructions)}]");
+
+            if (depth >= 4)
+                continue;
+            foreach (var successor in block.Successors)
+                pending.Enqueue((successor, depth + 1));
+        }
+
+        return string.Join(" -> ", descriptions);
     }
 
     private static bool HasEquivalentNullFailurePaths(Block depthFailure, Block miss)
