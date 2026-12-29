@@ -1025,6 +1025,7 @@ public static class MetadataResolver
         Dictionary<LocalVariable, Instruction>? fieldAccessDefinitions = null;
         Dictionary<LocalVariable, Instruction>? uniqueFieldAccessDefinitions = null;
         Dictionary<LocalVariable, Instruction[]>? iteratorFieldAddressDefinitions = null;
+        Dictionary<Instruction, (Block Block, int Index)>? iteratorInstructionLocations = null;
 
         foreach (var instruction in instructions)
         {
@@ -1117,8 +1118,9 @@ public static class MetadataResolver
                         }
                     }
                     else if (TryResolveArmV7IteratorFieldAddress(
-                                 method, local, memory.Addend, instruction.MemoryAccessSize,
+                                 method, instruction, local, memory.Addend, instruction.MemoryAccessSize,
                                  iteratorFieldAddressDefinitions ??= BuildFieldAddressDefinitionMap(instructions),
+                                 iteratorInstructionLocations ??= BuildInstructionLocationMap(method.ControlFlowGraph!),
                                  out var iteratorReceiver, out var iteratorFieldOffset))
                     {
                         try
@@ -2484,12 +2486,24 @@ public static class MetadataResolver
             .GroupBy(instruction => (LocalVariable)instruction.Destination!)
             .ToDictionary(group => group.Key, group => group.ToArray());
 
+    private static Dictionary<Instruction, (Block Block, int Index)> BuildInstructionLocationMap(
+        ISILControlFlowGraph graph)
+    {
+        var result = new Dictionary<Instruction, (Block Block, int Index)>();
+        foreach (var block in graph.Blocks)
+            for (var index = 0; index < block.Instructions.Count; index++)
+                result[block.Instructions[index]] = (block, index);
+        return result;
+    }
+
     private static bool TryResolveArmV7IteratorFieldAddress(
         MethodAnalysisContext method,
+        Instruction useInstruction,
         LocalVariable address,
         long memoryAddend,
         int? memoryAccessSize,
         IReadOnlyDictionary<LocalVariable, Instruction[]> definitions,
+        IReadOnlyDictionary<Instruction, (Block Block, int Index)> instructionLocations,
         out LocalVariable receiver,
         out long offset)
     {
@@ -2502,11 +2516,14 @@ public static class MetadataResolver
             || method.AppContext.InstructionSet is not ArmV7InstructionSet
             || !method.AppContext.Binary.is32Bit
             || method.AppContext.MetadataVersion != 24.1f
-            || memoryAccessSize is not { } accessSize)
+            || memoryAccessSize is not { } accessSize
+            || !instructionLocations.TryGetValue(useInstruction, out var useLocation))
             return false;
 
-        if (!TryResolveArmV7ThisAddress(
-                address, definitions, declaringType, new HashSet<LocalVariable>(),
+        if (!TryResolveArmV7ThisAddressAtUse(
+                address, useLocation.Block, useLocation.Index,
+                instructionLocations, definitions, declaringType,
+                new HashSet<(LocalVariable Local, Block Block, int BeforeIndex)>(),
                 0, out var resolvedReceiver, out var resolvedOffset)
             || resolvedReceiver == null)
             return false;
@@ -2547,56 +2564,60 @@ public static class MetadataResolver
             Console.WriteLine(
                 $"[FFNOVA_ITERATOR_FIELD_ADDRESS_RESOLVED] method={method.FullName}; local={address.Name}; "
                 + $"receiver={receiver.Name}; addressOffset=0x{offset:X}; field={field.DeclaringType.FullName}::{field.Name}; "
-                + $"fieldOffset=0x{fieldOffset:X}; fieldType={field.FieldType.FullName}; accessSize={accessSize}");
+                + $"fieldOffset=0x{fieldOffset:X}; fieldType={field.FieldType.FullName}; accessSize={accessSize}; use={useInstruction.Index}");
         return true;
     }
 
-    private static bool TryResolveArmV7ThisAddress(
+    private static bool TryResolveArmV7ThisAddressAtUse(
         LocalVariable current,
+        Block useBlock,
+        int beforeIndex,
+        IReadOnlyDictionary<Instruction, (Block Block, int Index)> instructionLocations,
         IReadOnlyDictionary<LocalVariable, Instruction[]> definitions,
         TypeAnalysisContext declaringType,
-        HashSet<LocalVariable> visiting,
+        HashSet<(LocalVariable Local, Block Block, int BeforeIndex)> visiting,
         int depth,
         out LocalVariable receiver,
         out long offset)
     {
         receiver = null!;
         offset = 0;
-        if (depth >= 16)
+        if (depth >= 64)
             return false;
 
-        if (!visiting.Add(current))
+        if (current.IsThis
+            && ReferenceEquals(current.Type, declaringType)
+            && IlGenerator.IsManagedReference(current.Type))
+        {
+            receiver = current;
             return true;
+        }
+
+        var state = (current, useBlock, beforeIndex);
+        if (!visiting.Add(state))
+        {
+            // A loop-back edge is neutral only when another concrete incoming
+            // path establishes the same address. The caller still requires at
+            // least one non-cyclic definition to resolve.
+            return true;
+        }
 
         try
         {
-            if (current.IsThis
-                && ReferenceEquals(current.Type, declaringType)
-                && IlGenerator.IsManagedReference(current.Type))
-            {
-                receiver = current;
-                return true;
-            }
-
-            if (!definitions.TryGetValue(current, out var currentDefinitions)
-                || currentDefinitions.Length == 0)
+            if (!TryFindReachingDefinitions(current, useBlock, beforeIndex, out var reachingDefinitions))
                 return false;
 
             LocalVariable? mergedReceiver = null;
             long? mergedOffset = null;
-            foreach (var definition in currentDefinitions)
+            foreach (var definition in reachingDefinitions)
             {
-                if (definition.Destination is not LocalVariable destination
-                    || !ReferenceEquals(destination, current))
-                    return false;
-
-                if (!TryResolveArmV7ThisAddressDefinition(
-                        definition, definitions, declaringType, visiting, depth + 1,
+                if (!instructionLocations.TryGetValue(definition, out var definitionLocation)
+                    || !TryResolveArmV7ThisAddressDefinitionAtUse(
+                        definition, definitionLocation.Block, definitionLocation.Index,
+                        instructionLocations, definitions, declaringType, visiting, depth + 1,
                         out var candidateReceiver, out var candidateOffset))
                     return false;
 
-                // A recursive loop-back edge is neutral. At least one non-cyclic
-                // concrete definition must still establish the receiver and offset.
                 if (candidateReceiver == null)
                     continue;
 
@@ -2618,7 +2639,104 @@ public static class MetadataResolver
         }
         finally
         {
-            visiting.Remove(current);
+            visiting.Remove(state);
+        }
+    }
+
+    private static bool TryFindReachingDefinitions(
+        LocalVariable local,
+        Block useBlock,
+        int beforeIndex,
+        out Instruction[] reachingDefinitions)
+    {
+        var found = new HashSet<Instruction>();
+        var visited = new HashSet<(Block Block, int BeforeIndex)>();
+        var pending = new Stack<(Block Block, int BeforeIndex)>();
+        pending.Push((useBlock, beforeIndex));
+        var unresolvedEntryPath = false;
+
+        while (pending.Count > 0)
+        {
+            var (block, limit) = pending.Pop();
+            if (!visited.Add((block, limit)))
+                continue;
+
+            Instruction? definition = null;
+            for (var index = Math.Min(limit, block.Instructions.Count) - 1; index >= 0; index--)
+            {
+                var candidate = block.Instructions[index];
+                if (ReferenceEquals(candidate.Destination, local))
+                {
+                    definition = candidate;
+                    break;
+                }
+            }
+
+            if (definition != null)
+            {
+                found.Add(definition);
+                continue;
+            }
+
+            if (block.Predecessors.Count == 0)
+            {
+                unresolvedEntryPath = true;
+                continue;
+            }
+
+            foreach (var predecessor in block.Predecessors)
+                pending.Push((predecessor, predecessor.Instructions.Count));
+        }
+
+        reachingDefinitions = found.ToArray();
+        return reachingDefinitions.Length > 0 && !unresolvedEntryPath;
+    }
+
+    private static bool TryResolveArmV7ThisAddressDefinitionAtUse(
+        Instruction definition,
+        Block definitionBlock,
+        int definitionIndex,
+        IReadOnlyDictionary<Instruction, (Block Block, int Index)> instructionLocations,
+        IReadOnlyDictionary<LocalVariable, Instruction[]> definitions,
+        TypeAnalysisContext declaringType,
+        HashSet<(LocalVariable Local, Block Block, int BeforeIndex)> visiting,
+        int depth,
+        out LocalVariable receiver,
+        out long offset)
+    {
+        receiver = null!;
+        offset = 0;
+
+        if (definition is { OpCode: OpCode.Move, Operands: [_, LocalVariable source] })
+            return TryResolveArmV7ThisAddressAtUse(
+                source, definitionBlock, definitionIndex, instructionLocations,
+                definitions, declaringType, visiting, depth + 1, out receiver, out offset);
+
+        if (definition is not
+                { OpCode: OpCode.Add, OperandWidth: 32,
+                    Operands: [_, LocalVariable baseAddress, var immediateOperand] }
+            || !TryResolveArmV7ThisAddressAtUse(
+                baseAddress, definitionBlock, definitionIndex, instructionLocations,
+                definitions, declaringType, visiting, depth + 1, out var baseReceiver, out var parentOffset)
+            || !TryResolveArmV7ImmediateOperand(immediateOperand, definitions, out var addend))
+            return false;
+
+        if (baseReceiver == null)
+            return true;
+
+        try
+        {
+            var resolvedOffset = checked(parentOffset + addend);
+            if (resolvedOffset is < 0 or > int.MaxValue)
+                return false;
+
+            receiver = baseReceiver;
+            offset = resolvedOffset;
+            return true;
+        }
+        catch (OverflowException)
+        {
+            return false;
         }
     }
 
@@ -2649,83 +2767,6 @@ public static class MetadataResolver
 
         value = 0;
         return false;
-    }
-
-    private static bool TryResolveArmV7ThisAddressDefinition(
-        Instruction definition,
-        IReadOnlyDictionary<LocalVariable, Instruction[]> definitions,
-        TypeAnalysisContext declaringType,
-        HashSet<LocalVariable> visiting,
-        int depth,
-        out LocalVariable receiver,
-        out long offset)
-    {
-        receiver = null!;
-        offset = 0;
-
-        if (definition is { OpCode: OpCode.Move, Operands: [_, LocalVariable source] })
-            return TryResolveArmV7ThisAddress(
-                source, definitions, declaringType, visiting, depth + 1,
-                out receiver, out offset);
-
-        if (definition is { OpCode: OpCode.Phi, Operands.Count: > 1 })
-        {
-            LocalVariable? mergedReceiver = null;
-            long? mergedOffset = null;
-            for (var operandIndex = 1; operandIndex < definition.Operands.Count; operandIndex++)
-            {
-                if (definition.Operands[operandIndex] is not LocalVariable incoming
-                    || !TryResolveArmV7ThisAddress(
-                        incoming, definitions, declaringType, visiting, depth + 1,
-                        out var incomingReceiver, out var incomingOffset))
-                    return false;
-
-                if (incomingReceiver == null)
-                    continue;
-
-                if (mergedReceiver != null
-                    && (!ReferenceEquals(mergedReceiver, incomingReceiver)
-                        || mergedOffset != incomingOffset))
-                    return false;
-
-                mergedReceiver ??= incomingReceiver;
-                mergedOffset ??= incomingOffset;
-            }
-
-            if (mergedReceiver == null || mergedOffset == null)
-                return false;
-
-            receiver = mergedReceiver;
-            offset = mergedOffset.Value;
-            return true;
-        }
-
-        if (definition is not
-                { OpCode: OpCode.Add, OperandWidth: 32,
-                    Operands: [_, LocalVariable baseAddress, var immediateOperand] }
-            || !TryResolveArmV7ThisAddress(
-                baseAddress, definitions, declaringType, visiting, depth + 1,
-                out var baseReceiver, out var parentOffset)
-            || !TryResolveArmV7ImmediateOperand(immediateOperand, definitions, out var addend))
-            return false;
-
-        if (baseReceiver == null)
-            return true;
-
-        try
-        {
-            var resolvedOffset = checked(parentOffset + addend);
-            if (resolvedOffset is < 0 or > int.MaxValue)
-                return false;
-
-            receiver = baseReceiver;
-            offset = resolvedOffset;
-            return true;
-        }
-        catch (OverflowException)
-        {
-            return false;
-        }
     }
 
     private static bool TryResolveArmV7LoadGameProcessFieldAddress(
