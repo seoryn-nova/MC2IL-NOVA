@@ -252,8 +252,9 @@ internal sealed record ArmV7WordJumpTable(
         switch (operand.Type)
         {
             case ArmOperandType.Register:
-                return "register:" + operand.Register.Name
-                    + ",shift=" + operand.ShiftOperation + ":" + operand.ShiftValue;
+                // ShiftValue throws when Capstone marks an operand shift as Invalid.
+                // Diagnostics must never abort recovery of an otherwise valid method.
+                return "register:" + operand.Register.Name;
             case ArmOperandType.Immediate:
                 return "immediate:0x" + unchecked((ulong)operand.Immediate).ToString("X");
             case ArmOperandType.Memory:
