@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using MC2IL.Core.Graphs;
@@ -20,7 +21,7 @@ internal static class ClassHierarchyTestRecovery
         {
             foreach (var block in graph.Blocks)
                 if (block.BlockType == BlockType.TwoWay)
-                    RecoverArmV7Guard(graph, block);
+                    RecoverArmV7Guard(method, graph, block);
             return;
         }
 
@@ -122,13 +123,20 @@ internal static class ClassHierarchyTestRecovery
     // Unity 2018.4 / metadata 24.1 ARMv7 uses a 32-bit Il2CppClass layout:
     // typeHierarchyDepth at +0xB8 and typeHierarchy at +0x64. Require the
     // complete native control-flow shape before rewriting it as a managed type test.
-    private static void RecoverArmV7Guard(ISILControlFlowGraph graph, Block depthBlock)
+    private static void RecoverArmV7Guard(MethodAnalysisContext method, ISILControlFlowGraph graph, Block depthBlock)
     {
         const int pointerSize = 4;
         const int hierarchyDepthOffset = 0xB8;
         const int hierarchyOffset = 0x64;
 
+        void Trace(string stage, string detail)
+        {
+            if (method.ShouldTraceFfnovaSemantic)
+                Console.Error.WriteLine($"[FFNOVA_ARMV7_CLASS_HIERARCHY] method={method.FullName} block={depthBlock} stage={stage} {detail}");
+        }
+
         var depthInstructions = depthBlock.Instructions.Where(i => i.OpCode != OpCode.Nop).ToArray();
+        Trace("DEPTH_BLOCK", $"type={depthBlock.BlockType} predecessors={depthBlock.Predecessors.Count} successors={depthBlock.Successors.Count} instructions={string.Join(" || ", depthInstructions.Select(i => i.ToString()))}");
         // The 1.62.2 native sequence loads targetDepth before objectDepth:
         //   [targetClass + 0xB8] -> targetDepth
         //   [objectClass + 0xB8] -> objectDepth
@@ -152,10 +160,15 @@ internal static class ClassHierarchyTestRecovery
             || depthBranch is not { OpCode: OpCode.ConditionalJump, Operands: [Block depthFailure, LocalVariable depthTest] }
             || depthTest != depthCondition || depthBlock.Successors.Count != 2
             || !depthBlock.Successors.Contains(depthFailure))
+        {
+            Trace("DEPTH_REJECT", $"count={depthInstructions.Length}; expected=6; instructions={string.Join(" || ", depthInstructions.Select(i => i.ToString()))}");
             return;
+        }
 
+        Trace("DEPTH_ACCEPT", $"receiver={receiver} targetType={targetType.FullName}; targetClass={targetClass}; objectClass={objectClassLoad.Destination}; targetDepth={targetDepth}; objectDepth={objectDepthLoad.Destination}");
         var membershipBlock = depthBlock.Successors.First(block => block != depthFailure);
         var membershipInstructions = membershipBlock.Instructions.Where(i => i.OpCode != OpCode.Nop).ToArray();
+        Trace("MEMBERSHIP_BLOCK", $"type={membershipBlock.BlockType} predecessors={membershipBlock.Predecessors.Count} successors={membershipBlock.Successors.Count} instructions={string.Join(" || ", membershipInstructions.Select(i => i.ToString()))}");
         if (membershipBlock.Predecessors is not [var predecessor] || predecessor != depthBlock
             || membershipBlock.Successors.Count != 2
             || membershipInstructions is not [var hierarchyLoad, var scaleDepth, var addAddress,
@@ -176,16 +189,37 @@ internal static class ClassHierarchyTestRecovery
             || membershipBranch is not { OpCode: OpCode.ConditionalJump, Operands: [Block match, LocalVariable classTest] }
             || !membershipBlock.Successors.Contains(match) || classTest != condition
             || !HasCheckedReceiver(depthBlock, receiver))
+        {
+            Trace("MEMBERSHIP_REJECT", $"count={membershipInstructions.Length}; expected=6; receiverNonNull={HasCheckedReceiver(depthBlock, receiver)}; instructions={string.Join(" || ", membershipInstructions.Select(i => i.ToString()))}");
             return;
+        }
 
+        Trace("MEMBERSHIP_ACCEPT", "exact ARMv7 type hierarchy and receiver check matched");
         var miss = membershipBlock.Successors.First(block => block != match);
+        if (!TryRewriteArmV7InvalidCastFailure(method, graph, depthBlock, membershipBlock, depthFailure, miss,
+                targetType, out var castFailureDetail))
+        {
+            Trace("CAST_FAILURE_REJECT", castFailureDetail);
+            return;
+        }
+        Trace("CAST_FAILURE_REWRITE", castFailureDetail);
+        graph.RemoveUnreachableBlocks();
+
         var replaced = new HashSet<Instruction>(depthInstructions.Concat(membershipInstructions));
         var nativeLocals = new HashSet<LocalVariable>(replaced.Select(i => i.Destination).OfType<LocalVariable>());
-        if (graph.Instructions.Any(i => !replaced.Contains(i)
-                && (DeadCodeEliminator.UsedLocals(i).Any(nativeLocals.Contains)
-                    || i.Operands.Any(o => o is AddressOf address && ReferenceEquals(address.Target, receiver)))))
+        var escapingUses = graph.Instructions
+            .Where(i => !replaced.Contains(i))
+            .SelectMany(i => DeadCodeEliminator.UsedLocals(i).Where(nativeLocals.Contains).Select(local => $"{i} => {local}"))
+            .ToArray();
+        var receiverAddressEscapes = graph.Instructions.Any(i => !replaced.Contains(i)
+            && i.Operands.Any(o => o is AddressOf address && ReferenceEquals(address.Target, receiver)));
+        if (escapingUses.Length > 0 || receiverAddressEscapes)
+        {
+            Trace("LIVE_NATIVE_LOCALS", $"uses={string.Join(" || ", escapingUses)} receiverAddressEscapes={receiverAddressEscapes}");
             return;
+        }
 
+        Trace("REWRITE", "replacing native hierarchy chain with IsInstance");
         // IsInstance yields null on failure. Invert the native success edge so the
         // managed null comparison branches to the original miss block.
         var matchedType = new LocalVariable("matchedType", ancestor.Register, targetType);
@@ -215,6 +249,222 @@ internal static class ClassHierarchyTestRecovery
                     && value == receiver && MetadataResolver.IsSameType(field.Field.FieldType, targetType))
                     instruction.SetOperand(1, matchedType);
             }
+    }
+
+    private static bool TryRewriteArmV7InvalidCastFailure(
+        MethodAnalysisContext method,
+        ISILControlFlowGraph graph,
+        Block depthBlock,
+        Block membershipBlock,
+        Block depthFailure,
+        Block miss,
+        TypeAnalysisContext targetType,
+        out string detail)
+    {
+        detail = "failure path did not match the original Unity 2018.4 ARMv7 InvalidCastException helper sequence";
+
+        // This is a game-version-specific rewrite, gated by the actual native method
+        // address and metadata/ISA. It must not apply to arbitrary calls with similar
+        // names or to other Unity metadata layouts.
+        if (method.AppContext.MetadataVersion != 24.1f
+            || method.AppContext.InstructionSet is not ArmV7InstructionSet
+            || (method.UnderlyingPointer & ~1UL) != 0x01F640F4)
+        {
+            detail = "method is not the original Free Fire 1.62.2 LoadPendingGame body";
+            return false;
+        }
+
+        // Unity's ARMv7 CFG builder can preserve the two native conditional
+        // failure edges as separate one-instruction jump blocks, even though
+        // both branches target the same native helper continuation. Accept
+        // either a directly converged block or two exact jump-only wrappers.
+        var failureBlock = miss;
+        if (ReferenceEquals(depthFailure, miss))
+        {
+            if (miss.Predecessors.Count != 2
+                || !miss.Predecessors.Contains(depthBlock)
+                || !miss.Predecessors.Contains(membershipBlock)
+                || miss.Successors.Count != 1)
+            {
+                detail = $"converged failure block topology differs: predecessors={miss.Predecessors.Count}, successors={miss.Successors.Count}";
+                return false;
+            }
+        }
+        else
+        {
+            if (depthFailure.Predecessors.Count != 1
+                || !depthFailure.Predecessors.Contains(depthBlock)
+                || miss.Predecessors.Count != 1
+                || !miss.Predecessors.Contains(membershipBlock)
+                || depthFailure.Successors.Count != 1
+                || miss.Successors.Count != 1
+                || !ReferenceEquals(depthFailure.Successors[0], miss.Successors[0])
+                || depthFailure.Instructions is not [var depthFailureJump]
+                || depthFailureJump is not { OpCode: OpCode.Jump, Operands: [Block depthFailureTarget] }
+                || !ReferenceEquals(depthFailureTarget, depthFailure.Successors[0])
+                || miss.Instructions is not [var membershipFailureJump]
+                || membershipFailureJump is not { OpCode: OpCode.Jump, Operands: [Block membershipFailureTarget] }
+                || !ReferenceEquals(membershipFailureTarget, miss.Successors[0]))
+            {
+                detail = $"separate failure entries are not exact jump-only wrappers: depth={depthFailure.ID}, membership={miss.ID}";
+                return false;
+            }
+
+            failureBlock = depthFailure.Successors[0];
+            if (failureBlock.Predecessors.Count != 2
+                || !failureBlock.Predecessors.Contains(depthFailure)
+                || !failureBlock.Predecessors.Contains(miss))
+            {
+                detail = $"shared native failure continuation {failureBlock.ID} has unexpected predecessors";
+                return false;
+            }
+        }
+
+        // The common helper continuation must be linear until the successful
+        // cast's join block. Only NOPs, local/register Moves and the four
+        // exact native helper calls are allowed.
+        var join = membershipBlock.Successors.FirstOrDefault(block => !ReferenceEquals(block, miss));
+        if (join == null || !join.Predecessors.Contains(membershipBlock))
+        {
+            detail = "could not identify the common post-cast continuation";
+            return false;
+        }
+
+        var pathBlocks = new List<Block>();
+        var callInstructions = new List<Instruction>();
+        var visited = new HashSet<Block>();
+        var current = failureBlock;
+        while (!ReferenceEquals(current, join))
+        {
+            if (!visited.Add(current) || pathBlocks.Count >= 8)
+            {
+                detail = "native cast failure path loops or exceeds the bounded helper sequence";
+                return false;
+            }
+
+            if (!ReferenceEquals(current, failureBlock) && current.Predecessors.Count != 1)
+            {
+                detail = $"native cast failure path has an unexpected side entry at block {current.ID}";
+                return false;
+            }
+
+            if (current.Successors.Count != 1)
+            {
+                detail = $"native cast failure path branches at block {current.ID}";
+                return false;
+            }
+
+            pathBlocks.Add(current);
+            foreach (var instruction in current.Instructions)
+            {
+                if (instruction.OpCode == OpCode.Nop)
+                    continue;
+
+                if (instruction.IsCall)
+                {
+                    if (instruction.Operands.Count < 2
+                        || instruction.Operands[0] is not Immediate)
+                    {
+                        detail = $"native cast failure block {current.ID} contains a non-native call";
+                        return false;
+                    }
+                    callInstructions.Add(instruction);
+                    continue;
+                }
+
+                // These are argument/register moves only. Memory writes, stores,
+                // additional control-flow, or unrelated operations make the pattern
+                // ambiguous and are deliberately rejected.
+                if (instruction.OpCode == OpCode.Move && instruction.Destination is LocalVariable)
+                    continue;
+
+                detail = $"native cast failure block {current.ID} contains an unexpected operation: {instruction}";
+                return false;
+            }
+
+            current = current.Successors[0];
+        }
+
+        var expectedTargets = new ulong[] { 0x007C5514, 0x00790650, 0x0078F670, 0x007CBA24 };
+        if (callInstructions.Count != expectedTargets.Length)
+        {
+            detail = $"expected four native cast helper calls, found {callInstructions.Count}";
+            return false;
+        }
+
+        for (var i = 0; i < expectedTargets.Length; i++)
+        {
+            if (callInstructions[i].Operands[0] is not Immediate callTarget
+                || (callTarget.UnsignedValue & ~1UL) != expectedTargets[i])
+            {
+                detail = $"native cast helper #{i + 1} did not match 0x{expectedTargets[i]:X8}";
+                return false;
+            }
+        }
+
+        var builder = callInstructions[0];
+        var factory = callInstructions[1];
+        var raiser = callInstructions[2];
+        var cleanup = callInstructions[3];
+
+        if (ThrowHelperRecovery.GetThrownException(method.AppContext, 0x00790650) is not { } thrownType
+            || thrownType.FullName != "System.InvalidCastException")
+        {
+            detail = "0x790650 was not independently resolved as System.InvalidCastException";
+            return false;
+        }
+
+        if (builder.Operands.Count <= 2
+            || builder.Operands[2] is not AddressOf { Target: LocalVariable messageStorage }
+            || factory.Operands.Count <= 2
+            || !ReferenceEquals(factory.Operands[2], messageStorage)
+            || !factory.Operands.Any(operand =>
+                operand is TypeAnalysisContext factoryTarget && MetadataResolver.IsSameType(factoryTarget, targetType))
+            || factory.Destination is not LocalVariable factoryResult
+            || raiser.Operands.Count <= 2
+            || !ReferenceEquals(raiser.Operands[2], factoryResult)
+            || cleanup.Operands.Count <= 2
+            || cleanup.Operands[2] is not AddressOf { Target: var cleanupStorage }
+            || !ReferenceEquals(cleanupStorage, messageStorage))
+        {
+            detail = "factory result, raise argument, or cleanup storage does not match the original ARMv7 cast-failure data flow";
+            return false;
+        }
+
+        // Model the proven native failure branch as the managed semantics it implements:
+        // allocate the exact exception type identified in the native factory, then throw it.
+        // This also prevents opaque helper implementation details from keeping native
+        // Il2CppClass/layout pointers live after the hierarchy test has been replaced.
+        foreach (var successor in failureBlock.Successors.ToArray())
+            graph.RemoveEdge(failureBlock, successor);
+
+        // Throw(TypeAnalysisContext) emits a real parameterless exception
+        // constructor followed by CIL throw; a standalone Newobj would need
+        // a paired constructor call in the ISIL representation.
+        failureBlock.Instructions =
+        [
+            new Instruction(-1, OpCode.Throw, [thrownType])
+        ];
+        failureBlock.CalculateBlockType();
+
+        // ResolveCalls recorded these as opaque-call warnings before this later
+        // CFG proof removed the entire native helper chain. Remove only the four
+        // exact warnings whose call instructions are now unreachable and deleted.
+        var removedCallTargets = new[]
+        {
+            "Target=0x007C5514 ",
+            "Target=0x00790650 ",
+            "Target=0x0078F670 ",
+            "Target=0x007CBA24 ",
+            "Target=0x007CBA25 "
+        };
+        var warningPrefix = $"CALL_TARGET_UNRESOLVED Method={method.FullNameWithSignature} ";
+        method.AnalysisWarnings.RemoveAll(warning =>
+            warning.StartsWith(warningPrefix, StringComparison.Ordinal)
+            && removedCallTargets.Any(target => warning.IndexOf(target, StringComparison.Ordinal) >= 0));
+
+        detail = $"rewrote the shared native cast-failure continuation {failureBlock.ID} ({string.Join(" -> ", pathBlocks.Select(block => block.ID))}) from the proven 7C5514/790650/78F670/7CBA24 chain to throw System.InvalidCastException";
+        return true;
     }
 
     private static LocalVariable? LoadBase(Instruction instruction, long offset, int size) =>
