@@ -262,7 +262,8 @@ public static class MetadataInitGuardRemover
                     out merge, out var fastPathContinuation))
             {
                 TraceSkip($"finished-check-successors count={finishedCheck.Successors.Count}; "
-                    + $"contains-direct-merge={finishedCheck.Successors.Contains(merge)}; ready={ready.ID}");
+                    + $"contains-direct-merge={finishedCheck.Successors.Contains(merge)}; ready={ready.ID}; "
+                    + $"direct-fast-path={directFastPath.ID}; instructions={string.Join(",", directFastPath.Instructions.Select(instruction => $"{instruction.OpCode}[{instruction.Operands.Count}]"))}");
                 continue;
             }
             if (!finishedCheck.Successors.Contains(merge) || ready != merge)
