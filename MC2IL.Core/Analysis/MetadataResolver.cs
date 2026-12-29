@@ -2454,11 +2454,26 @@ public static class MetadataResolver
         // ResourceID box calls in LoadGameProcess::MoveNext. Native code forms
         // its address as this + 0x20 - 0x14. Recover only the unique metadata
         // field at +0x0C, and only when it is the declared ResourceID[] field.
-        if (method.FullName != "GCommon.GameEngine+<LoadGameProcess>c__Iterator3::MoveNext"
-            || method.DeclaringType == null
-            || !TryResolveArmV7ThisAddress(
-                address, definitions, method.DeclaringType, new HashSet<LocalVariable>(),
-                0, out var resolvedReceiver, out var resolvedOffset))
+        if (method.Name != "MoveNext"
+            || method.DeclaringType?.FullName != "GCommon.GameEngine+<LoadGameProcess>c__Iterator3")
+            return false;
+
+        // Keep this exact iterator's field-address diagnostics enabled independently
+        // of the broader semantic trace switch. The input ELF establishes this
+        // path as this+0x20-0x14 == this+0x0C.
+        var fields = method.DeclaringType.Fields
+            .Where(candidate => candidate.Name is "<sceneList>__0" or "<i>__1")
+            .ToArray();
+        var resolved = TryResolveArmV7ThisAddress(
+            address, definitions, method.DeclaringType, new HashSet<LocalVariable>(),
+            0, out var resolvedReceiver, out var resolvedOffset);
+        Console.WriteLine(
+            $"[FFNOVA_ITERATOR_FIELD_DIAG] local={address.Name}; resolved={resolved}; "
+            + $"offset=0x{resolvedOffset:X}; definitions="
+            + $"{string.Join(" || ", definitions.TryGetValue(address, out var def) ? new[] { def.ToString() } : Array.Empty<string>())}; "
+            + $"fields={string.Join(" || ", fields.Select(field => $"{field.Name}@0x{field.Offset:X}:{field.FieldType.FullName}:static={field.IsStatic}"))}");
+
+        if (!resolved)
             return false;
 
         var field = resolvedOffset is >= 0 and <= int.MaxValue
