@@ -437,7 +437,8 @@ public static class MetadataInitGuardRemover
             return false;
         }
 
-        if (!guard.Instructions.All(instruction => instruction == comparison || instruction == finishedLoad
+        var capturedFinishedLoad = finishedLoad;
+        if (!guard.Instructions.All(instruction => instruction == comparison || instruction == capturedFinishedLoad
                 || instruction is { OpCode: OpCode.ConditionalJump }
                 || IsSideEffectFree(instruction)
                     && instruction is not { OpCode: OpCode.Move, Operands: [_, MemoryOperand] }))
