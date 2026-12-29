@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using MC2IL.Core.Graphs;
@@ -20,7 +21,7 @@ internal static class ClassHierarchyTestRecovery
         {
             foreach (var block in graph.Blocks)
                 if (block.BlockType == BlockType.TwoWay)
-                    RecoverArmV7Guard(graph, block);
+                    RecoverArmV7Guard(method, graph, block);
             return;
         }
 
@@ -122,13 +123,20 @@ internal static class ClassHierarchyTestRecovery
     // Unity 2018.4 / metadata 24.1 ARMv7 uses a 32-bit Il2CppClass layout:
     // typeHierarchyDepth at +0xB8 and typeHierarchy at +0x64. Require the
     // complete native control-flow shape before rewriting it as a managed type test.
-    private static void RecoverArmV7Guard(ISILControlFlowGraph graph, Block depthBlock)
+    private static void RecoverArmV7Guard(MethodAnalysisContext method, ISILControlFlowGraph graph, Block depthBlock)
     {
         const int pointerSize = 4;
         const int hierarchyDepthOffset = 0xB8;
         const int hierarchyOffset = 0x64;
 
+        void Trace(string stage, string detail)
+        {
+            if (method.ShouldTraceFfnovaSemantic)
+                Console.Error.WriteLine($"[FFNOVA_ARMV7_CLASS_HIERARCHY] method={method.FullName} block={depthBlock} stage={stage} {detail}");
+        }
+
         var depthInstructions = depthBlock.Instructions.Where(i => i.OpCode != OpCode.Nop).ToArray();
+        Trace("DEPTH_BLOCK", $"type={depthBlock.BlockType} predecessors={depthBlock.Predecessors.Count} successors={depthBlock.Successors.Count} instructions={string.Join(" || ", depthInstructions.Select(i => i.ToString()))}");
         // The 1.62.2 native sequence loads targetDepth before objectDepth:
         //   [targetClass + 0xB8] -> targetDepth
         //   [objectClass + 0xB8] -> objectDepth
@@ -152,10 +160,15 @@ internal static class ClassHierarchyTestRecovery
             || depthBranch is not { OpCode: OpCode.ConditionalJump, Operands: [Block depthFailure, LocalVariable depthTest] }
             || depthTest != depthCondition || depthBlock.Successors.Count != 2
             || !depthBlock.Successors.Contains(depthFailure))
+        {
+            Trace("DEPTH_REJECT", $"count={depthInstructions.Length}; expected=6; instructions={string.Join(" || ", depthInstructions.Select(i => i.ToString()))}");
             return;
+        }
 
+        Trace("DEPTH_ACCEPT", $"receiver={receiver} targetType={targetType.FullName}; targetClass={targetClass}; objectClass={objectClassLoad.Destination}; targetDepth={targetDepth}; objectDepth={objectDepthLoad.Destination}");
         var membershipBlock = depthBlock.Successors.First(block => block != depthFailure);
         var membershipInstructions = membershipBlock.Instructions.Where(i => i.OpCode != OpCode.Nop).ToArray();
+        Trace("MEMBERSHIP_BLOCK", $"type={membershipBlock.BlockType} predecessors={membershipBlock.Predecessors.Count} successors={membershipBlock.Successors.Count} instructions={string.Join(" || ", membershipInstructions.Select(i => i.ToString()))}");
         if (membershipBlock.Predecessors is not [var predecessor] || predecessor != depthBlock
             || membershipBlock.Successors.Count != 2
             || membershipInstructions is not [var hierarchyLoad, var scaleDepth, var addAddress,
@@ -176,16 +189,28 @@ internal static class ClassHierarchyTestRecovery
             || membershipBranch is not { OpCode: OpCode.ConditionalJump, Operands: [Block match, LocalVariable classTest] }
             || !membershipBlock.Successors.Contains(match) || classTest != condition
             || !HasCheckedReceiver(depthBlock, receiver))
+        {
+            Trace("MEMBERSHIP_REJECT", $"count={membershipInstructions.Length}; expected=6; receiverNonNull={HasCheckedReceiver(depthBlock, receiver)}; instructions={string.Join(" || ", membershipInstructions.Select(i => i.ToString()))}");
             return;
+        }
 
+        Trace("MEMBERSHIP_ACCEPT", "exact ARMv7 type hierarchy and receiver check matched");
         var miss = membershipBlock.Successors.First(block => block != match);
         var replaced = new HashSet<Instruction>(depthInstructions.Concat(membershipInstructions));
         var nativeLocals = new HashSet<LocalVariable>(replaced.Select(i => i.Destination).OfType<LocalVariable>());
-        if (graph.Instructions.Any(i => !replaced.Contains(i)
-                && (DeadCodeEliminator.UsedLocals(i).Any(nativeLocals.Contains)
-                    || i.Operands.Any(o => o is AddressOf address && ReferenceEquals(address.Target, receiver)))))
+        var escapingUses = graph.Instructions
+            .Where(i => !replaced.Contains(i))
+            .SelectMany(i => DeadCodeEliminator.UsedLocals(i).Where(nativeLocals.Contains).Select(local => $"{i} => {local}"))
+            .ToArray();
+        var receiverAddressEscapes = graph.Instructions.Any(i => !replaced.Contains(i)
+            && i.Operands.Any(o => o is AddressOf address && ReferenceEquals(address.Target, receiver)));
+        if (escapingUses.Length > 0 || receiverAddressEscapes)
+        {
+            Trace("LIVE_NATIVE_LOCALS", $"uses={string.Join(" || ", escapingUses)} receiverAddressEscapes={receiverAddressEscapes}");
             return;
+        }
 
+        Trace("REWRITE", "replacing native hierarchy chain with IsInstance");
         // IsInstance yields null on failure. Invert the native success edge so the
         // managed null comparison branches to the original miss block.
         var matchedType = new LocalVariable("matchedType", ancestor.Register, targetType);
