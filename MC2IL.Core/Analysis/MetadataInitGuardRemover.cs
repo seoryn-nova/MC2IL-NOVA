@@ -171,6 +171,10 @@ public static class MetadataInitGuardRemover
             Console.WriteLine($"[ARMV7_CCTOR_TARGETS] validated={string.Join(",", rawClassInitTargets.Select(target => $"0x{target:X}"))}");
 
         var discardedLoads = new HashSet<Instruction>();
+        // A nested cctor_finished-only guard can be removed before its enclosing
+        // has_cctor guard is visited. Keep the exact class pointer proof so the
+        // outer guard can be collapsed only when both paths now reach the same merge.
+        var verifiedFinishedOnlyClassPointers = new Dictionary<Block, LocalVariable>();
         foreach (var guard in cfg.Blocks.ToArray())
         {
             void TraceSkip(string reason)
@@ -216,6 +220,11 @@ public static class MetadataInitGuardRemover
                         cfg, guard, condition, definitions, cctorFinishedOffset,
                         rawClassInitTargets, out var finishedOnlyLoad, out var finishedOnlyReason))
                 {
+                    if (finishedOnlyLoad.Operands is [_, MemoryOperand
+                            { Base: LocalVariable initializedClass, Index: null, Scale: 0,
+                                Addend: var initializedOffset }]
+                        && initializedOffset == cctorFinishedOffset)
+                        verifiedFinishedOnlyClassPointers[guard] = initializedClass;
                     if (traceTarget)
                         Console.WriteLine($"[ARMV7_CCTOR_FINISHED_ONLY_REMOVE] guard={guard.ID}; load={finishedOnlyLoad}; reason={finishedOnlyReason}");
                     discardedLoads.Add(finishedOnlyLoad);
@@ -263,6 +272,26 @@ public static class MetadataInitGuardRemover
                 || finishedCheck.Instructions.LastOrDefault() is not
                     { OpCode: OpCode.ConditionalJump, Operands: [Block ready, LocalVariable finished] } branch)
             {
+                if (verifiedFinishedOnlyClassPointers.TryGetValue(finishedCheck, out var initializedClass)
+                    && IsVerifiedArmV7FinishedOnlyContinuation(
+                        guard, finishedCheck, merge, klass, initializedClass, definitions))
+                {
+                    HashSet<Block> finishedOnlyRegion = [finishedCheck];
+                    if (!HasEscapingValues(cfg, finishedOnlyRegion, merge))
+                    {
+                        if (traceTarget)
+                            Console.WriteLine(
+                                $"[ARMV7_CCTOR_OUTER_GUARD_REMOVE_AFTER_FINISHED_ONLY] guard=B{guard.ID}; "
+                                + $"finished=B{finishedCheck.ID}; merge=B{merge.ID}; class={klass}");
+                        Excise(cfg, guard, finishedCheck, merge, finishedOnlyRegion);
+                        discardedLoads.Add(flagLoad);
+                        removedGuardCount++;
+                        continue;
+                    }
+
+                    TraceSkip($"verified-finished-only-continuation-has-escaping-values finished=B{finishedCheck.ID}");
+                }
+
                 if (traceTarget)
                     Console.WriteLine(
                         $"[ARMV7_CCTOR_FINISHED_CHECK_SKIP] guard=B{guard.ID}; condition={condition}; "
@@ -385,6 +414,26 @@ public static class MetadataInitGuardRemover
                 .Select(pair => $"{pair.Key}={pair.Value}"));
             Console.WriteLine($"[ARMV7_CCTOR_SUMMARY] removed={removedGuardCount}; discardedLoads={discardedLoads.Count}; skipped={skipped}");
         }
+    }
+
+    internal static bool IsVerifiedArmV7FinishedOnlyContinuation(
+        Block outerGuard, Block finishedOnlyCheck, Block merge,
+        LocalVariable classPointer, LocalVariable initializedClass,
+        Dictionary<LocalVariable, Instruction> definitions)
+    {
+        return ReferenceEquals(
+                FollowCopies(classPointer, definitions),
+                FollowCopies(initializedClass, definitions))
+            && outerGuard.Successors.Count == 2
+            && outerGuard.Successors.Contains(finishedOnlyCheck)
+            && outerGuard.Successors.Contains(merge)
+            && finishedOnlyCheck.Predecessors is [var predecessor]
+            && ReferenceEquals(predecessor, outerGuard)
+            && finishedOnlyCheck.Successors is [var successor]
+            && ReferenceEquals(successor, merge)
+            && finishedOnlyCheck.Instructions.LastOrDefault() is
+                { OpCode: OpCode.Jump, Operands: [Block target] }
+            && ReferenceEquals(target, merge);
     }
 
     internal static HashSet<ulong> FindArmV7ClassInitTargets(
