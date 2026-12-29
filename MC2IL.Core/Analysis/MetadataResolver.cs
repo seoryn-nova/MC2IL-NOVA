@@ -21,7 +21,9 @@ public static class MetadataResolver
 
     private static bool IsFfnovaFieldTraceTarget(MethodAnalysisContext method)
         => method.AppContext.Binary.is32Bit && method.FullName is
-            "COW.RoomCreateRuleDataManager::GetFirstMapConfig"
+            "COW.COWGameEntry::Awake"
+            or "COW.COWGameEntry::RefreshConfigData"
+            or "COW.RoomCreateRuleManager::GetFirstMapConfig"
             or "COW.RoomCreateRuleDataManager::GetCSShopWeaponList"
             or "COW.RoomCreateRuleDataManager::GetDropListConfigList"
             or "COW.RoomCreateRuleDataManager::LoadRoomCreateCSShop"
