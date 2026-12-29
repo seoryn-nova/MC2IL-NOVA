@@ -1087,6 +1087,19 @@ public static class MetadataResolver
                     }
                 }
 
+                var isArmV7Il2Cpp241 = method.AppContext.InstructionSet is ArmV7InstructionSet
+                    && method.AppContext.Binary.is32Bit
+                    && method.AppContext.Binary.PointerSizeBytes == 4
+                    && method.AppContext.MetadataVersion == 24.1f;
+                if (TryTypeArmV7StaticFieldsPointer(isArmV7Il2Cpp241, instruction, memory))
+                {
+                    if (traceFfnova)
+                        TraceFfnovaFieldResolution(method,
+                            $"CLASS_STATIC_FIELDS destination={instruction.Destination}; owner={((RuntimeClassTypeAnalysisContext)local.Type).RepresentedType.FullName}; offset=0x5C");
+                    changed = true;
+                    continue;
+                }
+
                 if (local.Type == null)
                 {
                     TraceFfnovaFieldResolution(method, $"UNRESOLVED base type; addend=0x{memory.Addend:X}; local={local.Name}; register={local.Register}");
@@ -1253,6 +1266,36 @@ public static class MetadataResolver
         }
 
         return changed;
+    }
+
+    /// <summary>
+    /// Types a load of Il2CppClass::static_fields as the corresponding managed
+    /// static-field storage block. This layout rule is deliberately limited to
+    /// 32-bit ARM and metadata v24.1; other Unity/IL2CPP layouts remain untouched.
+    /// </summary>
+    internal static bool TryTypeArmV7StaticFieldsPointer(
+        bool isSupportedArmV7Metadata241,
+        Instruction instruction,
+        MemoryOperand memory)
+    {
+        if (!isSupportedArmV7Metadata241
+            || instruction.OpCode != OpCode.Move
+            || instruction.MemoryAccessSize != 4
+            || instruction.OperandWidth is not null and not 32
+            || memory.Addend != 0x5C
+            || memory.Index != null
+            || memory.Scale != 0
+            || memory.Base is not LocalVariable
+            {
+                Type: RuntimeClassTypeAnalysisContext runtimeClass
+            }
+            || instruction.Destination is not LocalVariable destination)
+            return false;
+
+        var representedType = runtimeClass.RepresentedType;
+        destination.Type = new StaticFieldStorageTypeAnalysisContext(
+            representedType, representedType.DeclaringAssembly);
+        return true;
     }
 
     // ARM64 can select between two field offsets with CSEL and then load through [this + offset].
