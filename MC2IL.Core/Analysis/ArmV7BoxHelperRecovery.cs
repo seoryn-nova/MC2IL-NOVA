@@ -95,55 +95,51 @@ internal static class ArmV7BoxHelperRecovery
             Trace($"REJECT destinationClrType={instruction.Operands[1].GetType().FullName}");
             return false;
         }
-        var boxedType = instruction.Operands[2] switch
-        {
-            // Before/after metadata resolution the explicit typeof operand can
-            // be represented as Il2CppClass<T>, not as a managed System.Type.
-            RuntimeClassTypeAnalysisContext runtimeClass => runtimeClass.RepresentedType,
-            LocalVariable { Type: RuntimeClassTypeAnalysisContext runtimeClass } => runtimeClass.RepresentedType,
-            TypeAnalysisContext type => type,
-            LocalVariable { Type: { } type } => type,
-            _ => null
-        };
+        var boxedType = ResolveBoxedType(method, instruction.Operands[2]);
         if (boxedType == null)
         {
             Trace($"REJECT typeArgumentClrType={instruction.Operands[2].GetType().FullName}; "
-                + $"typeArgument={instruction.Operands[2]}");
+                + $"typeArgument={instruction.Operands[2]}; inferredType="
+                + $"{(instruction.Operands[2] as LocalVariable)?.Type?.GetType().Name ?? "<none>"}:"
+                + $"{(instruction.Operands[2] as LocalVariable)?.Type?.FullName ?? "<none>"}");
             return false;
         }
-        if (instruction.Operands[3] is not AddressOf { Target: LocalVariable value })
+
+        var value = instruction.Operands[3] switch
+        {
+            AddressOf { Target: LocalVariable addressed } => addressed,
+            LocalVariable addressLocal => ResolveAddressedStorageLocal(method, addressLocal),
+            _ => null
+        };
+        if (value == null)
         {
             Trace($"REJECT sourceClrType={instruction.Operands[3].GetType().FullName}; "
-                + $"source={instruction.Operands[3]}");
+                + $"source={instruction.Operands[3]}; sourceType="
+                + $"{(instruction.Operands[3] as LocalVariable)?.Type?.GetType().Name ?? "<none>"}:"
+                + $"{(instruction.Operands[3] as LocalVariable)?.Type?.FullName ?? "<none>"}; "
+                + "no unique Move-to-AddressOf storage target was proven.");
             return false;
         }
 
         var sourceType = value.Type;
-        var sourceValueType = sourceType switch
-        {
-            ByRefTypeAnalysisContext byReference => byReference.ElementType,
-            PinnedTypeAnalysisContext pinned => pinned.ElementType,
-            _ => sourceType
-        };
         var destinationType = destination.Type;
         Trace($"SHAPE destinationType={destinationType?.GetType().Name}:{destinationType?.FullName}; "
             + $"boxedType={boxedType.GetType().Name}:{boxedType.FullName}; boxedIsValue={boxedType.IsValueType}; "
-            + $"sourceType={sourceType?.GetType().Name}:{sourceType?.FullName}; "
-            + $"sourceElementType={sourceValueType?.GetType().Name}:{sourceValueType?.FullName}; "
-            + $"sourceIsValue={sourceValueType?.IsValueType}");
+            + $"sourceStorage={value}; sourceType={sourceType?.GetType().Name}:{sourceType?.FullName}; "
+            + $"sourceIsValue={sourceType?.IsValueType}");
 
         // This helper can also return a reference unchanged. Only rewrite the
-        // observed value-type form, where the managed byref's exact element type
-        // matches the represented type behind the native Il2CppClass handle.
+        // observed value-type form, where the original byref register is proven
+        // to point at a stack/local slot of the exact value type being boxed.
         if (!boxedType.IsValueType)
         {
             Trace("REJECT represented boxed type is not a value type.");
             return false;
         }
-        if (sourceValueType is not { IsValueType: true }
-            || !string.Equals(sourceValueType.FullName, boxedType.FullName, StringComparison.Ordinal))
+        if (sourceType is not { IsValueType: true }
+            || !string.Equals(sourceType.FullName, boxedType.FullName, StringComparison.Ordinal))
         {
-            Trace("REJECT source byref does not carry the exact boxed value type.");
+            Trace("REJECT resolved storage slot does not carry the exact boxed value type.");
             return false;
         }
         if (destinationType is not { FullName: "System.Object" })
@@ -180,10 +176,74 @@ internal static class ArmV7BoxHelperRecovery
         // OpCode.Box consumes [destination, boxed type, byref value]. IlGenerator
         // already lowers this to a genuine CIL box instruction and loads the
         // value (not the managed pointer) from the address operand.
-        var byrefValue = instruction.Operands[3];
         instruction.OpCode = OpCode.Box;
-        instruction.SetOperands([destination, boxedType, byrefValue]);
-        Trace($"ACCEPT Box type={boxedType.FullName}; source={value}; destination={destination}.");
+        instruction.SetOperands([destination, boxedType, new AddressOf(value)]);
+        Trace($"ACCEPT Box type={boxedType.FullName}; sourceStorage={value}; destination={destination}.");
         return true;
+    }
+
+    private static TypeAnalysisContext? ResolveBoxedType(MethodAnalysisContext method, IOperand typeOperand)
+    {
+        return typeOperand switch
+        {
+            RuntimeClassTypeAnalysisContext runtimeClass => runtimeClass.RepresentedType,
+            LocalVariable { Type: RuntimeClassTypeAnalysisContext runtimeClass } => runtimeClass.RepresentedType,
+            TypeAnalysisContext type when type is not RuntimeClassTypeAnalysisContext => type,
+            LocalVariable { Type: { } type } => type is RuntimeClassTypeAnalysisContext runtimeClass
+                ? runtimeClass.RepresentedType
+                : type,
+            _ => null
+        };
+    }
+
+    private static LocalVariable? ResolveAddressedStorageLocal(MethodAnalysisContext method, LocalVariable addressLocal)
+    {
+        return ResolveAddressedStorageLocal(
+            method.ControlFlowGraph!.Instructions,
+            addressLocal,
+            new HashSet<LocalVariable>(),
+            0);
+    }
+
+    private static LocalVariable? ResolveAddressedStorageLocal(
+        IReadOnlyList<Instruction> instructions,
+        LocalVariable current,
+        HashSet<LocalVariable> path,
+        int depth)
+    {
+        if (depth >= 16 || !path.Add(current))
+            return null;
+
+        var definitions = instructions
+            .Where(instruction => instruction.Destination is LocalVariable destination
+                && ReferenceEquals(destination, current))
+            .ToArray();
+        if (definitions.Length == 0)
+            return null;
+
+        LocalVariable? resolved = null;
+        foreach (var definition in definitions)
+        {
+            if (definition.OpCode != OpCode.Move || definition.Operands.Count < 2)
+                return null;
+
+            var source = definition.Operands[1];
+            var candidate = source switch
+            {
+                AddressOf { Target: LocalVariable storage } => storage,
+                LocalVariable alias => ResolveAddressedStorageLocal(
+                    instructions, alias, new HashSet<LocalVariable>(path), depth + 1),
+                _ => null
+            };
+
+            if (candidate == null)
+                return null;
+            if (resolved != null && !ReferenceEquals(resolved, candidate))
+                return null;
+
+            resolved = candidate;
+        }
+
+        return resolved;
     }
 }
