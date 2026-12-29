@@ -38,7 +38,12 @@ public static class MetadataResolver
         if (!IsFfnovaFieldTraceTarget(method))
             return;
 
-        var count = FfnovaFieldTraceCounts.AddOrUpdate(method.FullName, 1, (_, previous) => previous + 1);
+        // Keep metadata-slot discovery from consuming the entire trace budget before
+        // ResolveFieldOffsets reaches the actual field-address operands.
+        var separator = message.IndexOf(' ');
+        var category = separator < 0 ? message : message[..separator];
+        var traceKey = method.FullName + ":" + category;
+        var count = FfnovaFieldTraceCounts.AddOrUpdate(traceKey, 1, (_, previous) => previous + 1);
         if (count <= 300)
             Console.Error.WriteLine($"[FFNOVA_FIELD_TRACE] {method.FullName}: {message}");
     }
