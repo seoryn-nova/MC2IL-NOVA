@@ -100,7 +100,9 @@ internal static class ArmV7BoxHelperRecovery
             // Before/after metadata resolution the explicit typeof operand can
             // be represented as Il2CppClass<T>, not as a managed System.Type.
             RuntimeClassTypeAnalysisContext runtimeClass => runtimeClass.RepresentedType,
+            LocalVariable { Type: RuntimeClassTypeAnalysisContext runtimeClass } => runtimeClass.RepresentedType,
             TypeAnalysisContext type => type,
+            LocalVariable { Type: { } type } => type,
             _ => null
         };
         if (boxedType == null)
