@@ -1023,6 +1023,7 @@ public static class MetadataResolver
 
         Dictionary<LocalVariable, (LocalVariable Base, long Offset)>? fieldAddresses = null;
         Dictionary<LocalVariable, Instruction>? fieldAccessDefinitions = null;
+        Dictionary<LocalVariable, Instruction>? uniqueFieldAccessDefinitions = null;
 
         foreach (var instruction in instructions)
         {
@@ -1094,7 +1095,7 @@ public static class MetadataResolver
                     && method.AppContext.Binary.PointerSizeBytes == 4
                     && method.AppContext.MetadataVersion == 24.1f)
                 {
-                    fieldAccessDefinitions ??= BuildUniqueFieldAccessDefinitionMap(instructions);
+                    fieldAccessDefinitions ??= BuildFieldAccessDefinitionMap(instructions);
 
                     if (TryResolveArmV7StaticFieldAddress(local, fieldAccessDefinitions,
                             out var staticStorageBase, out var staticStorageOffset))
@@ -1115,7 +1116,8 @@ public static class MetadataResolver
                         }
                     }
                     else if (TryResolveArmV7LoadGameProcessSceneListAddress(
-                                 method, local, fieldAccessDefinitions,
+                                 method, local,
+                                 uniqueFieldAccessDefinitions ??= BuildUniqueFieldAccessDefinitionMap(instructions),
                                  out var sceneListReceiver, out var sceneListOffset))
                     {
                         try
