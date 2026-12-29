@@ -29,6 +29,13 @@ public static class KeyFunctionRecovery
         nameof(BaseKeyFunctionAddresses.SzArrayNew),
     ];
 
+    // Object::IsInst returns the original object when it is compatible with the target class,
+    // or null otherwise. This is the same managed operation as CIL isinst.
+    private static readonly HashSet<string> IsInstanceFunctions =
+    [
+        nameof(BaseKeyFunctionAddresses.il2cpp_vm_object_is_inst),
+    ];
+
     private static readonly HashSet<string> RaiseExceptionFunctions =
     [
         nameof(BaseKeyFunctionAddresses.il2cpp_raise_exception),
@@ -57,6 +64,8 @@ public static class KeyFunctionRecovery
                 RewriteObjectNew(instruction);
             else if (ArrayNewFunctions.Contains(keyFunction))
                 RewriteArrayNew(instruction);
+            else if (IsInstanceFunctions.Contains(keyFunction))
+                RewriteIsInstance(instruction);
             else if (keyFunction == nameof(BaseKeyFunctionAddresses.il2cpp_codegen_write_barrier))
                 RemoveWriteBarrier(instruction);
             else if (RaiseExceptionFunctions.Contains(keyFunction))
@@ -187,6 +196,18 @@ public static class KeyFunctionRecovery
         var byParameterCount = candidates.Where(m => m.Parameters.Count == count).ToList();
 
         return byParameterCount.Count == 1 ? byParameterCount[0] : null;
+    }
+
+    private static void RewriteIsInstance(Instruction instruction)
+    {
+        // Native Object::IsInst takes the candidate object and its target Il2CppClass.
+        // Keep the resolved managed type so IL generation emits a typed CIL isinst.
+        if (instruction.OpCode != OpCode.Call
+            || instruction.Operands is not [_, var result, var value, TypeAnalysisContext targetType, ..])
+            return;
+
+        instruction.OpCode = OpCode.IsInstance;
+        instruction.SetOperands(result, value, targetType);
     }
 
     private static void RewriteArrayNew(Instruction instruction)
