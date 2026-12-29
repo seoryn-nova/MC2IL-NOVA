@@ -122,6 +122,7 @@ public static class MetadataInitGuardRemover
                 "GCommon.GameEngine+<LoadGameProcess>c__Iterator3" => method.Name == "MoveNext",
                 "GCommon.GameEngine+<LoadLoadingScene>c__Iterator1" => method.Name == "MoveNext",
                 "GCommon.GameEngine+<LoadPreloadResource>c__Iterator2" => method.Name == "MoveNext",
+                "GCommon.GameEngine+<CleanAssets>c__Iterator0" => method.Name == "MoveNext",
                 _ => false,
             },
             metadataVersion: method.AppContext.MetadataVersion,
@@ -195,6 +196,23 @@ public static class MetadataInitGuardRemover
                     allowVerifiedUnity2018HalfwordFlag,
                     out var flagLoad, out var klass, out var trueWhenSet))
             {
+                if (traceTarget)
+                {
+                    var chain = new List<string>();
+                    IOperand current = condition;
+                    var visited = new HashSet<LocalVariable>();
+                    for (var depth = 0; depth < 8 && current is LocalVariable local
+                        && visited.Add(local) && definitions.TryGetValue(local, out var producer); depth++)
+                    {
+                        chain.Add($"{local.Name}:{local.Register} type={local.Type?.GetType().Name}:{local.Type?.FullName} <= {producer}");
+                        if (producer.Operands.Count < 2 || producer.Operands[1] is not LocalVariable next)
+                            break;
+                        current = next;
+                    }
+                    Console.WriteLine(
+                        $"[ARMV7_CCTOR_REJECT] method={cfg.Method?.FullName ?? "<unknown>"}; "
+                        + $"guard={guard.ID}; condition={condition}; chain={string.Join(" || ", chain)}");
+                }
                 TraceSkip("has-cctor-test-not-recognized");
                 continue;
             }
