@@ -91,8 +91,8 @@ internal sealed record ArmV7WordJumpTable(
                 if (candidate) Console.WriteLine("ARMV7_WORD_JUMPTABLE_REJECT compare-id");
                 continue;
             }
-            if (compare.Details.Operands is not [{ Type: ArmOperandType.Register } var compareIndex,
-                { Type: ArmOperandType.Immediate } var caseCount])
+            if (compare.Details.Operands is not [{ Type: ArmOperandType.Register } compareIndex,
+                { Type: ArmOperandType.Immediate } caseCount])
             {
                 if (candidate) Console.WriteLine("ARMV7_WORD_JUMPTABLE_REJECT compare-operands");
                 continue;
@@ -108,39 +108,39 @@ internal sealed record ArmV7WordJumpTable(
                 if (candidate) Console.WriteLine($"ARMV7_WORD_JUMPTABLE_REJECT guard id={guard.Id} condition={guard.Details.ConditionCode}");
                 continue;
             }
-            if (guard.Details.Operands is not [{ Type: ArmOperandType.Immediate } var fallbackOperand])
+            if (guard.Details.Operands is not [{ Type: ArmOperandType.Immediate } fallbackOperand])
             {
                 if (candidate) Console.WriteLine("ARMV7_WORD_JUMPTABLE_REJECT fallback-operands");
                 continue;
             }
             if (setup.Id != ArmInstructionId.ARM_INS_ADD
-                || setup.Details.Operands is not [{ Type: ArmOperandType.Register } var baseDestination,
+                || setup.Details.Operands is not [{ Type: ArmOperandType.Register } baseDestination,
                     { Type: ArmOperandType.Register, Register.Name: "pc" },
-                    { Type: ArmOperandType.Immediate } var tableDisplacement]
+                    { Type: ArmOperandType.Immediate } tableDisplacement]
                 || tableDisplacement.Immediate is < 0 or > 4095)
             {
                 if (candidate) Console.WriteLine($"ARMV7_WORD_JUMPTABLE_REJECT setup id={setup.Id} operands={DescribeOperands(setup.Details.Operands)}");
                 continue;
             }
             if (scale.Id != ArmInstructionId.ARM_INS_LSL
-                || scale.Details.Operands is not [{ Type: ArmOperandType.Register } var scaledDestination,
-                    { Type: ArmOperandType.Register } var scaledSource,
+                || scale.Details.Operands is not [{ Type: ArmOperandType.Register } scaledDestination,
+                    { Type: ArmOperandType.Register } scaledSource,
                     { Type: ArmOperandType.Immediate, Immediate: 2 }])
             {
                 if (candidate) Console.WriteLine($"ARMV7_WORD_JUMPTABLE_REJECT scale id={scale.Id} operands={DescribeOperands(scale.Details.Operands)}");
                 continue;
             }
             if (load.Id != ArmInstructionId.ARM_INS_LDR
-                || load.Details.Operands is not [{ Type: ArmOperandType.Register } var loadedOffset,
-                    { Type: ArmOperandType.Memory } var memoryOperand])
+                || load.Details.Operands is not [{ Type: ArmOperandType.Register } loadedOffset,
+                    { Type: ArmOperandType.Memory } memoryOperand])
             {
                 if (candidate) Console.WriteLine($"ARMV7_WORD_JUMPTABLE_REJECT load id={load.Id} operands={DescribeOperands(load.Details.Operands)}");
                 continue;
             }
             if (dispatch.Id != ArmInstructionId.ARM_INS_ADD
                 || dispatch.Details.Operands is not [{ Type: ArmOperandType.Register, Register.Name: "pc" },
-                    { Type: ArmOperandType.Register } var dispatchOffset,
-                    { Type: ArmOperandType.Register } var dispatchBase])
+                    { Type: ArmOperandType.Register } dispatchOffset,
+                    { Type: ArmOperandType.Register } dispatchBase])
             {
                 if (candidate) Console.WriteLine($"ARMV7_WORD_JUMPTABLE_REJECT dispatch id={dispatch.Id} operands={DescribeOperands(dispatch.Details.Operands)}");
                 continue;
