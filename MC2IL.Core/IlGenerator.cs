@@ -3526,9 +3526,9 @@ public static class IlGenerator
         IOperand typeOperand;
         LocalVariable objLocal;
 
-        if (left is TypeAnalysisContext && IsKlassPointerLoad(right, out var rightLocal))
+        if (left is TypeAnalysisContext && TryGetExactTypeComparisonObject(right, out var rightLocal))
             (typeOperand, objLocal) = (left, rightLocal);
-        else if (right is TypeAnalysisContext && IsKlassPointerLoad(left, out var leftLocal))
+        else if (right is TypeAnalysisContext && TryGetExactTypeComparisonObject(left, out var leftLocal))
             (typeOperand, objLocal) = (right, leftLocal);
         else
             return false;
@@ -3607,6 +3607,25 @@ public static class IlGenerator
                 return true;
         }
 
+        return false;
+    }
+
+    private static bool TryGetExactTypeComparisonObject(IOperand operand, out LocalVariable local)
+    {
+        if (IsKlassPointerLoad(operand, out local))
+            return true;
+
+        // A verified ARMv7 cast recovery may replace an Il2CppClass* comparison
+        // with its already null-checked managed receiver. The equivalent managed
+        // operation is receiver.GetType() == typeof(T).
+        if (operand is LocalVariable referenceLocal
+            && ReferenceComparisonType(referenceLocal) is not null)
+        {
+            local = referenceLocal;
+            return true;
+        }
+
+        local = null!;
         return false;
     }
 
