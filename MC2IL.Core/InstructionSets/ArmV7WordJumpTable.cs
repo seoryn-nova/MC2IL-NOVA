@@ -123,7 +123,7 @@ internal sealed record ArmV7WordJumpTable(
                 }
 
                 var targetAddress = tableAddress + encodedOffset;
-                if (targetAddress <= tableEnd || (targetAddress & 3) != 0
+                if (targetAddress < tableEnd || (targetAddress & 3) != 0
                     || !byAddress.TryGetValue(targetAddress, out var targetInstruction)
                     || targetInstruction.Id == ArmInstructionId.Invalid)
                 {
