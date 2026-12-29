@@ -855,6 +855,55 @@ public class IlGeneratorTests
     }
 
     [Test]
+    public void UnknownIntegerArithmeticResultKeepsItsScalarStackCategory()
+    {
+        var app = MC2ILApi.CurrentAppContext!;
+        var systemTypes = app.SystemTypes;
+        var systemObject = systemTypes.SystemObjectType;
+        var systemUInt32 = systemTypes.SystemUInt32Type;
+
+        var caller = new InjectedMethodAnalysisContext(
+            systemObject, "IncrementNativeCounter", systemUInt32,
+            ReflectionMethodAttributes.Public | ReflectionMethodAttributes.Static, []);
+        var source = new LocalVariable("counter", new Register(null, "r0"), systemUInt32);
+        var result = new LocalVariable("nextCounter", new Register(null, "r1"));
+        caller.ControlFlowGraph = new ISILControlFlowGraph([
+            new Instruction(0, OpCode.Add, result, source, Imm(1)),
+            new Instruction(1, OpCode.Return, result)
+        ]);
+        caller.Locals = [source, result];
+        caller.ParameterLocals = [];
+        caller.AnalysisWarnings = [];
+
+        var module = new ModuleDefinition("ArmV7IntegerArithmetic.dll",
+            new AssemblyReference("mscorlib", new Version(4, 0, 0, 0)));
+        var objectDefinition = new TypeDefinition("System", "Object",
+            TypeAttributes.Public | TypeAttributes.Class);
+        var uint32Definition = new TypeDefinition("System", "UInt32",
+            TypeAttributes.Public | TypeAttributes.Sealed);
+        var callerType = new TypeDefinition("Tests", "ArmV7IntegerArithmetic",
+            TypeAttributes.Public | TypeAttributes.Abstract | TypeAttributes.Sealed);
+        module.TopLevelTypes.Add(objectDefinition);
+        module.TopLevelTypes.Add(uint32Definition);
+        module.TopLevelTypes.Add(callerType);
+        systemObject.PutExtraData("AsmResolverType", objectDefinition);
+        systemUInt32.PutExtraData("AsmResolverType", uint32Definition);
+        var methodDefinition = new MethodDefinition(
+            "IncrementNativeCounter",
+            MethodAttributes.Public | MethodAttributes.Static,
+            MethodSignature.CreateStatic(module.CorLibTypeFactory.UInt32));
+        callerType.Methods.Add(methodDefinition);
+
+        IlGenerator.GenerateIl(caller, methodDefinition);
+
+        Assert.That(methodDefinition.CilMethodBody!.LocalVariables[1].VariableType.FullName,
+            Is.EqualTo("System.UInt32"));
+        Assert.That(methodDefinition.CilMethodBody.Instructions[^1].OpCode,
+            Is.EqualTo(CilOpCodes.Ret));
+        Assert.That(methodDefinition.CilMethodBody.ComputeMaxStack(), Is.GreaterThanOrEqualTo(1));
+    }
+
+    [Test]
     public void UnresolvedNativeDirectCallIsMarkedAsSemanticRecoveryWarning()
     {
         var app = MC2ILApi.CurrentAppContext!;
