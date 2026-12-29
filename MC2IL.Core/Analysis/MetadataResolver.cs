@@ -2608,6 +2608,35 @@ public static class MetadataResolver
         }
     }
 
+    private static bool TryResolveArmV7ImmediateOperand(
+        IOperand? operand,
+        IReadOnlyDictionary<LocalVariable, Instruction[]> definitions,
+        out long value)
+    {
+        var visited = new HashSet<LocalVariable>();
+        for (var depth = 0; depth < 16; depth++)
+        {
+            if (operand is Immediate immediate)
+            {
+                value = immediate.Value;
+                return true;
+            }
+
+            if (operand is not LocalVariable local
+                || !visited.Add(local)
+                || !definitions.TryGetValue(local, out var localDefinitions)
+                || localDefinitions.Length != 1
+                || localDefinitions[0] is not
+                    { OpCode: OpCode.Move, Operands: [_, var source] })
+                break;
+
+            operand = source;
+        }
+
+        value = 0;
+        return false;
+    }
+
     private static bool TryResolveArmV7ThisAddressDefinition(
         Instruction definition,
         IReadOnlyDictionary<LocalVariable, Instruction[]> definitions,
@@ -2663,10 +2692,7 @@ public static class MetadataResolver
             || !TryResolveArmV7ThisAddress(
                 baseAddress, definitions, declaringType, visiting, depth + 1,
                 out var baseReceiver, out var parentOffset)
-            || !TryResolveImmediateOperand(immediateOperand,
-                definitions.ToDictionary(pair => pair.Key,
-                    pair => pair.Value.Length == 1 ? pair.Value[0] : null!),
-                out var addend))
+            || !TryResolveArmV7ImmediateOperand(immediateOperand, definitions, out var addend))
             return false;
 
         if (baseReceiver == null)
