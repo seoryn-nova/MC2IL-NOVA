@@ -193,8 +193,9 @@ public class ArmV7FieldAddressPhiTests
             method, instructions, definitions, locations);
 
         Assert.That(changed, Is.True);
-        Assert.That(load.Operands[1], Is.SameAs(loaded));
-        Assert.That(load.Operands[2], Is.SameAs(method.Locals.Last()));
+        Assert.That(load.Operands.Count, Is.EqualTo(2));
+        Assert.That(load.Operands[0], Is.SameAs(loaded));
+        Assert.That(load.Operands[1], Is.SameAs(method.Locals.Last()));
         Assert.That(load.MemoryAccessSize, Is.Null);
         Assert.That(load.OperandWidth, Is.Null);
 
