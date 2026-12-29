@@ -83,12 +83,17 @@ public static class ThrowHelperRecovery
         return result;
     }
 
-    internal static bool ShouldDeferFreeFire1622LoadPendingGameRaiser(
+    internal static bool ShouldDeferFreeFire1622CastRaiser(
         float metadataVersion, bool isArmV7, ulong methodPointer, ulong target)
-        => metadataVersion == 24.1f
+    {
+        var nativeMethodPointer = methodPointer & ~1UL;
+        var isLoadPendingGame = nativeMethodPointer == 0x01F640F4UL;
+        var isCOWGameEntryAwake = nativeMethodPointer == 0x00A11110UL;
+        return metadataVersion == 24.1f
             && isArmV7
-            && (methodPointer & ~1UL) == 0x01F640F4UL
+            && (isLoadPendingGame || isCOWGameEntryAwake)
             && (target & ~1UL) == FreeFire1622ArmV7ExceptionRaiseAddress;
+    }
 
     internal static bool MatchesFreeFire1622ArmV7ExceptionRaiseFingerprint(
         float metadataVersion, bool isArmV7, bool isLittleEndian, ulong address, byte[] functionBytes)
