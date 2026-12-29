@@ -431,7 +431,7 @@ internal static class ClassHierarchyTestRecovery
         var warningPrefix = $"CALL_TARGET_UNRESOLVED Method={method.FullNameWithSignature} ";
         method.AnalysisWarnings.RemoveAll(warning =>
             warning.StartsWith(warningPrefix, StringComparison.Ordinal)
-            && removedCallTargets.Any(target => warning.Contains(target, StringComparison.Ordinal)));
+            && removedCallTargets.Any(target => warning.IndexOf(target, StringComparison.Ordinal) >= 0));
 
         detail = $"rewrote the converged native cast-failure path ({string.Join(" -> ", pathBlocks.Select(block => block.ID))}) from the proven 7C5514/790650/78F670/7CBA24 chain to throw System.InvalidCastException";
         return true;
