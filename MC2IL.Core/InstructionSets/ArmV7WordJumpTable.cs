@@ -149,7 +149,7 @@ internal sealed record ArmV7WordJumpTable(
                 dispatchAddress,
                 dataAddresses,
                 indexName,
-                indexName,
+                $"armJumpTableSelector_{dispatchAddress:X}",
                 targets));
             i += 5;
         }
