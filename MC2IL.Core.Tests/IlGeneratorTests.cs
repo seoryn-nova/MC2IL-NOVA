@@ -868,8 +868,9 @@ public class IlGeneratorTests
         var source = new LocalVariable("counter", new Register(null, "r0"), systemUInt32);
         var result = new LocalVariable("nextCounter", new Register(null, "r1"));
         caller.ControlFlowGraph = new ISILControlFlowGraph([
-            new Instruction(0, OpCode.Add, result, source, Imm(1)),
-            new Instruction(1, OpCode.Return, result)
+            new Instruction(0, OpCode.Move, result, Imm(0)),
+            new Instruction(1, OpCode.Add, result, source, Imm(1)),
+            new Instruction(2, OpCode.Return, result)
         ]);
         caller.Locals = [source, result];
         caller.ParameterLocals = [];
