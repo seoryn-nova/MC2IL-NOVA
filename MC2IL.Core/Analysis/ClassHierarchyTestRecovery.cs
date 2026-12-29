@@ -129,8 +129,13 @@ internal static class ClassHierarchyTestRecovery
         const int hierarchyOffset = 0x64;
 
         var depthInstructions = depthBlock.Instructions.Where(i => i.OpCode != OpCode.Nop).ToArray();
-        if (depthInstructions is not [var objectClassLoad, var targetClassLoad, var objectDepthLoad,
-                var targetDepthLoad, var depthComparison, var depthBranch]
+        // The 1.62.2 native sequence loads targetDepth before objectDepth:
+        //   [targetClass + 0xB8] -> targetDepth
+        //   [objectClass + 0xB8] -> objectDepth
+        // Keep this order explicit; swapping the two silently rejects the real
+        // Free Fire pattern because the compare operands are objectDepth,targetDepth.
+        if (depthInstructions is not [var objectClassLoad, var targetClassLoad, var targetDepthLoad,
+                var objectDepthLoad, var depthComparison, var depthBranch]
             || LoadBase(objectClassLoad, 0, pointerSize) is not { Type: { } receiverType } receiver
             || !IlGenerator.IsManagedReference(receiverType)
             || targetClassLoad is not { OpCode: OpCode.Move,
@@ -138,8 +143,8 @@ internal static class ClassHierarchyTestRecovery
             || targetClassLoad.MemoryAccessSize is not (null or pointerSize)
             || targetType is not { Definition: not null, IsInterface: false, IsValueType: false, GenericParameters.Count: 0 }
             || targetType.IsDelegate
-            || !ReferenceEquals(LoadBase(objectDepthLoad, hierarchyDepthOffset, 1), objectClassLoad.Destination)
             || !ReferenceEquals(LoadBase(targetDepthLoad, hierarchyDepthOffset, 1), targetClass)
+            || !ReferenceEquals(LoadBase(objectDepthLoad, hierarchyDepthOffset, 1), objectClassLoad.Destination)
             || targetDepthLoad.Destination is not LocalVariable targetDepth
             || depthComparison is not { OpCode: OpCode.CheckLessUnsigned, OperandWidth: 32,
                 Operands: [LocalVariable depthCondition, LocalVariable actualDepth, LocalVariable requiredDepth] }
