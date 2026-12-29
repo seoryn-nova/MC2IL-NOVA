@@ -43,6 +43,36 @@ public class ArmV7ExceptionRaiseHelperFingerprintTests
     }
 
     [Test]
+    public void DefersOnlyTheExactLoadPendingGameRaiserAndCleanupCallsite()
+    {
+        Assert.That(
+            ThrowHelperRecovery.ShouldDeferFreeFire1622LoadPendingGameRaiser(
+                24.1f, true, 0x01F640F4UL, 0x0078F670UL),
+            Is.True);
+        Assert.That(
+            ThrowHelperRecovery.ShouldDeferFreeFire1622LoadPendingGameRaiser(
+                24.1f, true, 0x01F640F5UL, 0x0078F671UL),
+            Is.True, "ARM/Thumb low-bit tags are normalized");
+
+        Assert.That(
+            ThrowHelperRecovery.ShouldDeferFreeFire1622LoadPendingGameRaiser(
+                24.0f, true, 0x01F640F4UL, 0x0078F670UL),
+            Is.False);
+        Assert.That(
+            ThrowHelperRecovery.ShouldDeferFreeFire1622LoadPendingGameRaiser(
+                24.1f, false, 0x01F640F4UL, 0x0078F670UL),
+            Is.False);
+        Assert.That(
+            ThrowHelperRecovery.ShouldDeferFreeFire1622LoadPendingGameRaiser(
+                24.1f, true, 0x01F640F0UL, 0x0078F670UL),
+            Is.False);
+        Assert.That(
+            ThrowHelperRecovery.ShouldDeferFreeFire1622LoadPendingGameRaiser(
+                24.1f, true, 0x01F640F4UL, 0x0078F674UL),
+            Is.False);
+    }
+
+    [Test]
     public void RejectsAnyChangedNativeByte()
     {
         var bytes = OriginalHelperBytes;
