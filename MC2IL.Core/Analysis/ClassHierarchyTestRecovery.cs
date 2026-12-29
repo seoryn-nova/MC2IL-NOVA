@@ -171,10 +171,14 @@ internal static class ClassHierarchyTestRecovery
         Trace("DEPTH_ACCEPT", $"receiver={receiver} targetType={targetType.FullName}; targetClass={targetClass}; objectClass={objectClassLoad.Destination}; targetDepth={targetDepth}; objectDepth={objectDepthLoad.Destination}");
         var membershipBlock = depthBlock.Successors.First(block => block != depthFailure);
         var membershipInstructions = membershipBlock.Instructions.Where(i => i.OpCode != OpCode.Nop).ToArray();
+        var hasDoubleNotBranchBridge = HasDoubleNotBranchBridge(membershipInstructions);
+        var normalizedMembershipInstructions = hasDoubleNotBranchBridge
+            ? membershipInstructions.Where(instruction => instruction.OpCode != OpCode.Not).ToArray()
+            : membershipInstructions;
         Trace("MEMBERSHIP_BLOCK", $"type={membershipBlock.BlockType} predecessors={membershipBlock.Predecessors.Count} successors={membershipBlock.Successors.Count} instructions={string.Join(" || ", membershipInstructions.Select(i => i.ToString()))}");
         if (membershipBlock.Predecessors is not [var predecessor] || predecessor != depthBlock
             || membershipBlock.Successors.Count != 2
-            || membershipInstructions is not [var hierarchyLoad, var scaleDepth, var addAddress,
+            || normalizedMembershipInstructions is not [var hierarchyLoad, var scaleDepth, var addAddress,
                 var ancestorLoad, var compareClass, var membershipBranch]
             || !ReferenceEquals(LoadBase(hierarchyLoad, hierarchyOffset, pointerSize), objectClassLoad.Destination)
             || scaleDepth is not { OpCode: OpCode.ShiftLeft, OperandWidth: 32,
@@ -190,10 +194,11 @@ internal static class ClassHierarchyTestRecovery
             || !(ReferenceEquals(comparedType, targetClass)
                 || comparedType is TypeAnalysisContext compared && MetadataResolver.IsSameType(compared, targetType))
             || membershipBranch is not { OpCode: OpCode.ConditionalJump, Operands: [Block match, LocalVariable classTest] }
-            || !membershipBlock.Successors.Contains(match) || classTest != condition
+            || !membershipBlock.Successors.Contains(match)
+            || (!hasDoubleNotBranchBridge && classTest != condition)
             || !HasCheckedReceiver(depthBlock, receiver))
         {
-            Trace("MEMBERSHIP_REJECT", $"count={membershipInstructions.Length}; expected=6; receiverNonNull={HasCheckedReceiver(depthBlock, receiver)}; instructions={string.Join(" || ", membershipInstructions.Select(i => i.ToString()))}");
+            Trace("MEMBERSHIP_REJECT", $"count={membershipInstructions.Length}; normalized={normalizedMembershipInstructions.Length}; doubleNot={hasDoubleNotBranchBridge}; receiverNonNull={HasCheckedReceiver(depthBlock, receiver)}; instructions={string.Join(" || ", membershipInstructions.Select(i => i.ToString()))}");
             return;
         }
 
@@ -247,6 +252,8 @@ internal static class ClassHierarchyTestRecovery
         compareClass.OperandWidth = null;
         compareClass.SetOperands(condition, matchedType, new Immediate(0));
         membershipBranch.SetOperand(0, miss);
+        if (hasDoubleNotBranchBridge)
+            membershipBranch.SetOperand(1, condition);
         membershipBlock.Instructions =
         [
             new Instruction(-1, OpCode.IsInstance, [matchedType, receiver, targetType]),
@@ -569,6 +576,23 @@ internal static class ClassHierarchyTestRecovery
 
         detail = $"rewrote failure edge block(s) [{string.Join(",", throwBlocks.Select(block => block.ID))}] ({string.Join(" -> ", pathBlocks.Select(block => block.ID))}) to throw System.InvalidCastException before the native helper chain";
         return true;
+    }
+
+    private static bool HasDoubleNotBranchBridge(Instruction[] instructions)
+    {
+        if (instructions.Length != 8
+            || instructions[4].Destination is not LocalVariable comparisonResult
+            || instructions[5] is not
+                { OpCode: OpCode.Not, Operands: [LocalVariable firstNotResult, LocalVariable firstNotInput] }
+            || firstNotInput != comparisonResult
+            || instructions[6] is not
+                { OpCode: OpCode.Not, Operands: [LocalVariable secondNotResult, LocalVariable secondNotInput] }
+            || secondNotInput != firstNotResult
+            || instructions[7] is not
+                { OpCode: OpCode.ConditionalJump, Operands: [Block, LocalVariable branchCondition] })
+            return false;
+
+        return branchCondition == secondNotResult;
     }
 
     private static bool HasEquivalentNullFailurePaths(Block depthFailure, Block miss)
