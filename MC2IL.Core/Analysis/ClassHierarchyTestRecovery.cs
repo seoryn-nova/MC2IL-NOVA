@@ -140,35 +140,72 @@ internal static class ClassHierarchyTestRecovery
 
         var depthInstructions = depthBlock.Instructions.Where(i => i.OpCode != OpCode.Nop).ToArray();
         Trace("DEPTH_BLOCK", $"type={depthBlock.BlockType} predecessors={depthBlock.Predecessors.Count} successors={depthBlock.Successors.Count} instructions={string.Join(" || ", depthInstructions.Select(i => i.ToString()))}");
-        // The 1.62.2 native sequence loads targetDepth before objectDepth:
-        //   [targetClass + 0xB8] -> targetDepth
-        //   [objectClass + 0xB8] -> objectDepth
-        // Keep this order explicit; swapping the two silently rejects the real
-        // Free Fire pattern because the compare operands are objectDepth,targetDepth.
-        if (depthInstructions is not [var targetClassLoad, var objectClassLoad, var targetDepthLoad,
-                var objectDepthLoad, var depthComparison, var depthBranch]
-            || LoadBase(objectClassLoad, 0, pointerSize) is not { Type: { } receiverType } receiver
-            || !IlGenerator.IsManagedReference(receiverType)
-            || targetClassLoad is not { OpCode: OpCode.Move,
-                Operands: [LocalVariable targetClass, TypeAnalysisContext targetType] }
-            || targetClassLoad.MemoryAccessSize is not (null or pointerSize)
-            || targetType is not { Definition: not null, IsInterface: false, IsValueType: false, GenericParameters.Count: 0 }
-            || targetType.IsDelegate
-            || !ReferenceEquals(LoadBase(targetDepthLoad, hierarchyDepthOffset, 1), targetClass)
-            || !ReferenceEquals(LoadBase(objectDepthLoad, hierarchyDepthOffset, 1), objectClassLoad.Destination)
-            || targetDepthLoad.Destination is not LocalVariable targetDepth
-            || depthComparison is not { OpCode: OpCode.CheckLessUnsigned, OperandWidth: 32,
+        // Unity 2018.4 callers do not use a single fixed ordering for the four
+        // class/depth loads. ResourceManager.Init loads objectClass, objectDepth,
+        // targetClass, targetDepth, whereas other 1.62.2 methods load targetClass
+        // first. Identify every load by its exact source, offset, and access width;
+        // keep comparison and branch order strict.
+        if (depthInstructions.Length != 6)
+        {
+            Trace("DEPTH_REJECT", $"count={depthInstructions.Length}; expected=6; instructions={string.Join(" || ", depthInstructions.Select(i => i.ToString()))}");
+            return;
+        }
+
+        var depthLoads = depthInstructions.Take(4).ToArray();
+        var targetClassCandidates = depthLoads.Where(instruction =>
+            instruction is { OpCode: OpCode.Move,
+                Operands: [LocalVariable, TypeAnalysisContext] }).ToArray();
+        var objectClassCandidates = depthLoads.Where(instruction =>
+            LoadBase(instruction, 0, pointerSize) != null).ToArray();
+        if (targetClassCandidates.Length != 1 || objectClassCandidates.Length != 1
+            || targetClassCandidates[0].MemoryAccessSize is not (null or pointerSize)
+            || targetClassCandidates[0] is not
+                { Operands: [LocalVariable targetClass, TypeAnalysisContext targetType] }
+            || targetType is not
+                { Definition: not null, IsInterface: false, IsValueType: false, GenericParameters.Count: 0 }
+            || targetType.IsDelegate)
+        {
+            Trace("DEPTH_REJECT", $"class loads are not unique exact candidates; targetCandidates={targetClassCandidates.Length}; objectCandidates={objectClassCandidates.Length}; instructions={string.Join(" || ", depthLoads.Select(i => i.ToString()))}");
+            return;
+        }
+
+        var targetClassLoad = targetClassCandidates[0];
+        var objectClassLoad = objectClassCandidates[0];
+        var receiver = LoadBase(objectClassLoad, 0, pointerSize);
+        if (receiver?.Type is not { } receiverType || !IlGenerator.IsManagedReference(receiverType))
+        {
+            Trace("DEPTH_REJECT", $"object-class load does not reference a managed receiver: {objectClassLoad}");
+            return;
+        }
+
+        var targetDepthCandidates = depthLoads.Where(instruction =>
+            ReferenceEquals(LoadBase(instruction, hierarchyDepthOffset, 1), targetClass)).ToArray();
+        var objectDepthCandidates = depthLoads.Where(instruction =>
+            ReferenceEquals(LoadBase(instruction, hierarchyDepthOffset, 1), objectClassLoad.Destination)).ToArray();
+        if (targetDepthCandidates.Length != 1 || objectDepthCandidates.Length != 1
+            || ReferenceEquals(targetDepthCandidates[0], objectDepthCandidates[0])
+            || targetDepthCandidates[0].Destination is not LocalVariable targetDepth)
+        {
+            Trace("DEPTH_REJECT", $"depth loads are not unique exact candidates; targetDepthCandidates={targetDepthCandidates.Length}; objectDepthCandidates={objectDepthCandidates.Length}");
+            return;
+        }
+
+        var targetDepthLoad = targetDepthCandidates[0];
+        var objectDepthLoad = objectDepthCandidates[0];
+        var depthComparison = depthInstructions[4];
+        var depthBranch = depthInstructions[5];
+        if (depthComparison is not { OpCode: OpCode.CheckLessUnsigned, OperandWidth: 32,
                 Operands: [LocalVariable depthCondition, LocalVariable actualDepth, LocalVariable requiredDepth] }
             || actualDepth != objectDepthLoad.Destination || requiredDepth != targetDepth
             || depthBranch is not { OpCode: OpCode.ConditionalJump, Operands: [Block depthFailure, LocalVariable depthTest] }
             || depthTest != depthCondition || depthBlock.Successors.Count != 2
             || !depthBlock.Successors.Contains(depthFailure))
         {
-            Trace("DEPTH_REJECT", $"count={depthInstructions.Length}; expected=6; instructions={string.Join(" || ", depthInstructions.Select(i => i.ToString()))}");
+            Trace("DEPTH_REJECT", $"comparison/branch shape failed; compare={depthComparison}; branch={depthBranch}; targetDepth={targetDepth}; objectDepth={objectDepthLoad.Destination}");
             return;
         }
 
-        Trace("DEPTH_ACCEPT", $"receiver={receiver} targetType={targetType.FullName}; targetClass={targetClass}; objectClass={objectClassLoad.Destination}; targetDepth={targetDepth}; objectDepth={objectDepthLoad.Destination}");
+        Trace("DEPTH_ACCEPT", $"loadOrder={string.Join(",", depthLoads.Select(i => i.Index))}; receiver={receiver} targetType={targetType.FullName}; targetClass={targetClass}; objectClass={objectClassLoad.Destination}; targetDepth={targetDepth}; objectDepth={objectDepthLoad.Destination}");
         var membershipBlock = depthBlock.Successors.First(block => block != depthFailure);
         var membershipInstructions = membershipBlock.Instructions.Where(i => i.OpCode != OpCode.Nop).ToArray();
         var hasDoubleNotBranchBridge = HasDoubleNotBranchBridge(membershipInstructions);
