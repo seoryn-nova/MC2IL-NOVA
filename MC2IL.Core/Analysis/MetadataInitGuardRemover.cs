@@ -854,7 +854,6 @@ public static class MetadataInitGuardRemover
                 return null;
         }
     }
-    }
 
     private static bool HasArmV7RuntimeMetadataInitializerFingerprint(MethodAnalysisContext method)
     {
