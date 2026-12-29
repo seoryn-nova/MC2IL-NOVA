@@ -386,6 +386,19 @@ internal static class ClassHierarchyTestRecovery
 
                     helperOperations.Add(instruction);
                 }
+                else if (instruction.OpCode == OpCode.Throw)
+                {
+                    // ThrowHelperRecovery can lift the native 0x0078F670
+                    // exception-raiser call into a managed Throw that consumes
+                    // the exact exception instance created by the factory.
+                    if (instruction.Operands is not [LocalVariable])
+                    {
+                        detail = $"native cast failure block {current.ID} contains an unexpected throw: {instruction}";
+                        return false;
+                    }
+
+                    helperOperations.Add(instruction);
+                }
                 else if (instruction.IsCall)
                 {
                     if (instruction.Operands.Count < 2
@@ -437,12 +450,14 @@ internal static class ClassHierarchyTestRecovery
         var raiser = helperOperations[2];
         var cleanup = helperOperations[3];
 
+        var preRecoveredRaiser = raiser.OpCode == OpCode.Throw;
         if (!builder.IsCall
             || builder.Operands[0] is not Immediate builderTarget
             || (builderTarget.UnsignedValue & ~1UL) != 0x007C5514
-            || !raiser.IsCall
-            || raiser.Operands[0] is not Immediate raiserTarget
-            || (raiserTarget.UnsignedValue & ~1UL) != 0x0078F670
+            || (!preRecoveredRaiser
+                && (!raiser.IsCall
+                    || raiser.Operands[0] is not Immediate raiserTarget
+                    || (raiserTarget.UnsignedValue & ~1UL) != 0x0078F670))
             || !cleanup.IsCall
             || cleanup.Operands[0] is not Immediate cleanupTarget
             || (cleanupTarget.UnsignedValue & ~1UL) != 0x007CBA24)
@@ -496,8 +511,9 @@ internal static class ClassHierarchyTestRecovery
                     || !factoryOperation.Operands.Any(operand =>
                         operand is TypeAnalysisContext factoryTarget
                         && MetadataResolver.IsSameType(factoryTarget, targetType))))
-            || raiser.Operands.Count <= 2
-            || !ReferenceEquals(raiser.Operands[2], factoryResult)
+            || (preRecoveredRaiser
+                ? raiser.Operands.Count != 1 || !ReferenceEquals(raiser.Operands[0], factoryResult)
+                : raiser.Operands.Count <= 2 || !ReferenceEquals(raiser.Operands[2], factoryResult))
             || cleanup.Operands.Count <= 2
             || cleanup.Operands[2] is not AddressOf { Target: var cleanupStorage }
             || !ReferenceEquals(cleanupStorage, messageStorage))
