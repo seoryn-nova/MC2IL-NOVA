@@ -803,13 +803,57 @@ public static class MetadataInitGuardRemover
             classArgument = voidClassArg;
         }
 
-        if (target != ArmV7ClassInitHelperAddress || classArgument is not LocalVariable classLocal)
+        if (target != ArmV7ClassInitHelperAddress || classArgument == null)
             return false;
 
-        // This exact helper consumes only R0 (Il2CppClass*) and internally checks
-        // both class-init flags. Other register arguments are intentionally ignored,
-        // but the first class argument must resolve to the guard's exact class value.
-        return ReferenceEquals(FollowCopies(classLocal, definitions), FollowCopies(klass, definitions));
+        // The exact helper consumes only R0 (Il2CppClass*) and internally checks
+        // both class-init flags. Depending on the ARMv7 lift stage, that same
+        // R0 value can be represented either as a local register, a RuntimeClass
+        // handle, or the direct typeof(T) metadata operand. Accept only an exact
+        // managed type match with the class pointer tested by the surrounding
+        // has_cctor/cctor_finished guard; unrelated register/stack values are ignored.
+        if (classArgument is LocalVariable classLocal
+            && ReferenceEquals(FollowCopies(classLocal, definitions), FollowCopies(klass, definitions)))
+            return true;
+
+        var argumentType = ResolveArmV7ClassMetadataType(classArgument, definitions, [], 0);
+        var guardedType = ResolveArmV7ClassMetadataType(klass, definitions, [], 0);
+        return argumentType != null && guardedType != null
+            && MetadataResolver.IsSameType(argumentType, guardedType);
+    }
+
+    private static TypeAnalysisContext? ResolveArmV7ClassMetadataType(
+        IOperand operand, Dictionary<LocalVariable, Instruction> definitions,
+        HashSet<LocalVariable> visited, int depth)
+    {
+        if (depth >= 12)
+            return null;
+
+        switch (operand)
+        {
+            case RuntimeClassTypeAnalysisContext runtimeClass:
+                return runtimeClass.RepresentedType;
+
+            case TypeAnalysisContext type when type is not
+                (RuntimeMethodInfoAnalysisContext or RuntimeFieldInfoAnalysisContext
+                    or StaticFieldStorageTypeAnalysisContext):
+                return type;
+
+            case LocalVariable local:
+                if (local.Type is RuntimeClassTypeAnalysisContext localRuntimeClass)
+                    return localRuntimeClass.RepresentedType;
+
+                if (!visited.Add(local) || !definitions.TryGetValue(local, out var definition)
+                    || definition is not { OpCode: OpCode.Move, Operands.Count: 2 })
+                    return null;
+
+                return ResolveArmV7ClassMetadataType(
+                    definition.Operands[1], definitions, visited, depth + 1);
+
+            default:
+                return null;
+        }
+    }
     }
 
     private static bool HasArmV7RuntimeMetadataInitializerFingerprint(MethodAnalysisContext method)
