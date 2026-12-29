@@ -191,7 +191,6 @@ public static class MetadataInitGuardRemover
                 continue;
             }
 
-            var merge = candidateMerge;
             if (!TryGetArmV7HasCctorFlagTest(condition, definitions, hasCctorFlagOffset,
                     allowVerifiedUnity2018HalfwordFlag,
                     out var flagLoad, out var klass, out var trueWhenSet))
@@ -199,13 +198,17 @@ public static class MetadataInitGuardRemover
                 TraceSkip("has-cctor-test-not-recognized");
                 continue;
             }
-            if (trueWhenSet)
+
+            // The native conditional branch is taken when the tested condition is true.
+            // If has_cctor is set, native code enters the cctor_finished check; when it is
+            // clear, it skips directly to the merge. Both polarities occur in the original
+            // ARMv7 corpus (TST/BEQ and its lifted inverted-boolean form).
+            if (!TrySelectArmV7ClassInitGuardEdges(guard, candidateMerge, trueWhenSet,
+                    out var merge, out var finishedCheck))
             {
-                TraceSkip($"has-cctor-polarity trueWhenSet={trueWhenSet}; width={flagLoad.MemoryAccessSize}");
+                TraceSkip($"has-cctor-guard-edge-selection-failed trueWhenSet={trueWhenSet}");
                 continue;
             }
-
-            var finishedCheck = guard.Successors.First(successor => successor != merge);
             if (finishedCheck.Predecessors is not [var predecessor] || predecessor != guard)
             {
                 TraceSkip($"finished-check-predecessor count={finishedCheck.Predecessors.Count}");
@@ -357,6 +360,24 @@ public static class MetadataInitGuardRemover
         return new HashSet<ulong>(matches.Where(pair => pair.Value.Count >= 1).Select(pair => pair.Key));
     }
 
+    internal static bool TrySelectArmV7ClassInitGuardEdges(
+        Block guard, Block branchTarget, bool trueWhenSet,
+        out Block merge, out Block finishedCheck)
+    {
+        merge = null!;
+        finishedCheck = null!;
+        if (guard.Successors.Count != 2 || !guard.Successors.Contains(branchTarget))
+            return false;
+
+        // branchTarget is taken when the condition is true. The has_cctor bit
+        // being set requires the cctor_finished check, not the initialized fast path.
+        merge = trueWhenSet
+            ? guard.Successors.First(successor => !ReferenceEquals(successor, branchTarget))
+            : branchTarget;
+        finishedCheck = guard.Successors.First(successor => !ReferenceEquals(successor, merge));
+        return !ReferenceEquals(merge, finishedCheck);
+    }
+
     private static bool TryGetArmV7SlowPath(
         Block guard, Dictionary<LocalVariable, Instruction> definitions,
         long hasCctorFlagOffset, long cctorFinishedOffset, bool allowVerifiedUnity2018HalfwordFlag,
@@ -369,15 +390,15 @@ public static class MetadataInitGuardRemover
 
         if (guard.Successors.Count != 2
             || guard.Instructions.LastOrDefault() is not
-                { OpCode: OpCode.ConditionalJump, Operands: [Block mergeTarget, LocalVariable condition] }
-            || !guard.Successors.Contains(mergeTarget)
+                { OpCode: OpCode.ConditionalJump, Operands: [Block branchTarget, LocalVariable condition] }
+            || !guard.Successors.Contains(branchTarget)
             || !TryGetArmV7HasCctorFlagTest(condition, definitions, hasCctorFlagOffset,
                 allowVerifiedUnity2018HalfwordFlag,
                 out var flagLoad, out var classPointer, out var trueWhenSet)
-            || trueWhenSet)
+            || !TrySelectArmV7ClassInitGuardEdges(
+                guard, branchTarget, trueWhenSet, out var mergeTarget, out var finishedCheck))
             return false;
 
-        var finishedCheck = guard.Successors.First(successor => successor != mergeTarget);
         if (finishedCheck.Predecessors is not [var predecessor] || predecessor != guard
             || finishedCheck.Successors.Count != 2 || !finishedCheck.Successors.Contains(mergeTarget)
             || finishedCheck.Instructions.LastOrDefault() is not
