@@ -2238,6 +2238,60 @@ public static class MetadataResolver
         return definitions;
     }
 
+    internal static bool TryResolveArmV7StaticFieldAddress(
+        LocalVariable address,
+        IReadOnlyDictionary<LocalVariable, Instruction> definitions,
+        out LocalVariable staticStorageBase,
+        out long offset)
+    {
+        staticStorageBase = null!;
+        offset = 0;
+        var current = address;
+        var visited = new HashSet<LocalVariable>();
+
+        for (var depth = 0; depth < 16; depth++)
+        {
+            if (current.Type is StaticFieldStorageTypeAnalysisContext)
+            {
+                staticStorageBase = current;
+                return true;
+            }
+
+            if (!visited.Add(current)
+                || !definitions.TryGetValue(current, out var definition)
+                || definition.Destination is not LocalVariable destination
+                || !ReferenceEquals(destination, current))
+                return false;
+
+            if (definition is { OpCode: OpCode.Move, Operands: [_, LocalVariable source] })
+            {
+                current = source;
+                continue;
+            }
+
+            if (definition is not { OpCode: OpCode.Add, OperandWidth: 32,
+                    Operands: [_, LocalVariable baseAddress, var immediateOperand] }
+                || !TryResolveImmediateOperand(immediateOperand, definitions, out var addend)
+                || addend < 0)
+                return false;
+
+            try
+            {
+                offset = checked(offset + addend);
+            }
+            catch (OverflowException)
+            {
+                offset = 0;
+                return false;
+            }
+
+            current = baseAddress;
+        }
+
+        offset = 0;
+        return false;
+    }
+
     internal static bool TryFoldStaticFieldStorageIndex(
         MemoryOperand memory,
         IReadOnlyDictionary<LocalVariable, Instruction> definitions,
