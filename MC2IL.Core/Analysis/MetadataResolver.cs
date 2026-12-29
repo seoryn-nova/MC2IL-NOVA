@@ -1006,6 +1006,7 @@ public static class MetadataResolver
             changed |= ResolveArmV7PhiFieldAddressLoads(method, instructions);
 
         Dictionary<LocalVariable, (LocalVariable Base, long Offset)>? fieldAddresses = null;
+        Dictionary<LocalVariable, Instruction>? fieldAccessDefinitions = null;
 
         foreach (var instruction in instructions)
         {
@@ -1022,11 +1023,26 @@ public static class MetadataResolver
                     TraceFfnovaFieldResolution(method,
                         $"MEM operand={i}; instruction={instruction}; base={memory.Base?.ToString() ?? "<absolute>"}; addend=0x{memory.Addend:X}; index={memory.Index?.ToString() ?? "<none>"}; scale={memory.Scale}; accessSize={instruction.MemoryAccessSize?.ToString() ?? "<unknown>"}; operandWidth={instruction.OperandWidth?.ToString() ?? "<unknown>"}");
 
-                // Has to be [base (local) + addend (field offset)]
+                // ARMv7 IL2CPP static fields are often addressed as
+                // [Il2CppClass::static_fields + constantRegister]. Fold that register
+                // only when the base has already been proven to be a static-field storage
+                // block and the index has one unambiguous immediate definition.
                 if (memory.Index != null || memory.Scale != 0)
                 {
-                    TraceFfnovaFieldResolution(method, "SKIP indexed/scaled memory operand");
-                    continue;
+                    fieldAccessDefinitions ??= BuildFieldAccessDefinitionMap(instructions);
+                    if (TryFoldStaticFieldStorageIndex(memory, fieldAccessDefinitions, out var foldedMemory))
+                    {
+                        if (traceFfnova)
+                            TraceFfnovaFieldResolution(method,
+                                $"STATIC_FIELD_INDEX_FOLD before={memory}; after={foldedMemory}; baseType={((LocalVariable)memory.Base!).Type!.FullName}");
+                        memory = foldedMemory;
+                        instruction.SetOperand(i, memory);
+                    }
+                    else
+                    {
+                        TraceFfnovaFieldResolution(method, "SKIP indexed/scaled memory operand");
+                        continue;
+                    }
                 }
 
                 if (memory.Base is not LocalVariable local)
@@ -2163,6 +2179,43 @@ public static class MetadataResolver
         }
 
         return current.Type;
+    }
+
+    private static Dictionary<LocalVariable, Instruction> BuildFieldAccessDefinitionMap(
+        IReadOnlyList<Instruction> instructions)
+    {
+        var definitions = new Dictionary<LocalVariable, Instruction>();
+        foreach (var candidate in instructions)
+            if (candidate.Destination is LocalVariable destination)
+                definitions[destination] = candidate;
+        return definitions;
+    }
+
+    internal static bool TryFoldStaticFieldStorageIndex(
+        MemoryOperand memory,
+        IReadOnlyDictionary<LocalVariable, Instruction> definitions,
+        out MemoryOperand foldedMemory)
+    {
+        foldedMemory = memory;
+        if (memory.Base is not LocalVariable { Type: StaticFieldStorageTypeAnalysisContext }
+            || memory.Index == null
+            || memory.Scale is < 0 or > 1
+            || !TryResolveImmediateOperand(memory.Index, definitions, out var indexValue)
+            || indexValue < 0)
+            return false;
+
+        try
+        {
+            foldedMemory.Addend = checked(memory.Addend + indexValue);
+            foldedMemory.Index = null;
+            foldedMemory.Scale = 0;
+            return true;
+        }
+        catch (OverflowException)
+        {
+            foldedMemory = memory;
+            return false;
+        }
     }
 
     internal static bool TryResolveImmediateOperand(
