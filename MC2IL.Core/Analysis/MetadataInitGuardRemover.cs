@@ -71,8 +71,9 @@ public static class MetadataInitGuardRemover
         if (supportsClassReloads)
             RemoveArm64ClassMetadataGuards(method, cfg);
         // Unity 2018.4 / metadata 24.1 ARMv7 uses the original Il2CppClass layout:
-        // has_cctor lives in bit 1 of byte 0xBF and cctor_finished is at 0x70.
-        // Metadata 24.5 uses the later offsets 0xBB / 0x74. Keep these layouts separate.
+        // has_cctor is bit 1 at byte 0xBF. Native code may read it as a byte at 0xBF
+        // with mask 0x02, or as a halfword at 0xBE with mask 0x0200.
+        // cctor_finished is at 0x70. Metadata 24.5 uses the later 0xBB / 0x74 layout.
         if (armV7Unity2018Layout)
         {
             var verifiedClassInitHelper = HasArmV7ClassInitHelperFingerprint(method);
@@ -114,6 +115,7 @@ public static class MetadataInitGuardRemover
         => RemoveArmV7CctorGuardsCore(method.ControlFlowGraph!, hasCctorFlagOffset, cctorFinishedOffset,
             traceTarget: method.DeclaringType?.FullName switch
             {
+                "COW.COWGameEntry" => method.Name == "Awake",
                 "COW.UIModelCustomRoom" => method.Name == "InitDefaultCSSettingFromConfig",
                 "COW.RoomCreateRuleDataManager" => method.Name is "GetFirstMapConfig" or "GetCSShopWeaponList",
                 _ => false,
@@ -125,7 +127,6 @@ public static class MetadataInitGuardRemover
         ISILControlFlowGraph cfg, long hasCctorFlagOffset, long cctorFinishedOffset,
         bool traceTarget, float metadataVersion, bool classInitHelperFingerprintVerified)
     {
-        const int hasCctorMask = 2;
         var definitions = new Dictionary<LocalVariable, Instruction>();
         foreach (var instruction in cfg.Instructions)
             if (instruction.Destination is LocalVariable local)
@@ -133,14 +134,17 @@ public static class MetadataInitGuardRemover
 
         if (traceTarget)
         {
-            Console.WriteLine($"[ARMV7_CCTOR_TRACE] begin method=InitDefaultCSSettingFromConfig; metadata={metadataVersion}; hasCctorOffset=0x{hasCctorFlagOffset:X}; finishedOffset=0x{cctorFinishedOffset:X}; blocks={cfg.Blocks.Count}; instructions={cfg.Instructions.Count}");
+            Console.WriteLine($"[ARMV7_CCTOR_TRACE] begin metadata={metadataVersion}; hasCctorOffset=0x{hasCctorFlagOffset:X}; finishedOffset=0x{cctorFinishedOffset:X}; verifiedClassInitHelper={classInitHelperFingerprintVerified}; blocks={cfg.Blocks.Count}; instructions={cfg.Instructions.Count}");
             foreach (var block in cfg.Blocks)
             {
                 var relevant = block.Instructions.Any(instruction =>
                     instruction.OpCode == OpCode.ConditionalJump
                     || instruction.IsCall
                     || instruction.Operands.OfType<MemoryOperand>().Any(memory =>
-                        memory.Addend == hasCctorFlagOffset || memory.Addend == cctorFinishedOffset)
+                        memory.Addend == hasCctorFlagOffset
+                        || (metadataVersion == 24.1f && classInitHelperFingerprintVerified
+                            && memory.Addend == hasCctorFlagOffset - 1)
+                        || memory.Addend == cctorFinishedOffset)
                     || instruction.Operands.OfType<StringLiteral>().Any(literal =>
                         literal.Value.Contains("class_init", StringComparison.OrdinalIgnoreCase))
                     || instruction.Operands.OfType<MethodAnalysisContext>().Any(target =>
@@ -157,8 +161,11 @@ public static class MetadataInitGuardRemover
         // only from repeated, structurally exact slow paths: a has_cctor/cctor_finished
         // guard, one raw call taking that same Il2CppClass* and cctor_finished value, and
         // the same target appearing behind at least two independent class guards.
+        var allowVerifiedUnity2018HalfwordFlag =
+            metadataVersion == 24.1f && hasCctorFlagOffset == 0xBF && classInitHelperFingerprintVerified;
         var rawClassInitTargets = FindArmV7ClassInitTargets(
-            cfg, definitions, hasCctorFlagOffset, cctorFinishedOffset);
+            cfg, definitions, hasCctorFlagOffset, cctorFinishedOffset,
+            allowVerifiedUnity2018HalfwordFlag);
         if (traceTarget)
             Console.WriteLine($"[ARMV7_CCTOR_TARGETS] validated={string.Join(",", rawClassInitTargets.Select(target => $"0x{target:X}"))}");
 
@@ -181,15 +188,16 @@ public static class MetadataInitGuardRemover
             }
 
             var merge = candidateMerge;
-            if (!TryGetClassFlagTest(condition, definitions, hasCctorFlagOffset, hasCctorMask,
+            if (!TryGetArmV7HasCctorFlagTest(condition, definitions, hasCctorFlagOffset,
+                    allowVerifiedUnity2018HalfwordFlag,
                     out var flagLoad, out var klass, out var trueWhenSet))
             {
                 TraceSkip("has-cctor-test-not-recognized");
                 continue;
             }
-            if (trueWhenSet || flagLoad.MemoryAccessSize != 1)
+            if (trueWhenSet)
             {
-                TraceSkip($"has-cctor-polarity-or-width trueWhenSet={trueWhenSet}; width={flagLoad.MemoryAccessSize}");
+                TraceSkip($"has-cctor-polarity trueWhenSet={trueWhenSet}; width={flagLoad.MemoryAccessSize}");
                 continue;
             }
 
@@ -301,13 +309,15 @@ public static class MetadataInitGuardRemover
 
     internal static HashSet<ulong> FindArmV7ClassInitTargets(
         ISILControlFlowGraph cfg, Dictionary<LocalVariable, Instruction> definitions,
-        long hasCctorFlagOffset, long cctorFinishedOffset)
+        long hasCctorFlagOffset, long cctorFinishedOffset,
+        bool allowVerifiedUnity2018HalfwordFlag = false)
     {
         var matches = new Dictionary<ulong, HashSet<Block>>();
 
         foreach (var guard in cfg.Blocks)
         {
             if (!TryGetArmV7SlowPath(guard, definitions, hasCctorFlagOffset, cctorFinishedOffset,
+                    allowVerifiedUnity2018HalfwordFlag,
                     out var merge, out var klass, out var finishedValue, out var slow))
                 continue;
 
@@ -337,7 +347,7 @@ public static class MetadataInitGuardRemover
 
     private static bool TryGetArmV7SlowPath(
         Block guard, Dictionary<LocalVariable, Instruction> definitions,
-        long hasCctorFlagOffset, long cctorFinishedOffset,
+        long hasCctorFlagOffset, long cctorFinishedOffset, bool allowVerifiedUnity2018HalfwordFlag,
         out Block merge, out LocalVariable klass, out LocalVariable finishedValue, out Block slow)
     {
         merge = null!;
@@ -345,14 +355,14 @@ public static class MetadataInitGuardRemover
         finishedValue = null!;
         slow = null!;
 
-        const int hasCctorMask = 2;
         if (guard.Successors.Count != 2
             || guard.Instructions.LastOrDefault() is not
                 { OpCode: OpCode.ConditionalJump, Operands: [Block mergeTarget, LocalVariable condition] }
             || !guard.Successors.Contains(mergeTarget)
-            || !TryGetClassFlagTest(condition, definitions, hasCctorFlagOffset, hasCctorMask,
+            || !TryGetArmV7HasCctorFlagTest(condition, definitions, hasCctorFlagOffset,
+                allowVerifiedUnity2018HalfwordFlag,
                 out var flagLoad, out var classPointer, out var trueWhenSet)
-            || trueWhenSet || flagLoad.MemoryAccessSize != 1)
+            || trueWhenSet)
             return false;
 
         var finishedCheck = guard.Successors.First(successor => successor != mergeTarget);
@@ -520,6 +530,37 @@ public static class MetadataInitGuardRemover
             DeadCodeEliminator.Run(cfg, discardedLoads);
     }
 
+    private static bool TryGetArmV7HasCctorFlagTest(
+        LocalVariable condition,
+        Dictionary<LocalVariable, Instruction> definitions,
+        long hasCctorFlagOffset,
+        bool allowVerifiedUnity2018HalfwordFlag,
+        out Instruction load,
+        out LocalVariable klass,
+        out bool trueWhenSet)
+    {
+        // Keep the existing byte form for all verified layouts.
+        if (TryGetClassFlagTest(condition, definitions, hasCctorFlagOffset, 2,
+                out load, out klass, out trueWhenSet)
+            && load.MemoryAccessSize == 1)
+            return true;
+
+        // Unity 2018.4 / metadata 24.1 also emits LDRH [Il2CppClass + 0xBE]
+        // followed by AND #0x200. Accept this alternate encoding only when the
+        // exact 1.62.2 Class::Init helper fingerprint has already been verified.
+        if (allowVerifiedUnity2018HalfwordFlag
+            && hasCctorFlagOffset == 0xBF
+            && TryGetClassFlagTest(condition, definitions, 0xBE, 0x200,
+                out load, out klass, out trueWhenSet)
+            && load.MemoryAccessSize == 2)
+            return true;
+
+        load = null!;
+        klass = null!;
+        trueWhenSet = false;
+        return false;
+    }
+
     private static bool TryGetClassFlagTest(LocalVariable condition,
         Dictionary<LocalVariable, Instruction> definitions, long flagOffset, long flagMask,
         out Instruction load, out LocalVariable klass, out bool trueWhenSet)
@@ -625,6 +666,7 @@ public static class MetadataInitGuardRemover
     private static bool IsArmV7MetadataInitTraceTarget(MethodAnalysisContext method) =>
         method.DeclaringType?.FullName switch
         {
+            "COW.COWGameEntry" => method.Name == "Awake",
             "COW.UIModelCustomRoom" => method.Name == "InitDefaultCSSettingFromConfig",
             "COW.TDMLikeShopConfigDataManager" => method.Name is "GetTDMLikeConfigName" or "GetShopConfigRes",
             "COW.RoomCreateRuleDataManager" => method.Name is "GetFirstMapConfig" or "GetCSShopWeaponList",
