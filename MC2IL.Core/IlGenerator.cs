@@ -3711,8 +3711,16 @@ public static class IlGenerator
             return null;
 
         TypeAnalysisContext? inferredType = null;
+        var hasArithmeticDefinition = false;
         foreach (var instruction in definitions)
         {
+            // ARMv7 loop counters commonly have an explicit zero initializer
+            // in addition to their typed ADD definition. Treat only an I4-sized
+            // immediate initializer as compatible with the arithmetic result.
+            if (instruction is { OpCode: OpCode.Move,
+                    Operands: [LocalVariable, Immediate { Value: >= int.MinValue and <= int.MaxValue }] })
+                continue;
+
             if (instruction is not
                 {
                     OpCode: OpCode.Add or OpCode.Subtract,
@@ -3740,9 +3748,18 @@ public static class IlGenerator
                 return null;
 
             inferredType = candidate;
+            hasArithmeticDefinition = true;
         }
 
-        return inferredType;
+        // Do not use an integer-looking definition alone as evidence: every
+        // consumer must also treat the value as a scalar. This deliberately
+        // rejects calls, boxing, reference comparisons, object stores, and
+        // unknown operations. It accepts the exact iterator-counter pattern:
+        // typed ADD, comparison, and a four-byte native-memory store.
+        return hasArithmeticDefinition && inferredType != null
+            && HasOnlyIntegralArithmeticUses(local, context, instructions)
+                ? inferredType
+                : null;
     }
 
     private static bool IsIntegralArithmeticType(TypeAnalysisContext? type) =>
@@ -3750,6 +3767,63 @@ public static class IlGenerator
             or "System.Int16" or "System.UInt16"
             or "System.Int32" or "System.UInt32"
             or "System.Int64" or "System.UInt64";
+
+    private static bool HasOnlyIntegralArithmeticUses(
+        LocalVariable local, MethodAnalysisContext context, List<Instruction> instructions)
+    {
+        var sawUse = false;
+        foreach (var instruction in instructions)
+        {
+            if (!InstructionUsesLocal(instruction, local))
+                continue;
+
+            sawUse = true;
+            switch (instruction)
+            {
+                case { OpCode: OpCode.Add or OpCode.Subtract,
+                    Operands: [LocalVariable, var left, var right] }
+                    when (ReferenceEquals(left, local) || ReferenceEquals(right, local))
+                    && (ReferenceEquals(left, local)
+                        ? IsIntegralArithmeticOperand(right)
+                        : IsIntegralArithmeticOperand(left)):
+                    continue;
+
+                case { OpCode: OpCode.CheckEqual or OpCode.CheckNotEqual
+                    or OpCode.CheckGreater or OpCode.CheckGreaterOrEqual
+                    or OpCode.CheckLess or OpCode.CheckLessOrEqual
+                    or OpCode.CheckGreaterUnsigned or OpCode.CheckGreaterOrEqualUnsigned
+                    or OpCode.CheckLessUnsigned or OpCode.CheckLessOrEqualUnsigned,
+                    Operands: [LocalVariable, var left, var right] }
+                    when (ReferenceEquals(left, local) || ReferenceEquals(right, local))
+                    && (ReferenceEquals(left, local)
+                        ? IsIntegralArithmeticOperand(right)
+                        : IsIntegralArithmeticOperand(left)):
+                    continue;
+
+                case { OpCode: OpCode.Move, Operands: [MemoryOperand, LocalVariable source] }
+                    when ReferenceEquals(source, local)
+                    && (instruction.OperandWidth == 32 || instruction.MemoryAccessSize == 4):
+                    continue;
+
+                case { OpCode: OpCode.Move, Operands: [LocalVariable destination, LocalVariable source] }
+                    when ReferenceEquals(source, local) && IsIntegralArithmeticType(destination.Type):
+                    continue;
+
+                case { OpCode: OpCode.Return, Operands: [LocalVariable returned] }
+                    when ReferenceEquals(returned, local) && IsIntegralArithmeticType(context.ReturnType):
+                    continue;
+
+                default:
+                    return false;
+            }
+        }
+
+        return sawUse;
+    }
+
+    private static bool IsIntegralArithmeticOperand(IOperand operand) =>
+        operand is Immediate { Value: >= int.MinValue and <= int.MaxValue }
+        || IsIntegralArithmeticType(OperandType(operand));
 
     private static TypeAnalysisContext? InferUnknownMemoryLoadType(LocalVariable local, MethodAnalysisContext context)
     {
