@@ -1988,6 +1988,23 @@ public static class MetadataResolver
         cfg.MergeCallBlocks();
     }
 
+    internal static int ResolveArmV7BoxHelpers(MethodAnalysisContext method)
+    {
+        if (method.AppContext.InstructionSet is not ArmV7InstructionSet)
+            return 0;
+
+        var rewritten = 0;
+        // This pass intentionally runs after stack, metadata, field, and byref
+        // recovery. The opaque boxing helper's native typeof argument is first
+        // represented as an Il2CppClass handle and its source address is only
+        // restored to AddressOf(LocalVariable) after call-argument trimming.
+        foreach (var instruction in method.ControlFlowGraph!.Instructions.ToArray())
+            if (ArmV7BoxHelperRecovery.TryRewrite(method, instruction))
+                rewritten++;
+
+        return rewritten;
+    }
+
     internal static void ResolveProvenNullReceiverThrows(MethodAnalysisContext method)
     {
         if (method.AppContext.InstructionSet is not ArmV7InstructionSet)
