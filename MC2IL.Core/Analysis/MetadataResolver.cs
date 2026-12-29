@@ -1247,8 +1247,8 @@ public static class MetadataResolver
                         && method.AppContext.InstructionSet is ArmV7InstructionSet
                         && method.AppContext.MetadataVersion == 24.1f
                         && method.Name == "MoveNext"
-                        && method.DeclaringType is { } iteratorDeclaringType
-                        && IteratorFactoryRecovery.IsIteratorType(iteratorDeclaringType)
+                        && method.DeclaringType is { } valueOwnerIteratorType
+                        && IteratorFactoryRecovery.IsIteratorType(valueOwnerIteratorType)
                         && TryInferArmV7IteratorFieldValueType(
                             local, instruction,
                             iteratorFieldAddressDefinitions ??= BuildFieldAddressDefinitionMap(instructions),
