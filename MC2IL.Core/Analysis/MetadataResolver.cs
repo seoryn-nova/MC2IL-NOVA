@@ -2606,7 +2606,7 @@ public static class MetadataResolver
         };
     }
 
-    private static bool ResolveArmV7IteratorPhiFieldLoads(
+    internal static bool ResolveArmV7IteratorPhiFieldLoads(
         MethodAnalysisContext method,
         List<Instruction> instructions,
         IReadOnlyDictionary<LocalVariable, Instruction[]> definitions,
