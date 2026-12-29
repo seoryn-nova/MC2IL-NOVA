@@ -3811,10 +3811,10 @@ public static class IlGenerator
         if (definitions.Length == 0)
             return false;
 
-        var definedLocals = definitions
-            .Select(instruction => instruction.Destination)
-            .OfType<LocalVariable>()
-            .ToHashSet();
+        var definedLocals = new HashSet<LocalVariable>(
+            definitions
+                .Select(instruction => instruction.Destination)
+                .OfType<LocalVariable>());
         if (aliasGroup.Any(alias => !definedLocals.Contains(alias)
                 && !alias.IsThis
                 && (alias.Type == null || !IsNativePointerType(alias.Type))))
