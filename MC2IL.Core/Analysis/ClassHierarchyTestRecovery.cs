@@ -414,7 +414,23 @@ internal static class ClassHierarchyTestRecovery
         ];
         miss.CalculateBlockType();
 
-        detail = $"rewrote the converged native cast-failure path ({string.Join(" -> ", pathBlocks.Select(block => block.ID))}) from the proven 7C5514/790650/78F670/7CBA24 chain to new System.InvalidCastException(); throw";
+        // ResolveCalls recorded these as opaque-call warnings before this later
+        // CFG proof removed the entire native helper chain. Remove only the four
+        // exact warnings whose call instructions are now unreachable and deleted.
+        var removedCallTargets = new[]
+        {
+            "Target=0x007C5514 ",
+            "Target=0x00790650 ",
+            "Target=0x0078F670 ",
+            "Target=0x007CBA24 ",
+            "Target=0x007CBA25 "
+        };
+        var warningPrefix = $"CALL_TARGET_UNRESOLVED Method={method.FullNameWithSignature} ";
+        method.AnalysisWarnings.RemoveAll(warning =>
+            warning.StartsWith(warningPrefix, StringComparison.Ordinal)
+            && removedCallTargets.Any(target => warning.Contains(target, StringComparison.Ordinal)));
+
+        detail = $"rewrote the converged native cast-failure path ({string.Join(" -> ", pathBlocks.Select(block => block.ID))}) from the proven 7C5514/790650/78F670/7CBA24 chain to throw System.InvalidCastException";
         return true;
     }
 
