@@ -198,7 +198,11 @@ internal static class ClassHierarchyTestRecovery
         var miss = membershipBlock.Successors.First(block => block != match);
         if (!ReferenceEquals(depthFailure, miss))
         {
-            Trace("CAST_FAILURE_REJECT", "depth and hierarchy failures do not converge on one native failure path");
+            Trace("CAST_FAILURE_TOPOLOGY",
+                $"depthFailure={depthFailure.ID} pred=[{string.Join(",", depthFailure.Predecessors.Select(block => block.ID))}] succ=[{string.Join(",", depthFailure.Successors.Select(block => block.ID))}] instructions=[{string.Join(" || ", depthFailure.Instructions.Select(instruction => instruction.ToString()))}] "
+                + $"membershipMiss={miss.ID} pred=[{string.Join(",", miss.Predecessors.Select(block => block.ID))}] succ=[{string.Join(",", miss.Successors.Select(block => block.ID))}] instructions=[{string.Join(" || ", miss.Instructions.Select(instruction => instruction.ToString()))}] "
+                + $"membershipMatch={match.ID}");
+            Trace("CAST_FAILURE_REJECT", "depth and hierarchy failures do not enter the same native failure block directly");
             return;
         }
 
