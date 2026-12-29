@@ -2542,7 +2542,6 @@ public static class MetadataResolver
             {
                 LocalVariable? mergedReceiver = null;
                 long? mergedOffset = null;
-                var sawCycle = false;
                 for (var operandIndex = 1; operandIndex < definition.Operands.Count; operandIndex++)
                 {
                     if (definition.Operands[operandIndex] is not LocalVariable incoming
@@ -2553,7 +2552,6 @@ public static class MetadataResolver
 
                     if (incomingReceiver == null)
                     {
-                        sawCycle = true;
                         continue;
                     }
 
@@ -2580,9 +2578,11 @@ public static class MetadataResolver
                 || addend is < int.MinValue or > int.MaxValue
                 || !TryResolveArmV7ThisAddress(
                     baseAddress, definitions, declaringType, visiting, depth + 1,
-                    out var baseReceiver, out var parentOffset)
-                || baseReceiver == null)
+                    out var baseReceiver, out var parentOffset))
                 return false;
+
+            if (baseReceiver == null)
+                return true;
 
             receiver = baseReceiver;
             offset = checked(parentOffset + addend);
