@@ -55,15 +55,6 @@ public static class KeyFunctionRecovery
         var cfg = method.ControlFlowGraph!;
         var throwTopologyChanged = false;
 
-        // A freshly allocated SZARRAY has an exact runtime class. On IL2CPP ARMv7,
-        // native code sometimes reads array->klass and then klass->element_class
-        // solely to provide Object::IsInst with the element type. Once the caller's
-        // local is proven to be the result of this exact newarr, replace only the
-        // object-header load with its metadata class value. This removes an emitted
-        // Unsafe.Read of the managed object header without assuming the runtime type
-        // of arbitrary/covariant arrays.
-        RewriteExactAllocatedArrayClassPointerLoads(method);
-
         foreach (var instruction in cfg.Blocks.SelectMany(block => block.Instructions).ToList())
         {
             if (instruction.Operands is not [StringLiteral { Value: var keyFunction }, ..])
@@ -93,6 +84,11 @@ public static class KeyFunctionRecovery
             else if (keyFunction == nameof(BaseKeyFunctionAddresses.InternalCalls_Resolve))
                 RewriteInternalCallResolve(instruction, method);
         }
+
+        // Run after key-function lowering: SZArrayNew calls in the original ISIL
+        // have only now become typed NewArr producers, so the exact producer proof
+        // can be evaluated without widening the accepted source shapes.
+        RewriteExactAllocatedArrayClassPointerLoads(method);
 
         if (throwTopologyChanged)
             cfg.RemoveUnreachableBlocks();
