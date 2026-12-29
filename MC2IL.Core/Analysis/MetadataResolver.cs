@@ -1115,7 +1115,7 @@ public static class MetadataResolver
                             TraceFfnovaFieldResolution(method, "SKIP ARMv7 static address fold due to offset overflow");
                         }
                     }
-                    else if (TryResolveArmV7LoadGameProcessSceneListAddress(
+                    else if (TryResolveArmV7LoadGameProcessFieldAddress(
                                  method, local,
                                  uniqueFieldAccessDefinitions ??= BuildUniqueFieldAccessDefinitionMap(instructions),
                                  out var sceneListReceiver, out var sceneListOffset))
@@ -1128,7 +1128,7 @@ public static class MetadataResolver
                             local = sceneListReceiver;
                             if (traceFfnova)
                                 TraceFfnovaFieldResolution(method,
-                                    $"ARMV7_ITERATOR_SCENE_LIST_FOLD receiver={sceneListReceiver.Name}; "
+                                    $"ARMV7_ITERATOR_FIELD_FOLD receiver={sceneListReceiver.Name}; "
                                     + $"offset=0x{sceneListOffset:X}; memory={memory}");
                         }
                         catch (OverflowException)
@@ -1300,6 +1300,28 @@ public static class MetadataResolver
                 }
 
                 instruction.SetOperand(i, resolved!);
+
+                // Preserve the metadata-proven types for the two exact coroutine
+                // fields whose register loads feed the ResourceID[] element-address
+                // chain. This lets ArrayRecovery prove both the array stride and
+                // the Int32 logical index without guessing pointer types.
+                if (method.FullName == "GCommon.GameEngine+<LoadGameProcess>c__Iterator3::MoveNext"
+                    && instruction.OpCode == OpCode.Move
+                    && instruction.Destination is LocalVariable fieldDestination
+                    && fieldPath.Count == 1
+                    && fieldPath[0].Name is "<sceneList>__0" or "<i>__1"
+                    && (fieldPath[0].Name == "<sceneList>__0"
+                        ? fieldPath[0].FieldType is SzArrayTypeAnalysisContext
+                            { ElementType.FullName: "GCommon.ResourceID" }
+                        : fieldPath[0].FieldType.FullName == "System.Int32"))
+                {
+                    LocalVariables.PropagateProducedType(fieldDestination, fieldPath[0].FieldType);
+                    if (traceFfnova)
+                        TraceFfnovaFieldResolution(method,
+                            $"ARMV7_ITERATOR_FIELD_TYPE local={fieldDestination.Name}; "
+                            + $"field={fieldPath[0].Name}; type={fieldPath[0].FieldType.FullName}");
+                }
+
                 changed = true;
             }
         }
@@ -2418,7 +2440,7 @@ public static class MetadataResolver
         };
     }
 
-    private static bool TryResolveArmV7LoadGameProcessSceneListAddress(
+    private static bool TryResolveArmV7LoadGameProcessFieldAddress(
         MethodAnalysisContext method,
         LocalVariable address,
         IReadOnlyDictionary<LocalVariable, Instruction> definitions,
@@ -2436,11 +2458,18 @@ public static class MetadataResolver
             || method.DeclaringType == null
             || !TryResolveArmV7ThisAddress(
                 address, definitions, method.DeclaringType, new HashSet<LocalVariable>(),
-                0, out var resolvedReceiver, out var resolvedOffset)
-            || resolvedOffset != 0x0C
-            || FindUniqueInstanceFieldAtOffset(method.DeclaringType, (int)resolvedOffset) is not
-                { Name: "<sceneList>__0", IsStatic: false,
-                    FieldType: SzArrayTypeAnalysisContext { ElementType.FullName: "GCommon.ResourceID" } })
+                0, out var resolvedReceiver, out var resolvedOffset))
+            return false;
+
+        var field = resolvedOffset is >= 0 and <= int.MaxValue
+            ? FindUniqueInstanceFieldAtOffset(method.DeclaringType, (int)resolvedOffset)
+            : null;
+        var isSceneList = resolvedOffset == 0x0C
+            && field is { Name: "<sceneList>__0", IsStatic: false,
+                FieldType: SzArrayTypeAnalysisContext { ElementType.FullName: "GCommon.ResourceID" } };
+        var isSceneIndex = resolvedOffset == 0x20
+            && field is { Name: "<i>__1", IsStatic: false, FieldType.FullName: "System.Int32" };
+        if (!isSceneList && !isSceneIndex)
             return false;
 
         receiver = resolvedReceiver;
