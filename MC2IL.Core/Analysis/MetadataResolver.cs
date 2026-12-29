@@ -1094,7 +1094,8 @@ public static class MetadataResolver
                     && method.AppContext.Binary.PointerSizeBytes == 4
                     && method.AppContext.MetadataVersion == 24.1f)
                 {
-                    fieldAccessDefinitions ??= BuildFieldAccessDefinitionMap(instructions);
+                    fieldAccessDefinitions ??= BuildUniqueFieldAccessDefinitionMap(instructions);
+
                     if (TryResolveArmV7StaticFieldAddress(local, fieldAccessDefinitions,
                             out var staticStorageBase, out var staticStorageOffset))
                     {
@@ -1111,6 +1112,27 @@ public static class MetadataResolver
                         catch (OverflowException)
                         {
                             TraceFfnovaFieldResolution(method, "SKIP ARMv7 static address fold due to offset overflow");
+                        }
+                    }
+                    else if (TryResolveArmV7LoadGameProcessSceneListAddress(
+                                 method, local, fieldAccessDefinitions,
+                                 out var sceneListReceiver, out var sceneListOffset))
+                    {
+                        try
+                        {
+                            memory.Base = sceneListReceiver;
+                            memory.Addend = checked(memory.Addend + sceneListOffset);
+                            instruction.SetOperand(i, memory);
+                            local = sceneListReceiver;
+                            if (traceFfnova)
+                                TraceFfnovaFieldResolution(method,
+                                    $"ARMV7_ITERATOR_SCENE_LIST_FOLD receiver={sceneListReceiver.Name}; "
+                                    + $"offset=0x{sceneListOffset:X}; memory={memory}");
+                        }
+                        catch (OverflowException)
+                        {
+                            TraceFfnovaFieldResolution(method,
+                                "SKIP ARMv7 iterator scene-list address fold due to offset overflow");
                         }
                     }
                 }
@@ -2342,6 +2364,120 @@ public static class MetadataResolver
 
         offset = 0;
         return false;
+    }
+
+    private static Dictionary<LocalVariable, Instruction> BuildUniqueFieldAccessDefinitionMap(
+        IReadOnlyList<Instruction> instructions)
+    {
+        var definitions = new Dictionary<LocalVariable, Instruction>();
+        var ambiguous = new HashSet<LocalVariable>();
+        foreach (var candidate in instructions)
+        {
+            if (candidate.Destination is not LocalVariable destination)
+                continue;
+            if (!definitions.TryAdd(destination, candidate))
+                ambiguous.Add(destination);
+        }
+
+        foreach (var destination in ambiguous)
+            definitions.Remove(destination);
+
+        return definitions;
+    }
+
+    private static bool TryResolveArmV7LoadGameProcessSceneListAddress(
+        MethodAnalysisContext method,
+        LocalVariable address,
+        IReadOnlyDictionary<LocalVariable, Instruction> definitions,
+        out LocalVariable receiver,
+        out long offset)
+    {
+        receiver = null!;
+        offset = 0;
+
+        // This exact state-machine field is the source of the two remaining
+        // ResourceID box calls in LoadGameProcess::MoveNext. Native code forms
+        // its address as this + 0x20 - 0x14. Recover only the unique metadata
+        // field at +0x0C, and only when it is the declared ResourceID[] field.
+        if (method.FullName != "GCommon.GameEngine+<LoadGameProcess>c__Iterator3::MoveNext"
+            || method.DeclaringType == null
+            || !TryResolveArmV7ThisAddress(
+                address, definitions, method.DeclaringType, new HashSet<LocalVariable>(),
+                0, out var resolvedReceiver, out var resolvedOffset)
+            || resolvedOffset != 0x0C
+            || FindUniqueInstanceFieldAtOffset(method.DeclaringType, (int)resolvedOffset) is not
+                { Name: "<sceneList>__0", IsStatic: false,
+                    FieldType: SzArrayTypeAnalysisContext { ElementType.FullName: "GCommon.ResourceID" } })
+            return false;
+
+        receiver = resolvedReceiver;
+        offset = resolvedOffset;
+        return true;
+    }
+
+    private static bool TryResolveArmV7ThisAddress(
+        LocalVariable current,
+        IReadOnlyDictionary<LocalVariable, Instruction> definitions,
+        TypeAnalysisContext declaringType,
+        HashSet<LocalVariable> visiting,
+        int depth,
+        out LocalVariable receiver,
+        out long offset)
+    {
+        receiver = null!;
+        offset = 0;
+        if (depth >= 16 || !visiting.Add(current))
+            return false;
+
+        try
+        {
+            if (current.IsThis
+                && ReferenceEquals(current.Type, declaringType)
+                && IlGenerator.IsManagedReference(current.Type))
+            {
+                receiver = current;
+                return true;
+            }
+
+            if (!definitions.TryGetValue(current, out var definition)
+                || definition.Destination is not LocalVariable destination
+                || !ReferenceEquals(destination, current))
+                return false;
+
+            if (definition is { OpCode: OpCode.Move, Operands: [_, LocalVariable source] })
+                return TryResolveArmV7ThisAddress(
+                    source, definitions, declaringType, visiting, depth + 1,
+                    out receiver, out offset);
+
+            if (definition is not { OpCode: OpCode.Add, OperandWidth: 32,
+                    Operands: [_, LocalVariable baseAddress, var immediateOperand] }
+                || !TryResolveImmediateOperand(immediateOperand, definitions, out var addend)
+                || addend is < int.MinValue or > int.MaxValue
+                || !TryResolveArmV7ThisAddress(
+                    baseAddress, definitions, declaringType, visiting, depth + 1,
+                    out receiver, out var parentOffset))
+                return false;
+
+            offset = checked(parentOffset + addend);
+            if (offset is < 0 or > int.MaxValue)
+            {
+                receiver = null!;
+                offset = 0;
+                return false;
+            }
+
+            return true;
+        }
+        catch (OverflowException)
+        {
+            receiver = null!;
+            offset = 0;
+            return false;
+        }
+        finally
+        {
+            visiting.Remove(current);
+        }
     }
 
     internal static bool TryFoldStaticFieldStorageIndex(
