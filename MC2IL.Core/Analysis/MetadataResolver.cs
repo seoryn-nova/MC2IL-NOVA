@@ -2503,8 +2503,15 @@ public static class MetadataResolver
     {
         receiver = null!;
         offset = 0;
-        if (depth >= 16 || !visiting.Add(current))
+        if (depth >= 16)
             return false;
+
+        // A cycle encountered while evaluating a Phi is a loop back-edge, not
+        // an independent proof of an address. Propagate a neutral null-receiver
+        // result so the containing Phi can ignore that edge only when another
+        // concrete incoming path proves the same this-relative value.
+        if (!visiting.Add(current))
+            return true;
 
         try
         {
@@ -2526,21 +2533,29 @@ public static class MetadataResolver
                     source, definitions, declaringType, visiting, depth + 1,
                     out receiver, out offset);
 
-            // IL2CPP loop latches can merge the same object-relative address
-            // through a register Phi. Accept it only when every incoming value
-            // resolves to the exact same receiver and byte offset. A divergent
-            // or partially unknown Phi remains unresolved.
+            // IL2CPP loop latches can form mutually recursive Phi nodes. Accept
+            // a cycle only as a neutral back-edge and only if at least one
+            // non-cyclic incoming value proves the same receiver and offset.
+            // Every other concrete path must agree exactly; an unknown or
+            // divergent path rejects the whole Phi.
             if (definition.OpCode == OpCode.Phi && definition.Operands.Count > 1)
             {
                 LocalVariable? mergedReceiver = null;
                 long? mergedOffset = null;
+                var sawCycle = false;
                 for (var operandIndex = 1; operandIndex < definition.Operands.Count; operandIndex++)
                 {
                     if (definition.Operands[operandIndex] is not LocalVariable incoming
                         || !TryResolveArmV7ThisAddress(
-                            incoming, definitions, declaringType, new HashSet<LocalVariable>(visiting),
+                            incoming, definitions, declaringType, visiting,
                             depth + 1, out var incomingReceiver, out var incomingOffset))
                         return false;
+
+                    if (incomingReceiver == null)
+                    {
+                        sawCycle = true;
+                        continue;
+                    }
 
                     if (mergedReceiver != null
                         && (!ReferenceEquals(mergedReceiver, incomingReceiver)
@@ -2565,9 +2580,11 @@ public static class MetadataResolver
                 || addend is < int.MinValue or > int.MaxValue
                 || !TryResolveArmV7ThisAddress(
                     baseAddress, definitions, declaringType, visiting, depth + 1,
-                    out receiver, out var parentOffset))
+                    out var baseReceiver, out var parentOffset)
+                || baseReceiver == null)
                 return false;
 
+            receiver = baseReceiver;
             offset = checked(parentOffset + addend);
             if (offset is < 0 or > int.MaxValue)
             {
