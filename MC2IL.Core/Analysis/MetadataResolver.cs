@@ -1852,6 +1852,28 @@ public static class MetadataResolver
 
             var keyFunctionAddresses = method.AppContext.GetOrCreateKeyFunctionAddresses();
 
+            if (method.FullName == "GCommon.GameEngine::LoadPendingGame"
+                && target is 0x007C5514 or 0x00790650 or 0x0078F670 or 0x007CBA24 or 0x007CBA25)
+            {
+                try
+                {
+                    var thrownType = ThrowHelperRecovery.GetThrownException(method.AppContext, target);
+                    var isExceptionRaiser = ThrowHelperRecovery.IsExceptionRaiser(method.AppContext, target);
+                    var inspected = method.AppContext.InstructionSet.InspectPotentialThrowHelper(method.AppContext, target);
+                    Console.Error.WriteLine(
+                        $"[FFNOVA_LOAD_PENDING_CAST_HELPER] target=0x{target:X8}; "
+                        + $"exception={thrownType?.FullName ?? "<none>"}; isExceptionRaiser={isExceptionRaiser}; "
+                        + $"vmExceptionRaise=0x{keyFunctionAddresses.il2cpp_vm_exception_raise:X8}; "
+                        + $"dataRefs={string.Join(",", inspected.DataReferences.Select(address => $"0x{address:X8}"))}; "
+                        + $"calls={string.Join(",", inspected.CallTargets.Select(address => $"0x{address:X8}"))}; "
+                        + $"operands={string.Join(" | ", callInstruction.Operands)}");
+                }
+                catch (Exception ex)
+                {
+                    Console.Error.WriteLine($"[FFNOVA_LOAD_PENDING_CAST_HELPER] target=0x{target:X8}; probe-error={ex.GetType().Name}: {ex.Message}");
+                }
+            }
+
             if (method.FullName == "COW.RoomCreateRuleDataManager::GetCSShopWeaponList" && target == 0x78F71C)
             {
                 try
