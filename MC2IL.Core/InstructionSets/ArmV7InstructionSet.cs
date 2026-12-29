@@ -329,7 +329,8 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
         public List<Instruction> Lift()
         {
             var wordJumpTables = method.AppContext?.Binary is { } appBinary
-                ? ArmV7WordJumpTable.Find(native, appBinary, _thumb)
+                ? ArmV7WordJumpTable.Find(
+                    native, appBinary, _thumb, method.UnderlyingPointer & ~1UL)
                 : Array.Empty<ArmV7WordJumpTable>();
             var jumpTablesBySetup = wordJumpTables.ToDictionary(table => unchecked((long)table.SetupAddress));
             var jumpTablesByScale = wordJumpTables.ToDictionary(table => unchecked((long)table.ScaleAddress));
