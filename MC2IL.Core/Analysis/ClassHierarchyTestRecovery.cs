@@ -402,17 +402,15 @@ internal static class ClassHierarchyTestRecovery
         // allocate the exact exception type identified in the native factory, then throw it.
         // This also prevents opaque helper implementation details from keeping native
         // Il2CppClass/layout pointers live after the hierarchy test has been replaced.
-        var exceptionObject = new LocalVariable(
-            "armInvalidCastException",
-            new Register(null, "armInvalidCastException"),
-            thrownType);
         foreach (var successor in miss.Successors.ToArray())
             graph.RemoveEdge(miss, successor);
 
+        // Throw(TypeAnalysisContext) emits a real parameterless exception
+        // constructor followed by CIL throw; a standalone Newobj would need
+        // a paired constructor call in the ISIL representation.
         miss.Instructions =
         [
-            new Instruction(-1, OpCode.Newobj, [exceptionObject, thrownType]),
-            new Instruction(-1, OpCode.Throw, [exceptionObject])
+            new Instruction(-1, OpCode.Throw, [thrownType])
         ];
         miss.CalculateBlockType();
 
