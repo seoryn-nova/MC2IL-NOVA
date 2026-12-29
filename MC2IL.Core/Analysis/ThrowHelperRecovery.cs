@@ -17,6 +17,14 @@ public static class ThrowHelperRecovery
     private const int MaxRaiserDepth = 3;
     private const int MaxStringLength = 64;
 
+    // Unity 2018.4 / metadata 24.1 Free Fire 1.62.2 ARMv7 has a compact
+    // exception-raise entry at this exact .ARM.exidx function start. Its
+    // 52-byte body is opaque to the current ARM lifter, so validate the
+    // original bytes before treating it as a generic exception sink.
+    private const ulong FreeFire1622ArmV7ExceptionRaiseAddress = 0x0078F670UL;
+    private static readonly byte[] FreeFire1622ArmV7ExceptionRaiseBytes =
+        Convert.FromHexString("0F5332F617AF92FD1F5FBFFEDBE0E0F41B1FBFFC60A1E8F40F0F80FA1F3FBFFC1F5F9FFA1E0F90FF10FFBFFE63A1E8F5AF0F661C");
+
     public static TypeAnalysisContext? GetThrownException(ApplicationAnalysisContext appContext, ulong address)
     {
         if (!appContext.ThrowHelperNamesByAddress.TryGetValue(address, out var name))
@@ -40,6 +48,17 @@ public static class ThrowHelperRecovery
         if (address == 0)
             return false;
 
+        // The pinned Free Fire helper cannot be proven by linear disassembly:
+        // its exact exidx-bounded body decodes as opaque/invalid ARM instructions.
+        // Accept it only for this exact ARMv7, little-endian, metadata-24.1
+        // byte fingerprint. All other addresses continue through the normal
+        // call-graph proof below.
+        if (MatchesFreeFire1622ArmV7ExceptionRaiseHelper(appContext, address))
+        {
+            appContext.ExceptionRaisersByAddress[address] = true;
+            return true;
+        }
+
         if (appContext.ExceptionRaisersByAddress.TryGetValue(address, out var cached))
             return cached;
 
@@ -62,6 +81,39 @@ public static class ThrowHelperRecovery
 
         appContext.ExceptionRaisersByAddress[address] = result;
         return result;
+    }
+
+    internal static bool MatchesFreeFire1622ArmV7ExceptionRaiseFingerprint(
+        float metadataVersion, bool isArmV7, bool isLittleEndian, ulong address, byte[] functionBytes)
+        => metadataVersion == 24.1f
+            && isArmV7
+            && isLittleEndian
+            && address == FreeFire1622ArmV7ExceptionRaiseAddress
+            && functionBytes.SequenceEqual(FreeFire1622ArmV7ExceptionRaiseBytes);
+
+    private static bool MatchesFreeFire1622ArmV7ExceptionRaiseHelper(
+        ApplicationAnalysisContext appContext, ulong address)
+    {
+        if (appContext.InstructionSet is not ArmV7InstructionSet
+            || appContext.MetadataVersion != 24.1f
+            || !appContext.Binary.IsLittleEndian
+            || address != FreeFire1622ArmV7ExceptionRaiseAddress
+            || !appContext.Binary.TryMapVirtualAddressToRaw(address, out var rawOffset))
+            return false;
+
+        var content = appContext.Binary.GetRawBinaryContent();
+        if (rawOffset < 0 || rawOffset > content.Length - FreeFire1622ArmV7ExceptionRaiseBytes.Length)
+            return false;
+
+        var functionBytes = new byte[FreeFire1622ArmV7ExceptionRaiseBytes.Length];
+        Array.Copy(content, (int)rawOffset, functionBytes, 0, functionBytes.Length);
+
+        return MatchesFreeFire1622ArmV7ExceptionRaiseFingerprint(
+            appContext.MetadataVersion,
+            isArmV7: true,
+            appContext.Binary.IsLittleEndian,
+            address,
+            functionBytes);
     }
 
     private static bool ReachesCall(ApplicationAnalysisContext appContext, ulong address, ulong wanted, int depth, HashSet<ulong> visited)
