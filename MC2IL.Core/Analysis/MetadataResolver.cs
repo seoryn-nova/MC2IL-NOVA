@@ -1309,7 +1309,7 @@ public static class MetadataResolver
                     && instruction.OpCode == OpCode.Move
                     && instruction.Destination is LocalVariable fieldDestination
                     && fieldPath.Count == 1
-                    && fieldPath[0].Name is "<sceneList>__0" or "<i>__1"
+                    && (fieldPath[0].Name is "<sceneList>__0" or "<i>__1")
                     && (fieldPath[0].Name == "<sceneList>__0"
                         ? fieldPath[0].FieldType is SzArrayTypeAnalysisContext
                             { ElementType.FullName: "GCommon.ResourceID" }
