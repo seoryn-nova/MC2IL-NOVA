@@ -249,6 +249,10 @@ internal static class ClassHierarchyTestRecovery
                     && value == receiver && MetadataResolver.IsSameType(field.Field.FieldType, targetType))
                     instruction.SetOperand(1, matchedType);
             }
+
+        // The depth-failure wrapper is now unreachable because the managed
+        // IsInstance result guards the single membership failure edge.
+        graph.RemoveUnreachableBlocks();
     }
 
     private static bool TryRewriteArmV7InvalidCastFailure(
@@ -328,6 +332,7 @@ internal static class ClassHierarchyTestRecovery
         var callInstructions = new List<Instruction>();
         var visited = new HashSet<Block>();
         var current = failureBlock;
+        Block? previousPathBlock = null;
         while (true)
         {
             if (!visited.Add(current) || pathBlocks.Count >= 8)
@@ -336,9 +341,21 @@ internal static class ClassHierarchyTestRecovery
                 return false;
             }
 
-            if (!ReferenceEquals(current, failureBlock) && current.Predecessors.Count != 1)
+            // The final cleanup helper may live in a shared cleanup block that
+            // also has an exception-unwind predecessor. Accept that one extra
+            // entry only after the first three InvalidCastException helpers
+            // have been proven and only when the previous helper block is one
+            // of exactly two predecessors. The cleanup block itself is retained.
+            var sharedFinalCleanupEntry = !ReferenceEquals(current, failureBlock)
+                && callInstructions.Count == 3
+                && current.Predecessors.Count == 2
+                && previousPathBlock != null
+                && current.Predecessors.Contains(previousPathBlock);
+            if (!ReferenceEquals(current, failureBlock)
+                && current.Predecessors.Count != 1
+                && !sharedFinalCleanupEntry)
             {
-                detail = $"native cast failure helper path has an unexpected side entry at block {current.ID}";
+                detail = $"native cast failure helper path has an unexpected side entry at block {current.ID} after {callInstructions.Count} helper calls";
                 return false;
             }
 
@@ -384,6 +401,7 @@ internal static class ClassHierarchyTestRecovery
                 return false;
             }
 
+            previousPathBlock = current;
             current = current.Successors[0];
         }
         if (callInstructions.Count != expectedTargets.Length)
