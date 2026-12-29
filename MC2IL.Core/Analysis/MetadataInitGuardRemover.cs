@@ -210,8 +210,8 @@ public static class MetadataInitGuardRemover
                         current = next;
                     }
                     Console.WriteLine(
-                        $"[ARMV7_CCTOR_REJECT] method={cfg.Method?.FullName ?? "<unknown>"}; "
-                        + $"guard={guard.ID}; condition={condition}; chain={string.Join(" || ", chain)}");
+                        $"[ARMV7_CCTOR_REJECT] guard={guard.ID}; condition={condition}; "
+                        + $"chain={string.Join(" || ", chain)}");
                 }
                 TraceSkip("has-cctor-test-not-recognized");
                 continue;
