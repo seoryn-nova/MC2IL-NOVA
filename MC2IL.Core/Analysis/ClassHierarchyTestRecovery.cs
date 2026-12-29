@@ -728,10 +728,18 @@ internal static class ClassHierarchyTestRecovery
 
             statesAtEntry[current] = new HashSet<LocalVariable>(nullLocals);
 
-            // The first multi-predecessor block is the candidate failure-path
-            // join. Compare the null locals at its entry, then stop before
-            // reading post-join field stores, calls, or other shared work.
-            if (current.Predecessors.Count > 1)
+            // Intermediate phi/stack bridges can also have multiple predecessors.
+            // Continue through those only while they consist entirely of local moves,
+            // nops, and an unconditional jump. Stop at the first shared block that
+            // performs a field store, call, branch, or other non-local operation.
+            // The two failure traces must independently reach this same block with
+            // a common null local before any such side effect is executed.
+            if (current.Predecessors.Count > 1
+                && current.Instructions.Any(instruction =>
+                    instruction.OpCode != OpCode.Nop
+                    && instruction.OpCode != OpCode.Jump
+                    && (instruction.OpCode != OpCode.Move
+                        || instruction.Destination is not LocalVariable)))
                 return true;
 
             var meaningful = current.Instructions
