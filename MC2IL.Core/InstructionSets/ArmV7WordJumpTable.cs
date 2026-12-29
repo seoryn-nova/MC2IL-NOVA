@@ -124,8 +124,7 @@ internal sealed record ArmV7WordJumpTable(
             }
             if (scale.Id != ArmInstructionId.ARM_INS_LSL
                 || scale.Details.Operands is not [{ Type: ArmOperandType.Register } scaledDestination,
-                    { Type: ArmOperandType.Register } scaledSource,
-                    { Type: ArmOperandType.Immediate, Immediate: 2 }])
+                    { Type: ArmOperandType.Register, ShiftOperation: ArmShiftOperation.ARM_SFT_LSL, ShiftValue: 2 } scaledSource])
             {
                 if (candidate) Console.WriteLine($"ARMV7_WORD_JUMPTABLE_REJECT scale id={scale.Id} operands={DescribeOperands(scale.Details.Operands)}");
                 continue;
@@ -253,7 +252,8 @@ internal sealed record ArmV7WordJumpTable(
         switch (operand.Type)
         {
             case ArmOperandType.Register:
-                return "register:" + operand.Register.Name;
+                return "register:" + operand.Register.Name
+                    + ",shift=" + operand.ShiftOperation + ":" + operand.ShiftValue;
             case ArmOperandType.Immediate:
                 return "immediate:0x" + unchecked((ulong)operand.Immediate).ToString("X");
             case ArmOperandType.Memory:
