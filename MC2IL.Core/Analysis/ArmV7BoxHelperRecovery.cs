@@ -1,4 +1,6 @@
 using System;
+using System.Collections.Generic;
+using System.Linq;
 using MC2IL.Core.ISIL;
 using MC2IL.Core.InstructionSets;
 using MC2IL.Core.Model.Contexts;
