@@ -23,7 +23,7 @@ public static class ThrowHelperRecovery
     // original bytes before treating it as a generic exception sink.
     private const ulong FreeFire1622ArmV7ExceptionRaiseAddress = 0x0078F670UL;
     private static readonly byte[] FreeFire1622ArmV7ExceptionRaiseBytes =
-        Convert.FromHexString("0F5332F617AF92FD1F5FBFFEDBE0E0F41B1FBFFC60A1E8F40F0F80FA1F3FBFFC1F5F9FFA1E0F90FF10FFBFFE63A1E8F5AF0F661C");
+        new byte[] { 0x0F, 0x53, 0x32, 0xF6, 0x17, 0xAF, 0x92, 0xFD, 0x1F, 0x5F, 0xBF, 0xFE, 0xDB, 0xE0, 0xE0, 0xF4, 0x1B, 0x1F, 0xBF, 0xFC, 0x60, 0xA1, 0xE8, 0xF4, 0x0F, 0x0F, 0x80, 0xFA, 0x1F, 0x3F, 0xBF, 0xFC, 0x1F, 0x5F, 0x9F, 0xFA, 0x1E, 0x0F, 0x90, 0xFF, 0x10, 0xFF, 0xBF, 0xFE, 0x63, 0xA1, 0xE8, 0xF5, 0xAF, 0x0F, 0x66, 0x1C };
 
     public static TypeAnalysisContext? GetThrownException(ApplicationAnalysisContext appContext, ulong address)
     {
@@ -89,7 +89,19 @@ public static class ThrowHelperRecovery
             && isArmV7
             && isLittleEndian
             && address == FreeFire1622ArmV7ExceptionRaiseAddress
-            && functionBytes.SequenceEqual(FreeFire1622ArmV7ExceptionRaiseBytes);
+            && ByteArraysEqual(functionBytes, FreeFire1622ArmV7ExceptionRaiseBytes);
+
+    private static bool ByteArraysEqual(byte[] left, byte[] right)
+    {
+        if (left == null || right == null || left.Length != right.Length)
+            return false;
+
+        for (var i = 0; i < left.Length; i++)
+            if (left[i] != right[i])
+                return false;
+
+        return true;
+    }
 
     private static bool MatchesFreeFire1622ArmV7ExceptionRaiseHelper(
         ApplicationAnalysisContext appContext, ulong address)
@@ -106,7 +118,8 @@ public static class ThrowHelperRecovery
             return false;
 
         var functionBytes = new byte[FreeFire1622ArmV7ExceptionRaiseBytes.Length];
-        Array.Copy(content, (int)rawOffset, functionBytes, 0, functionBytes.Length);
+        for (var i = 0; i < functionBytes.Length; i++)
+            functionBytes[i] = content[(int)rawOffset + i];
 
         return MatchesFreeFire1622ArmV7ExceptionRaiseFingerprint(
             appContext.MetadataVersion,
