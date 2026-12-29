@@ -1897,6 +1897,13 @@ public static class MetadataResolver
                     continue;
                 }
 
+                // Free Fire 1.62.2 uses one opaque ARMv7 helper for the exact
+                // value-type-to-object boxing pattern. Rewrite only this helper
+                // when its original 148-byte function fingerprint and the
+                // callsite's Type/byref/destination contract all match.
+                if (ArmV7BoxHelperRecovery.TryRewrite(method, callInstruction))
+                    continue;
+
                 // Some IL2CPP ARMv7 builds lower a null instance receiver check to a
                 // native helper with a zero first argument. Resolve it only when the
                 // incoming CFG edge proves that the checked managed reference is zero.
