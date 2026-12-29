@@ -811,6 +811,14 @@ public class IlGeneratorTests
         module.TopLevelTypes.Add(objectDefinition);
         module.TopLevelTypes.Add(callerType);
         systemObject.PutExtraData("AsmResolverType", objectDefinition);
+        var int32Definition = new TypeDefinition("System", "Int32",
+            TypeAttributes.Public | TypeAttributes.Sealed);
+        var intPtrDefinition = new TypeDefinition("System", "IntPtr",
+            TypeAttributes.Public | TypeAttributes.Sealed);
+        module.TopLevelTypes.Add(int32Definition);
+        module.TopLevelTypes.Add(intPtrDefinition);
+        systemInt32.PutExtraData("AsmResolverType", int32Definition);
+        systemTypes.SystemIntPtrType.PutExtraData("AsmResolverType", intPtrDefinition);
         var methodDefinition = new MethodDefinition(
             "RecoverIteratorAddresses",
             MethodAttributes.Public,
