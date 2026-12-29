@@ -3422,13 +3422,12 @@ public static class MetadataResolver
         bool HasDirectNonNullEdge(Block block, LocalVariable receiver)
         {
             if (block.Predecessors is not [var guard] || guard.Successors.Count != 2
-                || guard.Instructions.LastOrDefault() is not { OpCode: OpCode.ConditionalJump, Operands: [Block taken, LocalVariable predicate] }
-                || !definitions.TryGetValue(predicate, out var comparison)
-                || comparison is not { OpCode: OpCode.CheckEqual or OpCode.CheckNotEqual, Operands: [_, var lhs, var rhs] }
-                || !(lhs is Immediate { Value: 0 } && ReferenceEquals(rhs, receiver)
-                    || rhs is Immediate { Value: 0 } && ReferenceEquals(lhs, receiver)))
+                || guard.Instructions.LastOrDefault() is not
+                    { OpCode: OpCode.ConditionalJump, Operands: [Block taken, LocalVariable predicate] }
+                || !definitions.TryGetValue(predicate, out var comparison))
                 return false;
-            return (comparison.OpCode == OpCode.CheckNotEqual) == (taken == block);
+
+            return IsNonNullGuardEdge(comparison, receiver, predicateTrueEdge: taken == block);
         }
 
         void RewriteTailCall(Instruction tailCall, MethodAnalysisContext targetMethod)
@@ -3480,6 +3479,45 @@ public static class MetadataResolver
             LocalVariable local when loads.TryGetValue(local, out var load) => load,
             _ => null
         };
+    }
+
+    internal static bool IsNonNullGuardEdge(
+        Instruction predicateDefinition, LocalVariable receiver, bool predicateTrueEdge)
+    {
+        // Direct pointer comparison used by most managed null guards.
+        if (predicateDefinition is
+            {
+                OpCode: OpCode.CheckEqual or OpCode.CheckNotEqual,
+                Operands: [_, var lhs, var rhs]
+            }
+            && (lhs is Immediate { Value: 0 } && ReferenceEquals(rhs, receiver)
+                || rhs is Immediate { Value: 0 } && ReferenceEquals(lhs, receiver)))
+        {
+            var trueMeansNonNull = predicateDefinition.OpCode == OpCode.CheckNotEqual;
+            return trueMeansNonNull == predicateTrueEdge;
+        }
+
+        // UnityEngine.Object overloads null comparison. On the true edge of
+        // op_Inequality(receiver, null), the managed Unity object is non-null.
+        // Restrict this to the exact static bool overload with this receiver and a
+        // literal null argument; do not generalize to arbitrary calls returning bool.
+        if (predicateDefinition is not
+            {
+                OpCode: OpCode.Call,
+                Operands: [MethodAnalysisContext target, LocalVariable result, var firstArgument, var secondArgument]
+            }
+            || !ReferenceEquals(result, predicateDefinition.Destination)
+            || target.Name != "op_Inequality"
+            || target.DeclaringType?.FullName != "UnityEngine.Object"
+            || !target.IsStatic
+            || target.ReturnType.FullName != "System.Boolean"
+            || target.Parameters.Count != 2)
+            return false;
+
+        var exactArguments =
+            ReferenceEquals(firstArgument, receiver) && secondArgument is Immediate { Value: 0 }
+            || ReferenceEquals(secondArgument, receiver) && firstArgument is Immediate { Value: 0 };
+        return exactArguments && predicateTrueEdge;
     }
 
     private static MethodAnalysisContext? ResolveVTableSlot(ApplicationAnalysisContext appContext, TypeAnalysisContext type, int slot)
