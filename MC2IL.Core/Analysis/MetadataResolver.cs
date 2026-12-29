@@ -44,7 +44,16 @@ public static class MetadataResolver
         var category = separator < 0 ? message : message[..separator];
         var traceKey = method.FullName + ":" + category;
         var count = FfnovaFieldTraceCounts.AddOrUpdate(traceKey, 1, (_, previous) => previous + 1);
-        if (count <= 300)
+        var limit = category switch
+        {
+            "METADATA_USAGE_SLOT" => 24,
+            "METADATA_USAGE_DEREF" => 32,
+            "CLASS_HEADER" => 16,
+            "CLASS_SLOT" => 16,
+            "ABSOLUTE_SLOT" => 32,
+            _ => 1200,
+        };
+        if (count <= limit)
             Console.Error.WriteLine($"[FFNOVA_FIELD_TRACE] {method.FullName}: {message}");
     }
 
@@ -995,6 +1004,8 @@ public static class MetadataResolver
     internal static bool ResolveFieldOffsets(MethodAnalysisContext method, List<Instruction> instructions)
     {
         var traceFfnova = IsFfnovaFieldTraceTarget(method);
+        if (traceFfnova && method.FullName == "COW.COWGameEntry::RefreshConfigData")
+            Console.Error.WriteLine($"[FFNOVA_FIELD_PASS_ENTER] method={method.FullName}; instructions={instructions.Count}; locals={method.ControlFlowGraph?.Locals.Count ?? -1}");
         if (traceFfnova)
         {
             var declaringType = method.DeclaringType;
@@ -1034,6 +1045,9 @@ public static class MetadataResolver
                 // block and the index has one unambiguous immediate definition.
                 if (memory.Index != null || memory.Scale != 0)
                 {
+                    if (traceFfnova && method.FullName == "COW.COWGameEntry::RefreshConfigData")
+                        TraceFfnovaFieldResolution(method,
+                            $"STATIC_INDEX_CANDIDATE instruction={instruction}; base={memory.Base}; addend=0x{memory.Addend:X}; index={memory.Index}; scale={memory.Scale}");
                     fieldAccessDefinitions ??= BuildFieldAccessDefinitionMap(instructions);
                     if (TryFoldStaticFieldStorageIndex(memory, fieldAccessDefinitions, out var foldedMemory))
                     {
