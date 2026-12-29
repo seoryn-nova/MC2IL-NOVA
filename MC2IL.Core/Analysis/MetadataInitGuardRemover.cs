@@ -263,6 +263,14 @@ public static class MetadataInitGuardRemover
                 || finishedCheck.Instructions.LastOrDefault() is not
                     { OpCode: OpCode.ConditionalJump, Operands: [Block ready, LocalVariable finished] } branch)
             {
+                if (traceTarget)
+                    Console.WriteLine(
+                        $"[ARMV7_CCTOR_FINISHED_CHECK_SKIP] guard=B{guard.ID}; condition={condition}; "
+                        + $"trueWhenSet={trueWhenSet}; branchTarget=B{candidateMerge.ID}; selectedMerge=B{merge.ID}; "
+                        + $"finishedCheck=B{finishedCheck.ID}; finishedPred=[{string.Join(",", finishedCheck.Predecessors.Select(block => block.ID))}]; "
+                        + $"finishedSucc=[{string.Join(",", finishedCheck.Successors.Select(block => block.ID))}]; "
+                        + $"finishedTerminator={finishedCheck.Instructions.LastOrDefault()}; "
+                        + $"finishedOps={string.Join(" || ", finishedCheck.Instructions.Select(instruction => instruction.ToString()))}");
                 TraceSkip($"finished-check-successors-or-branch-invalid count={finishedCheck.Successors.Count}");
                 continue;
             }
