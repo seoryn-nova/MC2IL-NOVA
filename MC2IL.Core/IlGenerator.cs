@@ -3694,6 +3694,16 @@ public static class IlGenerator
         LocalVariable local, MethodAnalysisContext context)
     {
         var instructions = context.ControlFlowGraph!.Instructions;
+        // A value used as a native-memory base or indirect-call target is an
+        // address candidate, never a scalar arithmetic result. Leave such
+        // values to the stricter pointer inference path below.
+        if (instructions.Any(instruction => instruction is
+                { OpCode: OpCode.IndirectCall, Operands: [LocalVariable target, ..] }
+                && ReferenceEquals(target, local)
+            || instruction.Operands.Any(operand => operand is MemoryOperand
+                { Base: LocalVariable baseLocal } && ReferenceEquals(baseLocal, local))))
+            return null;
+
         var definitions = instructions
             .Where(instruction => ReferenceEquals(instruction.Destination, local))
             .ToArray();
