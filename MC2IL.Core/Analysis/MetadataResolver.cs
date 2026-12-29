@@ -2599,13 +2599,40 @@ public static class MetadataResolver
             || !instructionLocations.TryGetValue(useInstruction, out var useLocation))
             return false;
 
-        if (!TryResolveArmV7ThisAddressAtUse(
-                address, useLocation.Block, useLocation.Index,
-                instructionLocations, definitions, declaringType,
-                new HashSet<(LocalVariable Local, Block Block, int BeforeIndex)>(),
-                0, out var resolvedReceiver, out var resolvedOffset)
-            || resolvedReceiver == null)
+        var addressResolved = TryResolveArmV7ThisAddressAtUse(
+            address, useLocation.Block, useLocation.Index,
+            instructionLocations, definitions, declaringType,
+            new HashSet<(LocalVariable Local, Block Block, int BeforeIndex)>(),
+            0, out var resolvedReceiver, out var resolvedOffset);
+        if (!addressResolved || resolvedReceiver == null)
+        {
+            if (method.ShouldTraceFfnovaSemantic)
+            {
+                var reachingSucceeded = TryFindReachingDefinitions(
+                    address, useLocation.Block, useLocation.Index, out var reachingDefinitions);
+                Console.Error.WriteLine(
+                    $"[FFNOVA_ITERATOR_FIELD_ADDRESS_REJECT] method={method.FullName}; use={useInstruction.Index}; "
+                    + $"local={address.Name}; register={address.Register.Name}; type={address.Type?.FullName ?? "<null>"}; "
+                    + $"block=B{useLocation.Block.ID}; position={useLocation.Index}; addend=0x{memoryAddend:X}; "
+                    + $"accessSize={accessSize}; reachingSucceeded={reachingSucceeded}; "
+                    + $"reachingDefinitions={string.Join(" || ", reachingDefinitions.Select(item => item.ToString()))}");
+                foreach (var definition in reachingDefinitions)
+                {
+                    if (!instructionLocations.TryGetValue(definition, out var definitionLocation))
+                        continue;
+                    var definitionResolved = TryResolveArmV7ThisAddressDefinitionAtUse(
+                        definition, definitionLocation.Block, definitionLocation.Index,
+                        instructionLocations, definitions, declaringType,
+                        new HashSet<(LocalVariable Local, Block Block, int BeforeIndex)>(),
+                        0, out var definitionReceiver, out var definitionOffset);
+                    Console.Error.WriteLine(
+                        $"[FFNOVA_ITERATOR_FIELD_ADDRESS_REJECT_DEF] use={useInstruction.Index}; "
+                        + $"definition={definition}; resolved={definitionResolved}; "
+                        + $"receiver={definitionReceiver?.Name ?? "<none>"}; offset=0x{definitionOffset:X}");
+                }
+            }
             return false;
+        }
 
         long fieldOffset;
         try
@@ -2619,7 +2646,16 @@ public static class MetadataResolver
 
         if (fieldOffset is < 0 or > int.MaxValue
             || FindUniqueInstanceFieldAtOffset(declaringType, (int)fieldOffset) is not { } field)
+        {
+            if (method.ShouldTraceFfnovaSemantic)
+                Console.Error.WriteLine(
+                    $"[FFNOVA_ITERATOR_FIELD_ADDRESS_REJECT_FIELD] method={method.FullName}; "
+                    + $"use={useInstruction.Index}; local={address.Name}; receiver={resolvedReceiver.Name}; "
+                    + $"addressOffset=0x{resolvedOffset:X}; memoryAddend=0x{memoryAddend:X}; "
+                    + $"fieldOffset=0x{fieldOffset:X}; accessSize={accessSize}; "
+                    + $"declaringFieldsAtOffset={string.Join(",", declaringType.Fields.Where(candidate => candidate.BackingData?.FieldOffset == (int)fieldOffset).Select(candidate => candidate.Name))}");
             return false;
+        }
 
         var pointerSize = method.AppContext.Binary.PointerSizeBytes;
         long fieldSize;
@@ -2635,7 +2671,14 @@ public static class MetadataResolver
         }
 
         if (fieldSize != accessSize)
+        {
+            if (method.ShouldTraceFfnovaSemantic)
+                Console.Error.WriteLine(
+                    $"[FFNOVA_ITERATOR_FIELD_ADDRESS_REJECT_SIZE] method={method.FullName}; "
+                    + $"use={useInstruction.Index}; field={field.DeclaringType.FullName}::{field.Name}; "
+                    + $"fieldSize={fieldSize}; accessSize={accessSize}; fieldType={field.FieldType.FullName}");
             return false;
+        }
 
         receiver = resolvedReceiver;
         offset = resolvedOffset;
