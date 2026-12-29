@@ -146,7 +146,8 @@ public static class IlGenerator
             "1",
             StringComparison.Ordinal)
             && context.Name == "MoveNext"
-            && context.DeclaringType?.FullName?.Contains("LoadPreloadResource") == true;
+            && (context.DeclaringType?.FullName?.Contains("LoadPreloadResource") == true
+                || context.DeclaringType?.FullName?.Contains("LoadGameProcess") == true);
         if (traceUnknownNativeAddress)
         {
             foreach (var local in context.Locals)
