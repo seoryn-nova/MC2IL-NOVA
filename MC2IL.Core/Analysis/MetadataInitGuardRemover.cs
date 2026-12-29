@@ -175,7 +175,22 @@ public static class MetadataInitGuardRemover
         // has_cctor guard is visited. Keep the exact class pointer proof so the
         // outer guard can be collapsed only when both paths now reach the same merge.
         var verifiedFinishedOnlyClassPointers = new Dictionary<Block, LocalVariable>();
-        foreach (var guard in cfg.Blocks.ToArray())
+
+        bool IsRecognizedHasCctorGuard(Block block) =>
+            block.Successors.Count == 2
+            && block.Instructions.LastOrDefault() is
+                { OpCode: OpCode.ConditionalJump, Operands: [_, LocalVariable branchCondition] }
+            && TryGetArmV7HasCctorFlagTest(branchCondition, definitions, hasCctorFlagOffset,
+                allowVerifiedUnity2018HalfwordFlag, out _, out _, out _);
+
+        // Process finished-only guards before has_cctor guards. This makes the
+        // verified continuation proof independent of CFG block enumeration order:
+        // an outer guard must never be visited before its nested finished-only path.
+        var orderedGuards = cfg.Blocks.ToArray()
+            .OrderBy(block => IsRecognizedHasCctorGuard(block) ? 1 : 0)
+            .ThenBy(block => block.ID)
+            .ToArray();
+        foreach (var guard in orderedGuards)
         {
             void TraceSkip(string reason)
             {
