@@ -31,8 +31,7 @@ public class ArmV7ClassInitGuardLiftingTests
         // skip:
         //   nop
         var bytes = Convert.FromHexString(
-            "E5D010BF E3110002 0A000003 E5901070 E3510000 1A000000 EBF58B59 E1A00000"
-                .Replace(" ", ""));
+            "BF10D0E5020011E30300000A701090E5000051E30000001A598BF5EB0000A0E1");
         var method = new SyntheticMethod { RawBytes = new MC2IL.Core.BinarySlice(bytes) };
 
         using var disassembler = CapstoneDisassembler.CreateArmDisassembler(ArmDisassembleMode.Arm);
