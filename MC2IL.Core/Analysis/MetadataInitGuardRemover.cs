@@ -248,10 +248,10 @@ public static class MetadataInitGuardRemover
             // slow path. Accept only that exact NOP/JUMP trampoline shape.
             if (!TryResolveArmV7ClassInitConvergence(
                     guard, merge, finishedCheck, ready,
-                    out merge, out var fastPathContinuation))
+                    out merge, out var fastPathContinuation, out var convergenceReason))
             {
-                TraceSkip($"finished-check-successors count={finishedCheck.Successors.Count}; "
-                    + $"contains-direct-merge={finishedCheck.Successors.Contains(merge)}; ready={ready.ID}");
+                TraceSkip($"class-init-convergence-rejected: {convergenceReason}; "
+                    + $"guard={guard.ID}; fast={merge.ID}; finished={finishedCheck.ID}; ready={ready.ID}");
                 continue;
             }
             if (!finishedCheck.Successors.Contains(merge) || ready != merge)
@@ -395,14 +395,19 @@ public static class MetadataInitGuardRemover
         Block finishedCheck,
         Block readyTarget,
         out Block merge,
-        out Block? fastPathContinuation)
+        out Block? fastPathContinuation,
+        out string rejectionReason)
     {
         merge = null!;
         fastPathContinuation = null;
+        rejectionReason = string.Empty;
 
         if (finishedCheck.Successors.Count != 2
             || !finishedCheck.Successors.Contains(readyTarget))
+        {
+            rejectionReason = $"finished successors count={finishedCheck.Successors.Count}; contains ready={finishedCheck.Successors.Contains(readyTarget)}";
             return false;
+        }
 
         // Existing layout: both branches already target the same merge.
         if (ReferenceEquals(directFastPath, readyTarget)
@@ -412,24 +417,47 @@ public static class MetadataInitGuardRemover
             return true;
         }
 
-        // Alternate Unity 2018.4 layout observed in Free Fire 1.62.2:
-        // the direct has_cctor-clear edge reaches a dedicated fast-path block
-        // containing no operation other than NOPs and one unconditional jump
-        // to the finished-check's ready target. Retain that block as the guard's
-        // continuation; remove only the cctor-check/slow path after region proof.
-        if (directFastPath == guard || directFastPath == finishedCheck
-            || directFastPath.Predecessors is not [var directPredecessor]
-            || !ReferenceEquals(directPredecessor, guard)
-            || directFastPath.Successors is not [var fastSuccessor]
-            || !ReferenceEquals(fastSuccessor, readyTarget))
+        if (ReferenceEquals(directFastPath, guard) || ReferenceEquals(directFastPath, finishedCheck))
+        {
+            rejectionReason = "fast path aliases guard or finished-check";
             return false;
+        }
 
+        if (directFastPath.Predecessors.Count != 1
+            || !ReferenceEquals(directFastPath.Predecessors[0], guard))
+        {
+            rejectionReason = $"fast predecessors count={directFastPath.Predecessors.Count}; "
+                + $"ids=[{string.Join(",", directFastPath.Predecessors.Select(x => x.ID))}]; expected guard={guard.ID}";
+            return false;
+        }
+
+        if (directFastPath.Successors.Count != 1
+            || !ReferenceEquals(directFastPath.Successors[0], readyTarget))
+        {
+            rejectionReason = $"fast successors count={directFastPath.Successors.Count}; "
+                + $"ids=[{string.Join(",", directFastPath.Successors.Select(x => x.ID))}]; expected ready={readyTarget.ID}";
+            return false;
+        }
+
+        // Unity 2018.4 fast path must perform no managed operation, memory
+        // access, or call: NOP(s), then one unconditional jump to the ready block.
         var meaningful = directFastPath.Instructions
             .Where(instruction => instruction.OpCode != OpCode.Nop)
             .ToArray();
-        if (meaningful is not [{ OpCode: OpCode.Jump, Operands: [Block target] }]
-            || !ReferenceEquals(target, readyTarget))
+        if (meaningful.Length != 1)
+        {
+            rejectionReason = $"fast meaningful instruction count={meaningful.Length}; "
+                + $"instructions={string.Join(" || ", meaningful.Select(x => x.ToString()))}";
             return false;
+        }
+
+        var jump = meaningful[0];
+        if (jump.OpCode != OpCode.Jump || jump.Operands.Count != 1
+            || jump.Operands[0] is not Block target || !ReferenceEquals(target, readyTarget))
+        {
+            rejectionReason = $"fast terminator is not Jump to ready; terminator={jump}";
+            return false;
+        }
 
         merge = readyTarget;
         fastPathContinuation = directFastPath;
