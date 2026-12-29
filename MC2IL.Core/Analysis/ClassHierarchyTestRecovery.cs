@@ -418,6 +418,7 @@ internal static class ClassHierarchyTestRecovery
 
         detail = $"rewrote the converged native cast-failure path ({string.Join(" -> ", pathBlocks.Select(block => block.ID))}) from the proven 7C5514/790650/78F670/7CBA24 chain to new System.InvalidCastException(); throw";
         return true;
+    }
 
     private static LocalVariable? LoadBase(Instruction instruction, long offset, int size) =>
         instruction is { OpCode: OpCode.Move, Operands: [LocalVariable, MemoryOperand
