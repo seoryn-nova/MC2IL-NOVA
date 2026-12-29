@@ -181,6 +181,22 @@ public static class MetadataInitGuardRemover
                 skippedGuardReasons[reason] = skippedGuardReasons.TryGetValue(reason, out var count)
                     ? count + 1
                     : 1;
+
+                // Trace only rejected blocks that actually inspect the verified
+                // has_cctor byte/halfword. These are the remaining raw native
+                // class-pointer paths in COWGameEntry.Awake.
+                var hasClassFlagRead = guard.Instructions.Any(instruction =>
+                    instruction.Operands.OfType<MemoryOperand>().Any(memory =>
+                        memory.Addend == hasCctorFlagOffset
+                        || metadataVersion == 24.1f
+                            && classInitHelperFingerprintVerified
+                            && memory.Addend == hasCctorFlagOffset - 1));
+                if (hasClassFlagRead)
+                    Console.WriteLine(
+                        $"[ARMV7_CCTOR_GUARD_SKIP_DETAIL] guard=B{guard.ID}; reason={reason}; "
+                        + $"pred=[{string.Join(",", guard.Predecessors.Select(block => block.ID))}]; "
+                        + $"succ=[{string.Join(",", guard.Successors.Select(block => block.ID))}]; "
+                        + $"ops={string.Join(" || ", guard.Instructions.Select(instruction => instruction.ToString()))}");
             }
 
             if (guard.Successors.Count != 2
