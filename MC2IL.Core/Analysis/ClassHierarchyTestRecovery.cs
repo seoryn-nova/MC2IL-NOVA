@@ -203,7 +203,7 @@ internal static class ClassHierarchyTestRecovery
         }
 
         if (!TryRewriteArmV7InvalidCastFailure(method, graph, depthBlock, membershipBlock, depthFailure, miss,
-                out var castFailureDetail))
+                targetType, out var castFailureDetail))
         {
             Trace("CAST_FAILURE_REJECT", castFailureDetail);
             return;
@@ -264,6 +264,7 @@ internal static class ClassHierarchyTestRecovery
         Block membershipBlock,
         Block depthFailure,
         Block miss,
+        TypeAnalysisContext targetType,
         out string detail)
     {
         detail = "failure path did not match the original Unity 2018.4 ARMv7 InvalidCastException helper sequence";
@@ -387,6 +388,8 @@ internal static class ClassHierarchyTestRecovery
             || builder.Operands[2] is not AddressOf { Target: LocalVariable messageStorage }
             || factory.Operands.Count <= 2
             || !ReferenceEquals(factory.Operands[2], messageStorage)
+            || !factory.Operands.Any(operand =>
+                operand is TypeAnalysisContext factoryTarget && MetadataResolver.IsSameType(factoryTarget, targetType))
             || factory.Destination is not LocalVariable factoryResult
             || raiser.Operands.Count <= 2
             || !ReferenceEquals(raiser.Operands[2], factoryResult)
