@@ -760,6 +760,83 @@ public class IlGeneratorTests
     }
 
     [Test]
+    public void ArmV7IteratorFieldAddressesSurviveStackSlotMoveAliases()
+    {
+        var app = MC2ILApi.CurrentAppContext!;
+        var systemTypes = app.SystemTypes;
+        var systemObject = systemTypes.SystemObjectType;
+        var systemVoid = systemTypes.SystemVoidType;
+        var systemInt32 = systemTypes.SystemInt32Type;
+
+        var caller = new InjectedMethodAnalysisContext(
+            systemObject, "RecoverIteratorAddresses", systemVoid,
+            ReflectionMethodAttributes.Public, []);
+        var self = new LocalVariable("this", new Register(null, "r0"), systemObject) { IsThis = true };
+        var firstAddress = new LocalVariable("firstAddress", new Register(null, "r1"));
+        var secondAddress = new LocalVariable("secondAddress", new Register(null, "r2"));
+        var stackSlot = new LocalVariable("stackSlot", new Register(null, "stack_-2C"));
+        var mergedAddress = new LocalVariable("mergedAddress", new Register(null, "r3"));
+        var derivedAddress = new LocalVariable("derivedAddress", new Register(null, "r4"));
+        var firstValue = new LocalVariable("firstValue", new Register(null, "r5"), systemInt32);
+        var secondValue = new LocalVariable("secondValue", new Register(null, "r6"), systemInt32);
+        var unusedObjectOffset = new LocalVariable("unusedObjectOffset", new Register(null, "r7"));
+
+        caller.ControlFlowGraph = new ISILControlFlowGraph([
+            new Instruction(0, OpCode.Add, firstAddress, self, Imm(52)),
+            new Instruction(1, OpCode.Add, secondAddress, self, Imm(32)),
+            new Instruction(2, OpCode.Move, stackSlot, firstAddress),
+            new Instruction(3, OpCode.Move, stackSlot, secondAddress),
+            new Instruction(4, OpCode.Move, firstAddress, stackSlot),
+            new Instruction(5, OpCode.Move, secondAddress, stackSlot),
+            new Instruction(6, OpCode.Move, mergedAddress, stackSlot),
+            new Instruction(7, OpCode.Add, derivedAddress, mergedAddress, Imm(4)),
+            new Instruction(8, OpCode.Move, firstValue, new MemoryOperand(mergedAddress)),
+            new Instruction(9, OpCode.Move, secondValue, new MemoryOperand(derivedAddress)),
+            new Instruction(10, OpCode.Add, unusedObjectOffset, self, Imm(16)),
+            new Instruction(11, OpCode.Return)
+        ]);
+        caller.Locals = [
+            self, derivedAddress, firstAddress, secondAddress, stackSlot,
+            mergedAddress, firstValue, secondValue, unusedObjectOffset
+        ];
+        caller.ParameterLocals = [self];
+        caller.AnalysisWarnings = [];
+
+        var module = new ModuleDefinition("ArmV7IteratorAliases.dll",
+            new AssemblyReference("mscorlib", new Version(4, 0, 0, 0)));
+        var objectDefinition = new TypeDefinition("System", "Object",
+            TypeAttributes.Public | TypeAttributes.Class);
+        var callerType = new TypeDefinition("Tests", "ArmV7IteratorAliases",
+            TypeAttributes.Public | TypeAttributes.Class, objectDefinition);
+        module.TopLevelTypes.Add(objectDefinition);
+        module.TopLevelTypes.Add(callerType);
+        systemObject.PutExtraData("AsmResolverType", objectDefinition);
+        var methodDefinition = new MethodDefinition(
+            "RecoverIteratorAddresses",
+            MethodAttributes.Public,
+            MethodSignature.CreateInstance(module.CorLibTypeFactory.Void));
+        callerType.Methods.Add(methodDefinition);
+
+        IlGenerator.GenerateIl(caller, methodDefinition);
+
+        var locals = methodDefinition.CilMethodBody!.LocalVariables;
+        Assert.That(locals[caller.Locals.IndexOf(firstAddress)].VariableType.FullName,
+            Is.EqualTo("System.IntPtr"));
+        Assert.That(locals[caller.Locals.IndexOf(secondAddress)].VariableType.FullName,
+            Is.EqualTo("System.IntPtr"));
+        Assert.That(locals[caller.Locals.IndexOf(stackSlot)].VariableType.FullName,
+            Is.EqualTo("System.IntPtr"));
+        Assert.That(locals[caller.Locals.IndexOf(mergedAddress)].VariableType.FullName,
+            Is.EqualTo("System.IntPtr"));
+        Assert.That(locals[caller.Locals.IndexOf(derivedAddress)].VariableType.FullName,
+            Is.EqualTo("System.IntPtr"));
+        Assert.That(locals[caller.Locals.IndexOf(unusedObjectOffset)].VariableType.FullName,
+            Is.EqualTo("System.Object"),
+            "object-plus-constant without a proven native-memory use must not be reclassified");
+        Assert.That(methodDefinition.CilMethodBody.ComputeMaxStack(), Is.GreaterThanOrEqualTo(1));
+    }
+
+    [Test]
     public void UnresolvedNativeDirectCallIsMarkedAsSemanticRecoveryWarning()
     {
         var app = MC2ILApi.CurrentAppContext!;
