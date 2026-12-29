@@ -2672,11 +2672,21 @@ public static class MetadataResolver
                     || receiver == null)
                 {
                     if (method.ShouldTraceFfnovaSemantic)
+                    {
+                        var incomingDefinitions = definitions.TryGetValue(incoming, out var defs)
+                            ? string.Join(" || ", defs.Select(definition => definition.ToString()))
+                            : "<no definition>";
+                        var predecessorInstructions = string.Join(" || ",
+                            predecessor.Instructions.Select(instruction => instruction.ToString()));
+                        var phiInputs = string.Join(" || ", selection.Phi.Operands.Skip(1)
+                            .Select((operand, index) => $"{index}:B{selection.Block.Predecessors.ElementAtOrDefault(index)?.ID}={operand}"));
                         Console.Error.WriteLine(
                             $"[FFNOVA_ITERATOR_PHI_FIELD_REJECT_EDGE] method={method.FullName}; "
                             + $"load={load.Index}; phi={selection.Phi.Index}; edge={input - 1}; "
-                            + $"pred=B{predecessor.ID}; incoming={incoming.Name}; "
-                            + $"resolvedReceiver=<none>; resolvedOffset=<none>");
+                            + $"pred=B{predecessor.ID}; incoming={incoming.Name}; incomingType={incoming.Type?.FullName ?? "<null>"}; "
+                            + $"incomingDefinitions={incomingDefinitions}; predecessorInstructions={predecessorInstructions}; "
+                            + $"phiInputs={phiInputs}; resolvedReceiver=<none>; resolvedOffset=<none>");
+                    }
                     safe = false;
                     break;
                 }
