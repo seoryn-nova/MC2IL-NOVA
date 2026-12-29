@@ -3,6 +3,7 @@ using System.Linq;
 using System.Reflection;
 using Gee.External.Capstone;
 using Gee.External.Capstone.Arm;
+using MC2IL.Core.Analysis;
 using MC2IL.Core.Graphs;
 using MC2IL.Core.InstructionSets;
 using MC2IL.Core.ISIL;
