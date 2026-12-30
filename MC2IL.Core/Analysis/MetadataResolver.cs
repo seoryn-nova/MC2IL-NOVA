@@ -3109,6 +3109,27 @@ public static class MetadataResolver
         }
     }
 
+    internal static bool TryResolveArmV7ThisAddressFromUniqueDefinitions(
+        LocalVariable address,
+        IReadOnlyDictionary<LocalVariable, Instruction[]> definitions,
+        TypeAnalysisContext declaringType,
+        out LocalVariable receiver,
+        out long offset)
+    {
+        var uniqueDefinitions = new Dictionary<LocalVariable, Instruction>();
+        foreach (var pair in definitions)
+        {
+            if (pair.Value.Length != 1)
+                continue;
+
+            uniqueDefinitions.Add(pair.Key, pair.Value[0]);
+        }
+
+        return TryResolveArmV7ThisAddress(
+            address, uniqueDefinitions, declaringType,
+            new HashSet<LocalVariable>(), 0, out receiver, out offset);
+    }
+
     private static void TracePreloadIteratorAddressFailure(
         TypeAnalysisContext declaringType,
         LocalVariable local,
@@ -3216,9 +3237,29 @@ public static class MetadataResolver
             // arriving from predecessor i. Resolve each value at the end
             // of its own predecessor, not at the Phi block, so stack slots
             // reused by different branches retain their true per-edge value.
-            if (definition.Operands.Count != definitionBlock.Predecessors.Count + 1
-                || definition.Operands.Count < 2)
+            if (definition.Operands.Count < 2)
                 return false;
+
+            // Some ARMv7 iterator PHIs are retained after CFG simplification has
+            // removed predecessor blocks. Their operand list is then longer than
+            // the current predecessor list, so positional edge resolution is no
+            // longer valid. In that case, accept the PHI only if every unique SSA
+            // definition converges to the exact same this-relative field address.
+            // This is deliberately stricter than choosing one surviving edge:
+            // ambiguous, duplicated or conflicting definitions still reject.
+            if (definition.Operands.Count != definitionBlock.Predecessors.Count + 1)
+            {
+                if (definition.Destination is not LocalVariable phiDestination
+                    || !TryResolveArmV7ThisAddressFromUniqueDefinitions(
+                        phiDestination, definitions, declaringType,
+                        out var phiReceiver, out var phiOffset)
+                    || phiReceiver == null)
+                    return false;
+
+                receiver = phiReceiver;
+                offset = phiOffset;
+                return true;
+            }
 
             LocalVariable? mergedReceiver = null;
             long? mergedOffset = null;
