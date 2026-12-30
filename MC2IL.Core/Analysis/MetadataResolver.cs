@@ -5811,7 +5811,9 @@ public static class MetadataResolver
         var changed = false;
         var traceVTable = method.FullName == "COW.COWGameEntry::RefreshConfigData"
             || method.FullName == "GCommon.GameEngine::LoadAndRun"
-            || method.FullName == "GCommon.GameEngine+<LoadGameProcess>c__Iterator3::MoveNext";
+            || method.FullName == "GCommon.GameEngine+<LoadGameProcess>c__Iterator3::MoveNext"
+            || method.FullName == "GCommon.UIBaseController::Awake"
+            || method.FullName == "GCommon.UIBaseController::UIOpen";
         var traceVTableCount = 0;
         void TraceVTable(string message)
         {
@@ -6023,11 +6025,15 @@ public static class MetadataResolver
                     method.ControlFlowGraph!, klassRead, call, classReceiver, definitions);
             var dominatedNonNullVerified = classReceiver != null
                 && IsVerifiedArmV7DominatedNonNullDispatchRead(klassRead, call, classReceiver);
+            var allPredecessorsGuarded = classReceiver != null
+                && IsVerifiedArmV7NonNullGuardCoverage(
+                    method.ControlFlowGraph!, klassRead, call, classReceiver, definitions);
             var checkedReceiver = splitBlockVerified || dominatedNonNullVerified
+                || allPredecessorsGuarded
                 || classReceiver != null && HasDirectNonNullEdge(block, classReceiver);
             TraceVTable($"COLLECT_NONNULL classReadBlock={homeBlocks[klassRead].ID}; callBlock={block.ID}; "
                 + $"receiver={classReceiver}; split={splitBlockVerified}; dominated={dominatedNonNullVerified}; "
-                + $"checked={checkedReceiver}");
+                + $"allPredecessorsGuarded={allPredecessorsGuarded}; checked={checkedReceiver}");
 
             if (first < 0 || first >= last)
             {
@@ -6438,6 +6444,102 @@ public static class MetadataResolver
         // This supports intervening branches/joins while rejecting paths that can
         // bypass the class-header read and reach the call with a different local value.
         return new DominatorInfo(cfg).Dominates(classBlock, callBlock);
+    }
+
+    internal static bool IsVerifiedArmV7NonNullGuardCoverage(
+        ISILControlFlowGraph cfg,
+        Instruction classRead,
+        Instruction call,
+        LocalVariable receiver,
+        IReadOnlyDictionary<LocalVariable, Instruction> definitions)
+    {
+        if (classRead is not
+                { OpCode: OpCode.Move, Operands: [LocalVariable, MemoryOperand
+                    { Base: LocalVariable classReceiver, Index: null, Scale: 0, Addend: 0 }] }
+            || !ReferenceEquals(classReceiver, receiver))
+            return false;
+
+        Block? classBlock = null;
+        Block? callBlock = null;
+        foreach (var block in cfg.Blocks)
+        {
+            if (block.Instructions.Contains(classRead))
+                classBlock = block;
+            if (block.Instructions.Contains(call))
+                callBlock = block;
+        }
+
+        if (classBlock == null || callBlock == null)
+            return false;
+
+        var classIndex = classBlock.Instructions.IndexOf(classRead);
+        var callIndex = callBlock.Instructions.IndexOf(call);
+        if (classIndex < 0 || callIndex < 0
+            || classBlock == callBlock && classIndex >= callIndex)
+            return false;
+
+        var dominators = new DominatorInfo(cfg);
+        if (classBlock != callBlock && !dominators.Dominates(classBlock, callBlock))
+            return false;
+
+        var stableReceiver = receiver;
+        var copyVisited = new HashSet<LocalVariable>();
+        while (copyVisited.Add(stableReceiver)
+            && definitions.TryGetValue(stableReceiver, out var copy)
+            && copy is { OpCode: OpCode.Move, Operands: [_, LocalVariable source] })
+            stableReceiver = source;
+
+        // Must-analysis over incoming CFG edges. A block is covered only when
+        // every path from the method entry to it crosses a branch edge that
+        // explicitly proves this same receiver non-null. A guard on just one
+        // predecessor is not enough for a merge with additional incoming paths.
+        var covered = cfg.Blocks.ToDictionary(block => block, _ => true);
+        covered[cfg.EntryBlock] = false;
+        bool changed;
+        do
+        {
+            changed = false;
+            foreach (var block in cfg.Blocks)
+            {
+                if (ReferenceEquals(block, cfg.EntryBlock))
+                    continue;
+
+                var incomingCovered = block.Predecessors.Count > 0
+                    && block.Predecessors.All(predecessor =>
+                        IsVerifiedNonNullGuardEdge(predecessor, block, receiver, definitions)
+                        || !ReferenceEquals(stableReceiver, receiver)
+                            && IsVerifiedNonNullGuardEdge(predecessor, block, stableReceiver, definitions)
+                        || covered[predecessor]);
+
+                if (covered[block] == incomingCovered)
+                    continue;
+
+                covered[block] = incomingCovered;
+                changed = true;
+            }
+        } while (changed);
+
+        return covered[classBlock];
+    }
+
+    private static bool IsVerifiedNonNullGuardEdge(
+        Block predecessor,
+        Block successor,
+        LocalVariable receiver,
+        IReadOnlyDictionary<LocalVariable, Instruction> definitions)
+    {
+        if (predecessor.Successors.Count != 2
+            || predecessor.Instructions.LastOrDefault() is not
+                { OpCode: OpCode.ConditionalJump, Operands: [Block taken, LocalVariable predicate] }
+            || !definitions.TryGetValue(predicate, out var comparison)
+            || !predecessor.Successors.Contains(successor))
+            return false;
+
+        return IsNonNullGuardEdge(
+            comparison,
+            receiver,
+            predicateTrueEdge: ReferenceEquals(taken, successor),
+            definitions);
     }
 
     internal static bool IsNonNullGuardEdge(
