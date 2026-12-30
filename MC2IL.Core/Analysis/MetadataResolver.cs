@@ -3688,16 +3688,125 @@ public static class MetadataResolver
         out LocalVariable receiver,
         out long offset)
     {
-        // Stack-slot normalization can leave the same native address Add/Move
-        // definition on both a loop entry and latch. Reuse the strict existing
-        // consensus map: structurally identical definitions remain usable, while
-        // differing sources/offsets and all unrelated multi-def locals are removed.
+        // Stack-slot normalization can leave a stale loop-back Phi whose self
+        // reference is carried only through Move/Phi aliases. Treat that pure
+        // cycle as neutral, but require every concrete incoming path to agree on
+        // the same this-relative receiver and offset. A cycle containing Add is
+        // never neutral, because the address could change on each loop iteration.
         var uniqueDefinitions = BuildUniqueFieldAccessDefinitionMap(
             definitions.Values.SelectMany(definitionsForLocal => definitionsForLocal).ToArray());
+        var visiting = new HashSet<LocalVariable>();
 
-        return TryResolveArmV7ThisAddress(
-            address, uniqueDefinitions, declaringType,
-            new HashSet<LocalVariable>(), 0, out receiver, out offset);
+        if (!TryResolve(address, 0, allowMovePhiLoop: false,
+                out var resolvedReceiver, out var resolvedOffset)
+            || resolvedReceiver == null)
+        {
+            receiver = null!;
+            offset = 0;
+            return false;
+        }
+
+        receiver = resolvedReceiver;
+        offset = resolvedOffset;
+        return true;
+
+        bool TryResolve(
+            LocalVariable current,
+            int depth,
+            bool allowMovePhiLoop,
+            out LocalVariable? resolvedReceiver,
+            out long resolvedOffset)
+        {
+            resolvedReceiver = null;
+            resolvedOffset = 0;
+            if (depth >= 32)
+                return false;
+
+            if (!visiting.Add(current))
+                return allowMovePhiLoop;
+
+            try
+            {
+                if (current.IsThis
+                    && ReferenceEquals(current.Type, declaringType)
+                    && IlGenerator.IsManagedReference(current.Type))
+                {
+                    resolvedReceiver = current;
+                    return true;
+                }
+
+                if (!uniqueDefinitions.TryGetValue(current, out var localDefinitions)
+                    || localDefinitions.Length != 1)
+                    return false;
+
+                var definition = localDefinitions[0];
+                if (definition is { OpCode: OpCode.Move, Operands: [_, LocalVariable source] })
+                    return TryResolve(source, depth + 1, allowMovePhiLoop: true,
+                        out resolvedReceiver, out resolvedOffset);
+
+                if (definition is { OpCode: OpCode.Phi, Operands.Count: > 1 })
+                {
+                    LocalVariable? commonReceiver = null;
+                    long? commonOffset = null;
+                    for (var i = 1; i < definition.Operands.Count; i++)
+                    {
+                        if (definition.Operands[i] is not LocalVariable incoming
+                            || !TryResolve(incoming, depth + 1, allowMovePhiLoop: true,
+                                out var incomingReceiver, out var incomingOffset))
+                            return false;
+
+                        // A repeated Move/Phi alias may be the loop-carried value
+                        // itself. It is neutral only when other concrete inputs
+                        // establish a unique address; unknown inputs are rejected.
+                        if (incomingReceiver == null)
+                            continue;
+
+                        if (commonReceiver != null
+                            && (!ReferenceEquals(commonReceiver, incomingReceiver)
+                                || commonOffset != incomingOffset))
+                            return false;
+
+                        commonReceiver ??= incomingReceiver;
+                        commonOffset ??= incomingOffset;
+                    }
+
+                    if (commonReceiver == null || commonOffset == null)
+                        return true;
+
+                    resolvedReceiver = commonReceiver;
+                    resolvedOffset = commonOffset.Value;
+                    return true;
+                }
+
+                if (definition is not
+                        {
+                            OpCode: OpCode.Add,
+                            OperandWidth: 32,
+                            Operands: [_, LocalVariable baseAddress, var immediateOperand]
+                        }
+                    || !TryResolve(baseAddress, depth + 1, allowMovePhiLoop: false,
+                        out var baseReceiver, out var parentOffset)
+                    || baseReceiver == null
+                    || !TryResolveArmV7ImmediateOperand(immediateOperand, uniqueDefinitions, out var addend))
+                    return false;
+
+                var totalOffset = checked(parentOffset + addend);
+                if (totalOffset is < 0 or > int.MaxValue)
+                    return false;
+
+                resolvedReceiver = baseReceiver;
+                resolvedOffset = totalOffset;
+                return true;
+            }
+            catch (OverflowException)
+            {
+                return false;
+            }
+            finally
+            {
+                visiting.Remove(current);
+            }
+        }
     }
 
     private static void TracePreloadIteratorAddressFailure(
