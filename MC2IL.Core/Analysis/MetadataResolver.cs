@@ -3784,7 +3784,7 @@ public static class MetadataResolver
                     || !TryResolve(baseAddress, depth + 1, allowMovePhiLoop: false,
                         out var baseReceiver, out var parentOffset)
                     || baseReceiver == null
-                    || !TryResolveArmV7ImmediateOperand(immediateOperand, uniqueDefinitions, out var addend))
+                    || !TryResolveArmV7ImmediateOperand(immediateOperand, definitions, out var addend))
                     return false;
 
                 var totalOffset = checked(parentOffset + addend);
