@@ -4660,14 +4660,34 @@ public static class MetadataResolver
         IOperand callTarget,
         MethodAnalysisContext representedMethod)
     {
-        // A MethodInfo in the AAPCS32 hidden slot is not sufficient when the candidate
-        // advertises a different, non-zero native implementation pointer. Generic/shared
-        // candidates with no direct pointer retain the existing MethodInfo path; their
-        // native body cannot be disproved from this metadata alone.
-        if (callTarget is not Immediate || representedMethod.UnderlyingPointer == 0)
+        // First honor the actual native-address index, even when the candidate is
+        // a shared generic instantiation whose MethodPointer is zero. A hidden MethodInfo
+        // found in a candidate-shaped ABI slot is not enough if the ELF index proves that
+        // the call target belongs to a different method family (for example, a stale
+        // ReadKeyValue MethodInfo in r2 next to SingletonModule<T>.get_instance in r0).
+        if (callTarget is not Immediate immediate || immediate.UnsignedValue == 0)
             return true;
 
-        return IsNativeTargetCompatible(app, callTarget, representedMethod);
+        var requested = immediate.UnsignedValue;
+        if (app.Binary.is32Bit)
+            requested &= ~1UL;
+
+        if (app.MethodsByAddress.TryGetValue(requested, out var indexedCandidates)
+            || app.MethodsByAddress.TryGetValue(immediate.UnsignedValue, out indexedCandidates))
+        {
+            return indexedCandidates.Any(candidate =>
+                ReferenceEquals(candidate, representedMethod)
+                || IsSameMethodInstantiation(candidate, representedMethod));
+        }
+
+        var methodPointer = representedMethod.UnderlyingPointer;
+        if (methodPointer == 0)
+            return true; // no indexed body and no direct pointer: retain ABI-slot evidence
+
+        if (app.Binary.is32Bit)
+            methodPointer &= ~1UL;
+
+        return requested == methodPointer;
     }
 
     private static bool IsNativeTargetCompatible(

@@ -160,6 +160,37 @@ public class MethodInfoArgumentSelectionTests
     }
 
     [Test]
+    public void RejectsZeroPointerStaleMethodInfoWhenNativeAddressIsIndexedToOtherGenericFamily()
+    {
+        Assert.That(_context.MethodsByAddress.TryGetValue(0x01D054C8, out var indexed), Is.True);
+        var getter = indexed!
+            .OfType<ConcreteGenericMethodAnalysisContext>()
+            .Single(method => method.DeclaringType?.FullName?.Contains("SingletonModule", StringComparison.Ordinal) == true
+                && method.DeclaringType.FullName.Contains("ConfigDataManager", StringComparison.Ordinal)
+                && method.Name == "get_instance");
+        var stale = _context.Assemblies
+            .SelectMany(assembly => assembly.Types)
+            .SelectMany(type => type.Methods)
+            .First(method => method.UnderlyingPointer == 0);
+
+        Assert.That(getter.UnderlyingPointer, Is.Zero);
+        Assert.That(
+            MetadataResolver.IsMethodInfoCandidateCompatibleWithNativeTarget(
+                _context, new Immediate(0x01D054C8), getter),
+            Is.True);
+        Assert.That(
+            MetadataResolver.IsMethodInfoCandidateCompatibleWithNativeTarget(
+                _context, new Immediate(0x01D054C8), stale),
+            Is.False,
+            "a stale MethodInfo from a different method family must not resolve a known native call target");
+        Assert.That(
+            MetadataResolver.IsMethodInfoCandidateCompatibleWithNativeTarget(
+                _context, new Immediate(0x00777770), stale),
+            Is.True,
+            "unindexed shared generic bodies may still use the ABI-proven hidden MethodInfo slot");
+    }
+
+    [Test]
     public void RejectsMethodInfoWhenItsReturnTypeConflictsWithCallDestination()
     {
         var booleanMethod = _assembly.Types
