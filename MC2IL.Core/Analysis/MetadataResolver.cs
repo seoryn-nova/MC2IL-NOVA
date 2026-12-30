@@ -1325,7 +1325,7 @@ public static class MetadataResolver
                                         $"PENDING_TYPE_PHI_EDGE phiLocal={current.Name}; slot={predecessorIndex}; "
                                         + $"pred=B{predecessor.ID}; succ=[{string.Join(",", predecessor.Successors.Select(p => p.ID))}]; "
                                         + $"terminator={predecessor.Instructions.LastOrDefault()}; incoming={incoming}; "
-                                        + $"recent=[{string.Join(" || ", predecessor.Instructions.TakeLast(5).Select(x => x.ToString()))}]");
+                                        + $"recent=[{string.Join(" || ", predecessor.Instructions.Skip(Math.Max(0, predecessor.Instructions.Count - 5)).Select(x => x.ToString()))}]");
                                     if (incoming is LocalVariable incomingLocal)
                                         TracePendingPhiEdges(incomingLocal, depth + 1);
                                 }
