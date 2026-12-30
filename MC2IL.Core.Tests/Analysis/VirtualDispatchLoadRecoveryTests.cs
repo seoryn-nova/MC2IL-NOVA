@@ -264,6 +264,39 @@ public class VirtualDispatchLoadRecoveryTests
     }
 
     [Test]
+    public void RecognizesNullGuardOnCopiedAndUniformPhiReceiverAliases()
+    {
+        var receiver = Local("receiver");
+        var copied = Local("copied");
+        var uniformPhi = Local("uniformPhi");
+        var foreign = Local("foreign");
+        var mixedPhi = Local("mixedPhi");
+        var condition = Local("condition");
+        var negativeCondition = Local("negativeCondition");
+        var copy = new Instruction(1, OpCode.Move, copied, receiver);
+        var phi = new Instruction(2, OpCode.Phi, uniformPhi, receiver, copied);
+        var mixed = new Instruction(3, OpCode.Phi, mixedPhi, receiver, foreign);
+        var comparison = new Instruction(4, OpCode.CheckNotEqual, condition, uniformPhi, Imm(0));
+        var negativeComparison = new Instruction(5, OpCode.CheckNotEqual, negativeCondition, mixedPhi, Imm(0));
+        var definitions = new Dictionary<LocalVariable, Instruction>
+        {
+            [copied] = copy,
+            [uniformPhi] = phi,
+            [mixedPhi] = mixed,
+            [condition] = comparison,
+            [negativeCondition] = negativeComparison
+        };
+
+        Assert.That(MetadataResolver.IsSameManagedReference(copied, receiver, definitions), Is.True);
+        Assert.That(MetadataResolver.IsSameManagedReference(uniformPhi, receiver, definitions), Is.True);
+        Assert.That(MetadataResolver.IsSameManagedReference(mixedPhi, receiver, definitions), Is.False);
+        Assert.That(MetadataResolver.IsNonNullGuardEdge(
+            comparison, receiver, predicateTrueEdge: true, definitions), Is.True);
+        Assert.That(MetadataResolver.IsNonNullGuardEdge(
+            negativeComparison, receiver, predicateTrueEdge: true, definitions), Is.False);
+    }
+
+    [Test]
     public void RecognizesOnlyPointerSizedReadsFromVirtualInvokeDataPairs()
     {
         var klass = Local("klass");
