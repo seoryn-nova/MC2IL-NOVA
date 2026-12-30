@@ -456,6 +456,15 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         LocalVariables.ResolveTypesAndFields(this);
         TraceFfnovaCallTargets("LOCAL_TYPES_FIELDS");
 
+        // Resolve the stripped FF 1.62.2 Class::Init helper after class-pointer
+        // locals have received their RuntimeClassTypeAnalysisContext. Resolving it
+        // earlier can lose this exact type evidence and leaves stale ABI spill args.
+        if (MetadataResolver.ResolveVerifiedArmV7ClassInitCalls(this))
+        {
+            TraceFfnovaCallTargets("LATE_CLASS_INIT_RECOVERY");
+            DeadCodeEliminator.Run(this);
+        }
+
         // Some ARMv7 null-check helpers are only provable after receiver type propagation.
         // Retry the exact single-predecessor null-edge proof now that reference types are known.
         MetadataResolver.ResolveProvenNullReceiverThrows(this);

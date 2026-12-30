@@ -2070,23 +2070,6 @@ public static class MetadataResolver
 
             var keyFunctionAddresses = method.AppContext.GetOrCreateKeyFunctionAddresses();
 
-            // Unity 2018.4 / FF 1.62.2 ships the local, non-exported Class::Init helper.
-            // Match the exact pinned-binary fingerprint before rewriting its raw register
-            // spill list; the generic key-function map cannot discover this helper when
-            // il2cpp_runtime_class_init itself is stripped.
-            if (MetadataInitGuardRemover.IsVerifiedArmV7ClassInitHelperTarget(
-                    method.AppContext, target))
-            {
-                if (!TryRewriteArmV7ClassInitCall(callInstruction, method.AppContext))
-                {
-                    method.AddWarning(
-                        $"ARMV7_CLASS_INIT_MANAGED_REWRITE_UNAVAILABLE Method={method.FullName} "
-                        + $"Target=0x{target:X8}; Call={callInstruction}; "
-                        + "expected System.Runtime.CompilerServices.RuntimeHelpers.RunClassConstructor(RuntimeTypeHandle)");
-                }
-                continue;
-            }
-
             if (method.FullName == "COW.RoomCreateRuleDataManager::GetCSShopWeaponList" && target == 0x78F71C)
             {
                 try
@@ -2247,6 +2230,41 @@ public static class MetadataResolver
         if (throwTopologyChanged)
             cfg.RemoveUnreachableBlocks();
         cfg.MergeCallBlocks();
+    }
+
+    internal static bool ResolveVerifiedArmV7ClassInitCalls(MethodAnalysisContext method)
+    {
+        if (!method.AppContext.Binary.is32Bit || method.AppContext.MetadataVersion != 24.1f
+            || method.ControlFlowGraph == null)
+            return false;
+
+        var changed = false;
+        foreach (var instruction in method.ControlFlowGraph.Instructions)
+        {
+            if (instruction.OpCode is not (OpCode.Call or OpCode.CallVoid)
+                || instruction.Operands.Count == 0
+                || instruction.Operands[0] is not Immediate target
+                || !MetadataInitGuardRemover.IsVerifiedArmV7ClassInitHelperTarget(
+                    method.AppContext, target.UnsignedValue))
+                continue;
+
+            if (TryRewriteArmV7ClassInitCall(instruction, method.AppContext))
+            {
+                changed = true;
+                continue;
+            }
+
+            var firstArgument = instruction.OpCode == OpCode.CallVoid ? 1 : 2;
+            var argumentType = instruction.Operands.Count > firstArgument
+                ? (instruction.Operands[firstArgument] as LocalVariable)?.Type?.FullName ?? "<unresolved>"
+                : "<missing>";
+            method.AddWarning(
+                $"ARMV7_CLASS_INIT_MANAGED_REWRITE_UNAVAILABLE Method={method.FullName} "
+                + $"Target=0x{target.UnsignedValue:X8}; ArgumentType={argumentType}; "
+                + $"Call={instruction}; expected RuntimeHelpers.RunClassConstructor(RuntimeTypeHandle)");
+        }
+
+        return changed;
     }
 
     internal static bool TryRewriteArmV7ClassInitCall(
