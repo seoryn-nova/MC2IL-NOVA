@@ -209,7 +209,7 @@ public class ArmV7ClassInitGuardLiftingTests
     }
 
     [Test]
-    public void RejectsFastPathConvergenceWhenEitherTrampolineHasExtraWorkOrDifferentTarget()
+    public void PreservesExistingFastPathWorkAndRejectsUnsafeFinishedOnlyReads()
     {
         var guard = new Block { ID = 1 };
         var finishedOnly = new Block { ID = 2 };
@@ -228,10 +228,21 @@ public class ArmV7ClassInitGuardLiftingTests
         finishedOnly.Instructions.Add(new Instruction(10, OpCode.Jump, [ready]));
         fastPath.Instructions.Add(new Instruction(11, OpCode.Jump, [ready]));
 
+        // A call already present in the original fast path is preserved: the
+        // rewritten outer guard still enters this block, so it must not be
+        // rejected merely because the block does work before its final jump.
         fastPath.Instructions.Insert(0, new Instruction(12, OpCode.CallVoid, []));
-        Assert.That(MetadataInitGuardRemover.IsVerifiedArmV7FinishedOnlyContinuation(
+        var alternatePredecessor = new Block { ID = 6 };
+        alternatePredecessor.Successors.Add(fastPath);
+        fastPath.Predecessors.Add(alternatePredecessor);
+        var accepted = MetadataInitGuardRemover.IsVerifiedArmV7FinishedOnlyContinuation(
             guard, finishedOnly, fastPath, classPointer, classPointer, definitions,
-            cctorFinishedOffset: 0x70, out _, out _), Is.False);
+            cctorFinishedOffset: 0x70, out var excisionMerge, out var continuation);
+        Assert.That(accepted, Is.True);
+        Assert.That(excisionMerge, Is.SameAs(ready));
+        Assert.That(continuation, Is.SameAs(fastPath));
+        fastPath.Predecessors.Remove(alternatePredecessor);
+        alternatePredecessor.Successors.Clear();
         fastPath.Instructions.RemoveAt(0);
 
         // A read from an unrelated Il2CppClass must not be treated as the
