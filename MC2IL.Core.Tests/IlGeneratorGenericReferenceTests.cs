@@ -1,5 +1,7 @@
 using System.Reflection;
+using LibMC2IL.BinaryStructures;
 using LibMC2IL.Metadata;
+using MC2IL.Core.Analysis;
 using MC2IL.Core.Model.Contexts;
 using NUnit.Framework;
 
