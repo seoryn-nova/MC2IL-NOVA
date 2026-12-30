@@ -1231,7 +1231,7 @@ public static class MetadataResolver
                     && method.Parameters.Count == 4
                     && method.Parameters[0].ParameterType.FullName == "System.Type"
                     && IsArmV7ManagedObjectHeaderRead(instruction, method.AppContext.Binary.PointerSizeBytes)
-                    && instruction.Operands[1] is LocalVariable classPointer
+                    && instruction.Destination is LocalVariable classPointer
                     && local.Type is { FullName: "System.Type" } staticReceiverType
                     && method.DeclaringType is { } callerType)
                 {
