@@ -3049,8 +3049,15 @@ public static class MetadataResolver
             long? mergedOffset = null;
             foreach (var definition in reachingDefinitions)
             {
-                if (!instructionLocations.TryGetValue(definition, out var definitionLocation)
-                    || !TryResolveArmV7ThisAddressDefinitionAtUse(
+                if (!instructionLocations.TryGetValue(definition, out var definitionLocation))
+                {
+                    TracePreloadIteratorAddressFailure(
+                        declaringType, current, useBlock, beforeIndex,
+                        $"definition-has-no-block:{definition}", definitions);
+                    return false;
+                }
+
+                if (!TryResolveArmV7ThisAddressDefinitionAtUse(
                         definition, definitionLocation.Block, definitionLocation.Index,
                         instructionLocations, definitions, declaringType, visiting, depth + 1,
                         out var candidateReceiver, out var candidateOffset))
@@ -3062,19 +3069,35 @@ public static class MetadataResolver
                 }
 
                 if (candidateReceiver == null)
+                {
+                    TracePreloadIteratorAddressFailure(
+                        declaringType, current, useBlock, beforeIndex,
+                        $"neutral-loop-definition:{definition}", definitions);
                     continue;
+                }
 
                 if (mergedReceiver != null
                     && (!ReferenceEquals(mergedReceiver, candidateReceiver)
                         || mergedOffset != candidateOffset))
+                {
+                    TracePreloadIteratorAddressFailure(
+                        declaringType, current, useBlock, beforeIndex,
+                        $"conflicting-receiver-or-offset:{definition};candidate={candidateReceiver.Name}+0x{candidateOffset:X};"
+                        + $"merged={mergedReceiver.Name}+0x{mergedOffset:X}", definitions);
                     return false;
+                }
 
                 mergedReceiver ??= candidateReceiver;
                 mergedOffset ??= candidateOffset;
             }
 
             if (mergedReceiver == null || mergedOffset == null)
+            {
+                TracePreloadIteratorAddressFailure(
+                    declaringType, current, useBlock, beforeIndex,
+                    $"no-concrete-reaching-address;reaching={string.Join(" || ", reachingDefinitions)}", definitions);
                 return false;
+            }
 
             receiver = mergedReceiver;
             offset = mergedOffset.Value;
