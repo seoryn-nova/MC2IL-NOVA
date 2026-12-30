@@ -6648,6 +6648,120 @@ public static class MetadataResolver
             definitions);
     }
 
+    internal static bool IsSameManagedReference(
+        LocalVariable first,
+        LocalVariable second,
+        IReadOnlyDictionary<LocalVariable, Instruction> definitions)
+    {
+        return AreEquivalent(first, second, new HashSet<LocalVariable>(), new HashSet<LocalVariable>());
+
+        bool AreEquivalent(
+            LocalVariable candidate,
+            LocalVariable expected,
+            HashSet<LocalVariable> candidatePath,
+            HashSet<LocalVariable> expectedPath)
+        {
+            if (ReferenceEquals(candidate, expected))
+                return true;
+
+            if (candidatePath.Add(candidate))
+            {
+                try
+                {
+                    if (definitions.TryGetValue(candidate, out var candidateDefinition))
+                    {
+                        if (candidateDefinition is { OpCode: OpCode.Move, Operands: [_, LocalVariable source] })
+                            return AreEquivalent(source, expected, candidatePath, expectedPath);
+
+                        if (candidateDefinition is { OpCode: OpCode.Phi, Operands.Count: > 1 })
+                        {
+                            var incoming = candidateDefinition.Operands.Skip(1).OfType<LocalVariable>().ToArray();
+                            if (incoming.Length == candidateDefinition.Operands.Count - 1 && incoming.Length > 0)
+                                return incoming.All(source =>
+                                    AreEquivalent(source, expected, candidatePath, expectedPath));
+                        }
+                    }
+                }
+                finally
+                {
+                    candidatePath.Remove(candidate);
+                }
+            }
+
+            if (expectedPath.Add(expected))
+            {
+                try
+                {
+                    if (definitions.TryGetValue(expected, out var expectedDefinition))
+                    {
+                        if (expectedDefinition is { OpCode: OpCode.Move, Operands: [_, LocalVariable source] })
+                            return AreEquivalent(candidate, source, candidatePath, expectedPath);
+
+                        if (expectedDefinition is { OpCode: OpCode.Phi, Operands.Count: > 1 })
+                        {
+                            var incoming = expectedDefinition.Operands.Skip(1).OfType<LocalVariable>().ToArray();
+                            if (incoming.Length == expectedDefinition.Operands.Count - 1 && incoming.Length > 0)
+                                return incoming.All(source =>
+                                    AreEquivalent(candidate, source, candidatePath, expectedPath));
+                        }
+                    }
+                }
+                finally
+                {
+                    expectedPath.Remove(expected);
+                }
+            }
+
+            return false;
+        }
+    }
+
+    private static bool IsAliasedReferenceNullGuard(
+        Instruction predicateDefinition,
+        LocalVariable receiver,
+        bool predicateTrueEdge,
+        IReadOnlyDictionary<LocalVariable, Instruction> definitions)
+    {
+        if (predicateDefinition is
+            {
+                OpCode: OpCode.CheckEqual or OpCode.CheckNotEqual,
+                Operands: [_, var lhs, var rhs]
+            })
+        {
+            var guarded = lhs is Immediate { Value: 0 } && rhs is LocalVariable rhsLocal
+                && IsSameManagedReference(rhsLocal, receiver, definitions)
+                || rhs is Immediate { Value: 0 } && lhs is LocalVariable lhsLocal
+                && IsSameManagedReference(lhsLocal, receiver, definitions);
+            if (!guarded)
+                return false;
+
+            var trueMeansNonNull = predicateDefinition.OpCode == OpCode.CheckNotEqual;
+            return trueMeansNonNull == predicateTrueEdge;
+        }
+
+        if (predicateDefinition is
+            {
+                OpCode: OpCode.Call,
+                Operands: [MethodAnalysisContext target, LocalVariable result, var firstArgument, var secondArgument]
+            }
+            && ReferenceEquals(result, predicateDefinition.Destination)
+            && target.Name == "op_Inequality"
+            && target.DeclaringType?.FullName == "UnityEngine.Object"
+            && target.IsStatic
+            && target.ReturnType.FullName == "System.Boolean"
+            && target.Parameters.Count == 2)
+        {
+            var exactArguments =
+                firstArgument is LocalVariable first && secondArgument is Immediate { Value: 0 }
+                    && IsSameManagedReference(first, receiver, definitions)
+                || secondArgument is LocalVariable second && firstArgument is Immediate { Value: 0 }
+                    && IsSameManagedReference(second, receiver, definitions);
+            return exactArguments && predicateTrueEdge;
+        }
+
+        return false;
+    }
+
     internal static bool IsNonNullGuardEdge(
         Instruction predicateDefinition,
         LocalVariable receiver,
@@ -6695,7 +6809,8 @@ public static class MetadataResolver
                 }
             }
 
-            return IsNonNullGuardEdge(definition, receiver, trueEdge);
+            return IsNonNullGuardEdge(definition, receiver, trueEdge)
+                || IsAliasedReferenceNullGuard(definition, receiver, trueEdge, definitions);
         }
     }
 
