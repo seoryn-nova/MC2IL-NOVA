@@ -90,6 +90,70 @@ public class IlGeneratorTests
         Assert.That(callerDefinition.CilMethodBody.ComputeMaxStack(), Is.GreaterThanOrEqualTo(2));
     }
 
+    [TestCase("System.Int64", 0, false)]
+    [TestCase("System.Int64", 4, true)]
+    [TestCase("System.UInt64", 0, false)]
+    [TestCase("System.UInt64", 4, true)]
+    public void ArmV7UnpackParameterWordUsesTyped64BitLaneExtraction(
+        string sourceTypeName, int byteOffset, bool expectsHighWordShift)
+    {
+        var appContext = MC2ILApi.CurrentAppContext!;
+        var sourceType = appContext.AllTypes.Single(type => type.FullName == sourceTypeName);
+        var int32Type = appContext.SystemTypes.SystemInt32Type;
+        var systemObject = appContext.SystemTypes.SystemObjectType;
+        var systemVoid = appContext.SystemTypes.SystemVoidType;
+
+        var callerContext = new InjectedMethodAnalysisContext(
+            systemObject, "UnpackArmV7PairWord", int32Type,
+            ReflectionMethodAttributes.Public | ReflectionMethodAttributes.Static,
+            [sourceType]);
+        var source = new LocalVariable("source", new Register(null, "source"), sourceType);
+        var result = new LocalVariable("result", new Register(null, "result"), int32Type);
+        callerContext.ControlFlowGraph = new ISILControlFlowGraph([
+            new Instruction(0, OpCode.UnpackParameterWord, result, source, new Immediate(byteOffset)),
+            new Instruction(1, OpCode.Return, result)
+        ]);
+        callerContext.Locals = [source, result];
+        callerContext.ParameterLocals = [source];
+        callerContext.AnalysisWarnings = [];
+
+        var module = new ModuleDefinition("ArmV7UnpackPair.dll",
+            new AssemblyReference("mscorlib", new Version(4, 0, 0, 0)));
+        var sourceTypeDefinition = new TypeDefinition(
+            "System", sourceTypeName.Substring("System.".Length),
+            TypeAttributes.Public | TypeAttributes.Sealed);
+        var int32Definition = new TypeDefinition(
+            "System", "Int32", TypeAttributes.Public | TypeAttributes.Sealed);
+        var ownerDefinition = new TypeDefinition(
+            "Tests", "ArmV7UnpackPair", TypeAttributes.Public | TypeAttributes.Class);
+        module.TopLevelTypes.Add(sourceTypeDefinition);
+        module.TopLevelTypes.Add(int32Definition);
+        module.TopLevelTypes.Add(ownerDefinition);
+        sourceType.PutExtraData("AsmResolverType", sourceTypeDefinition);
+        int32Type.PutExtraData("AsmResolverType", int32Definition);
+        systemObject.PutExtraData("AsmResolverType", ownerDefinition);
+
+        var callerDefinition = new MethodDefinition(
+            "UnpackArmV7PairWord", MethodAttributes.Public | MethodAttributes.Static,
+            MethodSignature.CreateStatic(
+                module.CorLibTypeFactory.Int32,
+                [sourceTypeDefinition.ToTypeSignature()]));
+        ownerDefinition.Methods.Add(callerDefinition);
+
+        IlGenerator.GenerateIl(callerContext, callerDefinition);
+
+        var il = callerDefinition.CilMethodBody!.Instructions;
+        Assert.That(il.Any(instruction => instruction.OpCode == CilOpCodes.Ldind_I4), Is.False,
+            "a scalar 64-bit lane must not be read through a pointer to the managed local");
+        Assert.That(il.Any(instruction => instruction.OpCode == CilOpCodes.Conv_I4), Is.True);
+        Assert.That(il.Any(instruction => instruction.OpCode == CilOpCodes.Shr_Un),
+            Is.EqualTo(expectsHighWordShift));
+        Assert.That(il.Any(instruction => instruction.OpCode == CilOpCodes.Ldarga
+            || instruction.OpCode == CilOpCodes.Ldarga_S), Is.False,
+            "scalar lane extraction should use the parameter value, not its address");
+        Assert.That(callerDefinition.CilMethodBody.ComputeMaxStack(), Is.GreaterThanOrEqualTo(1));
+    }
+
     [Test]
     public void GenericInstanceNewobjFindsAndClosesParameterlessConstructor()
     {
