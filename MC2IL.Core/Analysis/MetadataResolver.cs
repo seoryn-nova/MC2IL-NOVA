@@ -6137,9 +6137,24 @@ public static class MetadataResolver
                 return false;
             }
 
+            var traceClassInitTrailingArgument = traceVTable
+                && method.FullName == "GCommon.GameEngine+<LoadGameProcess>c__Iterator3::MoveNext"
+                && candidate is { OpCode: OpCode.Move, Operands: [LocalVariable, MemoryOperand { Addend: 0x1A4 }] };
+            if (traceClassInitTrailingArgument)
+            {
+                var helperCandidates = instructions
+                    .Where(consumer => consumer.IsCall
+                        && consumer.Operands.FirstOrDefault() is Immediate { UnsignedValue: 0x00775150 })
+                    .Select(consumer => $"call={consumer}; trailingOperandMatch={consumer.Operands.OfType<LocalVariable>().Any(local => IsUnusedVerifiedArmV7ClassInitHelperTrailingArgument(consumer, local))}")
+                    .Take(8);
+                TraceVTable($"CLASS_INIT_TRAILING_PROOF fingerprintVerified={verifiedArmV7ClassInitHelper}; "
+                    + $"helperCalls=[{string.Join(" || ", helperCandidates)}]");
+            }
+
             var onlyCopies = HasOnlyRemovableMoveConsumers(
                 instructions, candidate, value,
-                allowVerifiedArmV7ClassInitHelperTrailingArguments: verifiedArmV7ClassInitHelper);
+                allowVerifiedArmV7ClassInitHelperTrailingArguments: verifiedArmV7ClassInitHelper,
+                trace: traceClassInitTrailingArgument ? message => TraceVTable(message) : null);
             if (traceVTable
                 && method.FullName == "GCommon.GameEngine+<LoadGameProcess>c__Iterator3::MoveNext"
                 && candidate is { OpCode: OpCode.Move, Operands: [LocalVariable, MemoryOperand checkedRead] }
@@ -6503,7 +6518,8 @@ public static class MetadataResolver
         IReadOnlyList<Instruction> instructions,
         Instruction sourceInstruction,
         LocalVariable sourceLocal,
-        bool allowVerifiedArmV7ClassInitHelperTrailingArguments = false)
+        bool allowVerifiedArmV7ClassInitHelperTrailingArguments = false,
+        Action<string>? trace = null)
     {
         return AreAllConsumersRemovableCopies(sourceLocal, new HashSet<LocalVariable>());
 
@@ -6516,10 +6532,19 @@ public static class MetadataResolver
             {
                 foreach (var consumer in instructions)
                 {
-                    if (consumer == sourceInstruction
-                        || allowVerifiedArmV7ClassInitHelperTrailingArguments
-                            && IsUnusedVerifiedArmV7ClassInitHelperTrailingArgument(consumer, local)
-                        || !DeadCodeEliminator.UsedLocals(consumer).Any(used => ReferenceEquals(used, local)))
+                    if (consumer == sourceInstruction)
+                        continue;
+
+                    var unusedClassInitTrailingArgument =
+                        allowVerifiedArmV7ClassInitHelperTrailingArguments
+                        && IsUnusedVerifiedArmV7ClassInitHelperTrailingArgument(consumer, local);
+                    if (unusedClassInitTrailingArgument)
+                    {
+                        trace?.Invoke($"CONSUMER_IGNORED_VERIFIED_CLASS_INIT_TRAILING local={local}; consumer={consumer}");
+                        continue;
+                    }
+
+                    if (!DeadCodeEliminator.UsedLocals(consumer).Any(used => ReferenceEquals(used, local)))
                         continue;
 
                     if (consumer is
@@ -6529,8 +6554,12 @@ public static class MetadataResolver
                         }
                         && ReferenceEquals(source, local))
                     {
+                        trace?.Invoke($"CONSUMER_COPY local={local}; destination={destination}; instruction={consumer}");
                         if (!AreAllConsumersRemovableCopies(destination, visiting))
+                        {
+                            trace?.Invoke($"CONSUMER_COPY_CHAIN_LIVE local={local}; destination={destination}");
                             return false;
+                        }
                         continue;
                     }
 
@@ -6541,18 +6570,24 @@ public static class MetadataResolver
                         }
                         && consumer.Operands.Skip(1).Any(input => ReferenceEquals(input, local)))
                     {
+                        trace?.Invoke($"CONSUMER_PHI local={local}; destination={phiDestination}; instruction={consumer}");
                         // A Phi is a pure merge. If its destination flows only
                         // through removable Move/Phi copies, this particular input
                         // lane is dead too. Any observable consumer is rejected by
                         // the recursive scan of the destination.
                         if (!AreAllConsumersRemovableCopies(phiDestination, visiting))
+                        {
+                            trace?.Invoke($"CONSUMER_PHI_CHAIN_LIVE local={local}; destination={phiDestination}");
                             return false;
+                        }
                         continue;
                     }
 
+                    trace?.Invoke($"CONSUMER_OBSERVABLE local={local}; consumer={consumer}");
                     return false;
                 }
 
+                trace?.Invoke($"CONSUMER_CHAIN_DEAD local={local}");
                 return true;
             }
             finally
