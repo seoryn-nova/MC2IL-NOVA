@@ -2093,20 +2093,20 @@ public static class MetadataResolver
 
             if (keyFunctionAddresses.IsKeyFunctionAddress(target))
             {
-                HandleKeyFunction(method.AppContext, callInstruction, target, keyFunctionAddresses);
-
-                // ARMv7 class-init thunks can also be registered in the generic key-function
-                // map. Handle them here as well: this branch runs before the fallback
-                // IsClassInitThunk branch below, so trimming only in that fallback never
-                // touches the original game's validated 0x775150 calls.
+                // Exported ARMv7 class-init thunks have the same managed semantics as the
+                // fingerprinted local helper, but are recognized through the exact key-function
+                // table rather than the FF 1.62.2 private helper fingerprint.
                 if (keyFunctionAddresses is ArmV7KeyFunctionAddresses mappedArmV7
-                    && mappedArmV7.IsClassInitThunk(target)
-                    && !TrimArmV7ClassInitThunkCall(callInstruction))
+                    && mappedArmV7.IsClassInitThunk(target))
                 {
-                    method.AddWarning(
-                        $"ARMV7_CLASS_INIT_THUNK_ARGUMENT_LAYOUT_UNRESOLVED Method={method.FullName} "
-                        + $"Target=0x{target:X8}; Call={callInstruction}");
+                    if (!TryRewriteArmV7ClassInitCall(callInstruction, method.AppContext))
+                        method.AddWarning(
+                            $"ARMV7_CLASS_INIT_MANAGED_REWRITE_UNAVAILABLE Method={method.FullName} "
+                            + $"Target=0x{target:X8}; Call={callInstruction}");
+                    continue;
                 }
+
+                HandleKeyFunction(method.AppContext, callInstruction, target, keyFunctionAddresses);
 
                 if (target == keyFunctionAddresses.il2cpp_codegen_initialize_runtime_metadata_inline
                     && callInstruction is { OpCode: OpCode.Call, Operands: [_, var initResult, var handle, ..] })
@@ -2123,11 +2123,9 @@ public static class MetadataResolver
             {
                 if (keyFunctionAddresses is ArmV7KeyFunctionAddresses armV7 && armV7.IsClassInitThunk(target))
                 {
-                    HandleKeyFunction(method.AppContext, callInstruction,
-                        armV7.il2cpp_runtime_class_init_actual, keyFunctionAddresses);
-                    if (!TrimArmV7ClassInitThunkCall(callInstruction))
+                    if (!TryRewriteArmV7ClassInitCall(callInstruction, method.AppContext))
                         method.AddWarning(
-                            $"ARMV7_CLASS_INIT_THUNK_ARGUMENT_LAYOUT_UNRESOLVED Method={method.FullName} "
+                            $"ARMV7_CLASS_INIT_MANAGED_REWRITE_UNAVAILABLE Method={method.FullName} "
                             + $"Target=0x{target:X8}; Call={callInstruction}");
                     continue;
                 }
