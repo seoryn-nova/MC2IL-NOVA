@@ -1247,6 +1247,45 @@ public static class MetadataResolver
                     && method.Parameters[0].ParameterType.FullName == "System.Type";
                 var isFfnovaLoadGameProcessMoveNext = method.UnderlyingPointer == 0x01F64B20
                     && method.FullName == "GCommon.GameEngine+<LoadGameProcess>c__Iterator3::MoveNext";
+                // In this same original method, the SceneChange branch materializes
+                // the address of m_PendingGameType with ADD this, #0x18 (ISIL 86)
+                // and loads the managed reference through that address (ISIL 310).
+                // The general reaching-definition resolver loses this path across
+                // the split control-flow arms; fold only this exact address/load pair
+                // back to the metadata-backed instance field.
+                if (isFfnovaLoadAndRunType
+                    && method.AppContext.InstructionSet is ArmV7InstructionSet
+                    && method.AppContext.MetadataVersion == 24.1f
+                    && method.AppContext.Binary.PointerSizeBytes == 4
+                    && instruction.Index == 310
+                    && instruction.MemoryAccessSize == 4
+                    && instruction.OperandWidth == 32
+                    && instruction is { OpCode: OpCode.Move, Operands: [LocalVariable _, MemoryOperand
+                        { Base: LocalVariable pendingTypeAddress, Index: null, Scale: 0, Addend: 0 }] }
+                    && FindUniqueInstanceFieldAtOffset(method.DeclaringType!, 0x18) is
+                        { Name: "m_PendingGameType", IsStatic: false, FieldType.FullName: "System.Type" } pendingTypeValueField
+                    && instructions.Any(candidate => candidate.Index == 86
+                        && candidate is { OpCode: OpCode.Add, Operands: [LocalVariable addressResult,
+                            LocalVariable thisReceiver, Immediate fieldAddressOffset] }
+                        && ReferenceEquals(addressResult, pendingTypeAddress)
+                        && thisReceiver.IsThis
+                        && ReferenceEquals(thisReceiver.Type, method.DeclaringType)
+                        && fieldAddressOffset.Value == 0x18))
+                {
+                    var addressDefinition = instructions.Single(candidate => candidate.Index == 86);
+                    var fieldOwner = (LocalVariable)addressDefinition.Operands[1];
+                    memory.Base = fieldOwner;
+                    memory.Addend = 0x18;
+                    instruction.SetOperand(i, memory);
+                    local = fieldOwner;
+                    if (method.ShouldTraceFfnovaSemantic)
+                        Console.Error.WriteLine(
+                            $"[FFNOVA_LOAD_AND_RUN_PENDING_TYPE_VALUE_FOLD] method={method.FullName}; "
+                            + $"addressIndex=86; loadIndex={instruction.Index}; receiver={fieldOwner.Name}; "
+                            + $"field={pendingTypeValueField.DeclaringType.FullName}::{pendingTypeValueField.Name}@0x{pendingTypeValueField.Offset:X}; "
+                            + $"type={pendingTypeValueField.FieldType.FullName}");
+                }
+
                 // The Free Fire 1.62.2 LoadAndRun(Type) path reads the header of
                 // m_PendingGameType at this exact ARM address. The preceding native
                 // sequence loads r6 from this+0x18 only on the non-null branch;
