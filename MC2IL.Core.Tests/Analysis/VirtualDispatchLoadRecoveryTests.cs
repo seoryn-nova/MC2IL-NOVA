@@ -421,6 +421,68 @@ public class VirtualDispatchLoadRecoveryTests
     }
 
     [Test]
+    public void TreatsVerifiedClassInitHelperTrailingStackWordAsUnused()
+    {
+        var klass = Local("klass");
+        var methodInfo = Local("methodInfo");
+        var stackCopy = new LocalVariable("methodInfoStack", new Register(null, "stack_44"));
+        var merged = Local("methodInfoPhi");
+        var other = Local("other");
+        var result = Local("classInitResult");
+        var classArgument = Local("classArgument");
+        var source = new Instruction(10, OpCode.Move, methodInfo,
+            new MemoryOperand(klass, null, 0x1A4)) { MemoryAccessSize = 4 };
+        var spill = new Instruction(11, OpCode.Move, stackCopy, methodInfo);
+        var phi = new Instruction(12, OpCode.Phi, merged, stackCopy, other);
+        var call = new Instruction(13, OpCode.Call, Imm(0x00775150), result,
+            classArgument, Local("staleR1"), Local("staleR2"), merged);
+
+        Assert.That(MetadataResolver.IsUnusedVerifiedArmV7ClassInitHelperTrailingArgument(
+            call, merged), Is.True);
+        Assert.That(MetadataResolver.HasOnlyRemovableMoveConsumers(
+            [source, spill, phi, call], source, methodInfo,
+            allowVerifiedArmV7ClassInitHelperTrailingArguments: true), Is.True);
+    }
+
+    [Test]
+    public void KeepsClassInitHelperFirstArgumentAndAliasedFirstArgumentLive()
+    {
+        var klass = Local("klass");
+        var classInfo = Local("classInfo");
+        var methodInfo = Local("methodInfo");
+        var result = Local("result");
+        var source = new Instruction(10, OpCode.Move, methodInfo,
+            new MemoryOperand(klass, null, 0x1A4)) { MemoryAccessSize = 4 };
+        var firstArgumentCall = new Instruction(11, OpCode.Call, Imm(0x00775150),
+            result, methodInfo);
+        var aliasedCall = new Instruction(12, OpCode.Call, Imm(0x00775150),
+            Local("result2"), methodInfo, methodInfo);
+
+        Assert.That(MetadataResolver.IsUnusedVerifiedArmV7ClassInitHelperTrailingArgument(
+            firstArgumentCall, methodInfo), Is.False);
+        Assert.That(MetadataResolver.IsUnusedVerifiedArmV7ClassInitHelperTrailingArgument(
+            aliasedCall, methodInfo), Is.False);
+        Assert.That(MetadataResolver.HasOnlyRemovableMoveConsumers(
+            [source, firstArgumentCall], source, methodInfo,
+            allowVerifiedArmV7ClassInitHelperTrailingArguments: true), Is.False);
+    }
+
+    [Test]
+    public void KeepsTrailingClassInitHelperWordWhenFingerprintWasNotVerified()
+    {
+        var klass = Local("klass");
+        var methodInfo = Local("methodInfo");
+        var call = new Instruction(11, OpCode.Call, Imm(0x00775150),
+            Local("result"), Local("classArgument"), methodInfo);
+        var source = new Instruction(10, OpCode.Move, methodInfo,
+            new MemoryOperand(klass, null, 0x1A4)) { MemoryAccessSize = 4 };
+
+        Assert.That(MetadataResolver.HasOnlyRemovableMoveConsumers(
+            [source, call], source, methodInfo,
+            allowVerifiedArmV7ClassInitHelperTrailingArguments: false), Is.False);
+    }
+
+    [Test]
     public void KeepsVTableLoadWhenPhiValueReachesAnObservableCall()
     {
         var klass = Local("klass");
