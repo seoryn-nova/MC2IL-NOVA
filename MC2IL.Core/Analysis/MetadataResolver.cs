@@ -3238,14 +3238,12 @@ public static class MetadataResolver
         out LocalVariable receiver,
         out long offset)
     {
-        var uniqueDefinitions = new Dictionary<LocalVariable, Instruction>();
-        foreach (var pair in definitions)
-        {
-            if (pair.Value.Length != 1)
-                continue;
-
-            uniqueDefinitions.Add(pair.Key, pair.Value[0]);
-        }
+        // Stack-slot normalization can leave the same native address Add/Move
+        // definition on both a loop entry and latch. Reuse the strict existing
+        // consensus map: structurally identical definitions remain usable, while
+        // differing sources/offsets and all unrelated multi-def locals are removed.
+        var uniqueDefinitions = BuildUniqueFieldAccessDefinitionMap(
+            definitions.Values.SelectMany(definitionsForLocal => definitionsForLocal).ToArray());
 
         return TryResolveArmV7ThisAddress(
             address, uniqueDefinitions, declaringType,
