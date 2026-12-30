@@ -166,10 +166,8 @@ public class ArmV7FieldAddressPhiTests
         var loopPredecessor = new Block { ID = graph.Blocks.Count + 1 };
         var alternatePredecessor = new Block { ID = graph.Blocks.Count + 2 };
         var merge = new Block { ID = graph.Blocks.Count + 3 };
-        var orphanLoopDefinition = new Block { ID = graph.Blocks.Count + 4 };
         graph.Blocks.AddRange([
-            firstPredecessor, loopPredecessor, alternatePredecessor,
-            merge, orphanLoopDefinition
+            firstPredecessor, loopPredecessor, alternatePredecessor, merge
         ]);
 
         graph.EntryBlock.Successors.Add(firstPredecessor);
@@ -191,17 +189,16 @@ public class ArmV7FieldAddressPhiTests
         firstPredecessor.Instructions.Add(firstAdd);
         alternatePredecessor.Instructions.Add(alternateAdd);
         merge.Instructions.Add(selectedPhi);
-        merge.Instructions.Add(load);
-        // The native loop emits this exact this+0x34 address again on its latch.
-        // Equivalent repeated Add definitions must remain usable in consensus.
-        orphanLoopDefinition.Instructions.Add(new Instruction(
+        // Model both loop-latch copies in the merged block. The back-edge value
+        // remains present in the Phi, but it is not a definition reaching the
+        // loop predecessor under the simplified CFG edge list.
+        merge.Instructions.Add(new Instruction(
             4, OpCode.Add, firstAddress, receiver, new Immediate(52))
         {
             OperandWidth = 32
         });
-        // This stack-slot Move remains in SSA definitions, but no longer reaches
-        // the simplified CFG loop predecessor that still appears in the Phi.
-        orphanLoopDefinition.Instructions.Add(loopCopy);
+        merge.Instructions.Add(loopCopy);
+        merge.Instructions.Add(load);
 
         method.ControlFlowGraph = graph;
         method.Locals.AddRange([
