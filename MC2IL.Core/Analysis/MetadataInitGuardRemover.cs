@@ -436,19 +436,43 @@ public static class MetadataInitGuardRemover
         LocalVariable classPointer, LocalVariable initializedClass,
         Dictionary<LocalVariable, Instruction> definitions)
     {
-        return ReferenceEquals(
+        if (!ReferenceEquals(
                 FollowCopies(classPointer, definitions),
                 FollowCopies(initializedClass, definitions))
-            && outerGuard.Successors.Count == 2
-            && outerGuard.Successors.Contains(finishedOnlyCheck)
-            && outerGuard.Successors.Contains(merge)
-            && finishedOnlyCheck.Predecessors is [var predecessor]
-            && ReferenceEquals(predecessor, outerGuard)
-            && finishedOnlyCheck.Successors is [var successor]
-            && ReferenceEquals(successor, merge)
-            && finishedOnlyCheck.Instructions.LastOrDefault() is
-                { OpCode: OpCode.Jump, Operands: [Block target] }
-            && ReferenceEquals(target, merge);
+            || outerGuard.Successors.Count != 2
+            || !outerGuard.Successors.Contains(finishedOnlyCheck)
+            || !outerGuard.Successors.Contains(merge)
+            || finishedOnlyCheck.Predecessors is not [var predecessor]
+            || !ReferenceEquals(predecessor, outerGuard))
+            return false;
+
+        // Original Unity 2018.4 layout: the finished-only guard has already been
+        // reduced to a one-way jump, while the has_cctor-clear edge still passes
+        // through a dedicated NOP/JUMP fast-path block. Both blocks must converge
+        // on exactly the same ready target. Keep the direct fast-path block as the
+        // continuation when excising the outer guard; never bypass arbitrary work.
+        if (finishedOnlyCheck.Successors is [var directSuccessor]
+            && ReferenceEquals(directSuccessor, merge)
+            && IsArmV7NopJumpBlock(finishedOnlyCheck, merge))
+            return true;
+
+        return merge.Predecessors is [var fastPathPredecessor]
+            && ReferenceEquals(fastPathPredecessor, outerGuard)
+            && merge.Successors is [var readyTarget]
+            && finishedOnlyCheck.Successors is [var finishedTarget]
+            && ReferenceEquals(finishedTarget, readyTarget)
+            && IsArmV7NopJumpBlock(merge, readyTarget)
+            && IsArmV7NopJumpBlock(finishedOnlyCheck, readyTarget);
+    }
+
+    private static bool IsArmV7NopJumpBlock(Block block, Block target)
+    {
+        var meaningful = block.Instructions
+            .Where(instruction => instruction.OpCode != OpCode.Nop)
+            .ToArray();
+
+        return meaningful is [{ OpCode: OpCode.Jump, Operands: [Block jumpTarget] }]
+            && ReferenceEquals(jumpTarget, target);
     }
 
     internal static HashSet<ulong> FindArmV7ClassInitTargets(
