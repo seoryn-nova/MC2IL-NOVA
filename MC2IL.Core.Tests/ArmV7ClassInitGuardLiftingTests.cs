@@ -183,7 +183,6 @@ public class ArmV7ClassInitGuardLiftingTests
         fastPath.Predecessors.Add(guard);
         fastPath.Successors.Add(ready);
         finishedOnly.Instructions.Add(new Instruction(10, OpCode.Nop, []));
-        finishedOnly.Instructions.Add(new Instruction(11, OpCode.Jump, [ready]));
         fastPath.Instructions.Add(new Instruction(12, OpCode.Nop, []));
         fastPath.Instructions.Add(new Instruction(13, OpCode.Jump, [ready]));
         var finishedFlag = Local("finishedFlag");
@@ -225,8 +224,15 @@ public class ArmV7ClassInitGuardLiftingTests
         finishedOnly.Successors.Add(ready);
         fastPath.Predecessors.Add(guard);
         fastPath.Successors.Add(ready);
-        finishedOnly.Instructions.Add(new Instruction(10, OpCode.Jump, [ready]));
         fastPath.Instructions.Add(new Instruction(11, OpCode.Jump, [ready]));
+        var finishedFlag = Local("finishedFlag");
+        var copiedValue = Local("copiedValue");
+        var compare = Local("compare");
+        finishedOnly.Instructions.Add(new Instruction(10, OpCode.Move, finishedFlag,
+            new MemoryOperand(classPointer, null, 0x70)) { MemoryAccessSize = 4 });
+        finishedOnly.Instructions.Add(new Instruction(11, OpCode.Move, copiedValue, finishedFlag));
+        finishedOnly.Instructions.Add(new Instruction(12, OpCode.CheckNotEqual, compare, copiedValue, new Immediate(0)));
+        finishedOnly.Instructions.Add(new Instruction(13, OpCode.Jump, [ready]));
 
         // A call already present in the original fast path is preserved: the
         // rewritten outer guard still enters this block, so it must not be
@@ -265,6 +271,7 @@ public class ArmV7ClassInitGuardLiftingTests
         finishedOnly.Instructions.RemoveAt(0);
 
         finishedOnly.Successors[0] = differentReady;
+        finishedOnly.Instructions[^1].SetOperand(0, differentReady);
         Assert.That(MetadataInitGuardRemover.IsVerifiedArmV7FinishedOnlyContinuation(
             guard, finishedOnly, fastPath, classPointer, classPointer, definitions,
             cctorFinishedOffset: 0x70, out _, out _), Is.False);
