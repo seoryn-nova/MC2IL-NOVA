@@ -1304,6 +1304,28 @@ public static class MetadataResolver
                                 "SKIP ARMv7 legacy scene-list address fold due to offset overflow");
                         }
                     }
+                    else if (TryResolveArmV7LoadAndRunFieldAddress(
+                                 method, local,
+                                 uniqueFieldAccessDefinitions ??= BuildUniqueFieldAccessDefinitionMap(instructions),
+                                 out var gameEngineReceiver, out var gameEngineOffset))
+                    {
+                        try
+                        {
+                            memory.Base = gameEngineReceiver;
+                            memory.Addend = checked(memory.Addend + gameEngineOffset);
+                            instruction.SetOperand(i, memory);
+                            local = gameEngineReceiver;
+                            if (traceFfnova)
+                                TraceFfnovaFieldResolution(method,
+                                    $"ARMV7_LOAD_AND_RUN_PENDING_TYPE_FOLD receiver={gameEngineReceiver.Name}; "
+                                    + $"offset=0x{gameEngineOffset:X}; memory={memory}");
+                        }
+                        catch (OverflowException)
+                        {
+                            TraceFfnovaFieldResolution(method,
+                                "SKIP ARMv7 LoadAndRun pending-type address fold due to offset overflow");
+                        }
+                    }
                 }
 
                     if (local.Type == null
@@ -3626,6 +3648,52 @@ public static class MetadataResolver
 
         value = 0;
         return false;
+    }
+
+    private static bool TryResolveArmV7LoadAndRunFieldAddress(
+        MethodAnalysisContext method,
+        LocalVariable address,
+        IReadOnlyDictionary<LocalVariable, Instruction> definitions,
+        out LocalVariable receiver,
+        out long offset)
+    {
+        receiver = null!;
+        offset = 0;
+
+        // In the original ARMv7 LoadAndRun(Type) body, the address formed from
+        // this + 0x18 is dereferenced as UInt32 before it is stored in an
+        // object[] for UIModelManager.SceneChange. The native field is the
+        // managed Type field m_PendingGameType. Fold it only when the actual
+        // metadata proves the unique instance field name, byte offset and type.
+        if (method.Name != "LoadAndRun"
+            || method.DeclaringType?.FullName != "GCommon.GameEngine")
+            return false;
+
+        var declaringType = method.DeclaringType;
+        if (!TryResolveArmV7ThisAddress(
+                address, definitions, declaringType, new HashSet<LocalVariable>(),
+                0, out var resolvedReceiver, out var resolvedOffset)
+            || resolvedReceiver == null
+            || resolvedOffset is < 0 or > int.MaxValue)
+            return false;
+
+        var field = FindUniqueInstanceFieldAtOffset(declaringType, (int)resolvedOffset);
+        if (field is not
+            {
+                Name: "m_PendingGameType",
+                IsStatic: false,
+                FieldType.FullName: "System.Type"
+            })
+            return false;
+
+        receiver = resolvedReceiver;
+        offset = resolvedOffset;
+        if (method.ShouldTraceFfnovaSemantic)
+            Console.WriteLine(
+                $"[FFNOVA_LOAD_AND_RUN_FIELD_ADDRESS] method={method.FullName}; "
+                + $"address={address.Name}; receiver={receiver.Name}; "
+                + $"field={field.Name}@0x{field.Offset:X}; type={field.FieldType.FullName}");
+        return true;
     }
 
     private static bool TryResolveArmV7LoadGameProcessFieldAddress(
