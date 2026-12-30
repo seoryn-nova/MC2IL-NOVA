@@ -48,9 +48,9 @@ public class IteratorByRefAddressRecoveryTests
         var entrySl = new LocalVariable("sl", new Register(null, "sl"));
 
         var addFirstArm = new Instruction(188, OpCode.Add,
-            addressFromFirstArm, thisLocal, new Immediate(24));
+            addressFromFirstArm, thisLocal, new Immediate(24)) { OperandWidth = 32 };
         var addSecondArm = new Instruction(86, OpCode.Add,
-            addressFromSecondArm, thisLocal, new Immediate(24));
+            addressFromSecondArm, thisLocal, new Immediate(24)) { OperandWidth = 32 };
         var innerPhiInstruction = new Instruction(-1, OpCode.Phi,
             innerPhi, addressFromSecondArm, entrySl);
         var outerPhiInstruction = new Instruction(-1, OpCode.Phi,
@@ -87,8 +87,8 @@ public class IteratorByRefAddressRecoveryTests
         var phi = new LocalVariable("sl_v3", new Register(null, "sl", 3));
         var entrySl = new LocalVariable("sl", new Register(null, "sl"));
 
-        var addFirst = new Instruction(188, OpCode.Add, first, thisLocal, new Immediate(24));
-        var addSecond = new Instruction(86, OpCode.Add, second, thisLocal, new Immediate(28));
+        var addFirst = new Instruction(188, OpCode.Add, first, thisLocal, new Immediate(24)) { OperandWidth = 32 };
+        var addSecond = new Instruction(86, OpCode.Add, second, thisLocal, new Immediate(28)) { OperandWidth = 32 };
         var phiInstruction = new Instruction(-1, OpCode.Phi, phi, first, second, entrySl);
         var definitions = new Dictionary<LocalVariable, Instruction[]>
         {
@@ -116,7 +116,7 @@ public class IteratorByRefAddressRecoveryTests
         var phi = new LocalVariable("sl_v3", new Register(null, "sl", 3));
         var unknown = new LocalVariable("r8", new Register(null, "r8"));
 
-        var addFirst = new Instruction(188, OpCode.Add, first, thisLocal, new Immediate(24));
+        var addFirst = new Instruction(188, OpCode.Add, first, thisLocal, new Immediate(24)) { OperandWidth = 32 };
         var phiInstruction = new Instruction(-1, OpCode.Phi, phi, first, unknown);
         var definitions = new Dictionary<LocalVariable, Instruction[]>
         {
