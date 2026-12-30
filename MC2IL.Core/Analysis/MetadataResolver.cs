@@ -2664,12 +2664,10 @@ public static class MetadataResolver
                 }
 
                 var predecessor = selection.Block.Predecessors[input - 1];
-                if (!TryResolveArmV7ThisAddressAtUse(
+                if (!TryResolveArmV7IteratorPhiInputAddress(
                         incoming, predecessor, predecessor.Instructions.Count,
                         instructionLocations, definitions, method.DeclaringType!,
-                        new HashSet<(LocalVariable Local, Block Block, int BeforeIndex)>(),
-                        0, out var receiver, out var addressOffset)
-                    || receiver == null)
+                        out var receiver, out var addressOffset))
                 {
                     if (method.ShouldTraceFfnovaSemantic)
                     {
@@ -2774,6 +2772,34 @@ public static class MetadataResolver
         }
 
         return changed;
+    }
+
+    internal static bool TryResolveArmV7IteratorPhiInputAddress(
+        LocalVariable incoming,
+        Block predecessor,
+        int beforeIndex,
+        IReadOnlyDictionary<Instruction, (Block Block, int Index)> instructionLocations,
+        IReadOnlyDictionary<LocalVariable, Instruction[]> definitions,
+        TypeAnalysisContext declaringType,
+        out LocalVariable receiver,
+        out long offset)
+    {
+        if (TryResolveArmV7ThisAddressAtUse(
+                incoming, predecessor, beforeIndex,
+                instructionLocations, definitions, declaringType,
+                new HashSet<(LocalVariable Local, Block Block, int BeforeIndex)>(),
+                0, out receiver, out offset)
+            && receiver != null)
+            return true;
+
+        // CFG simplification can leave a stale loop-carried Phi whose stack-slot
+        // back-edge is no longer reachable from the surviving predecessor list.
+        // In that case, accept only a complete whole-definition consensus: every
+        // concrete path must resolve to the same this-relative offset, and repeated
+        // Move/Add definitions must pass the strict structural-equivalence check.
+        return TryResolveArmV7ThisAddressFromUniqueDefinitions(
+                incoming, definitions, declaringType, out receiver, out offset)
+            && receiver != null;
     }
 
     private static Dictionary<LocalVariable, Instruction[]> BuildFieldAddressDefinitionMap(
