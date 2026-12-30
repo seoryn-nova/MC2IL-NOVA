@@ -1,4 +1,5 @@
 using MC2IL.Core.Analysis;
+using MC2IL.Core.Graphs;
 using System;
 using System.Linq;
 using System.Reflection;
@@ -7,6 +8,8 @@ using AsmResolver.DotNet.Code.Cil;
 using AsmResolver.DotNet.Signatures;
 using AsmResolver.PE.DotNet.Cil;
 using ReflectionMethodAttributes = System.Reflection.MethodAttributes;
+using AsmTypeAttributes = AsmResolver.PE.DotNet.Metadata.Tables.TypeAttributes;
+using AsmMethodAttributes = AsmResolver.PE.DotNet.Metadata.Tables.MethodAttributes;
 using MC2IL.Core.ISIL;
 using MC2IL.Core.Model.Contexts;
 using NUnit.Framework;
@@ -102,10 +105,10 @@ public class ArmV7ClassInitThunkRecoveryTests
         var module = new ModuleDefinition("ClassInitSemantics.dll",
             new AssemblyReference("mscorlib", new Version(4, 0, 0, 0)));
         var owner = new TypeDefinition("Tests", "ClassInitSemantics",
-            TypeAttributes.Public | TypeAttributes.Class);
+            AsmTypeAttributes.Public | AsmTypeAttributes.Class);
         module.TopLevelTypes.Add(owner);
         var method = new MethodDefinition("ClassInitSemantics",
-            ReflectionMethodAttributes.Public | ReflectionMethodAttributes.Static,
+            AsmMethodAttributes.Public | AsmMethodAttributes.Static,
             MethodSignature.CreateStatic(module.CorLibTypeFactory.Void));
         owner.Methods.Add(method);
 
