@@ -6034,6 +6034,20 @@ public static class MetadataResolver
             TraceVTable($"COLLECT_NONNULL classReadBlock={homeBlocks[klassRead].ID}; callBlock={block.ID}; "
                 + $"receiver={classReceiver}; split={splitBlockVerified}; dominated={dominatedNonNullVerified}; "
                 + $"allPredecessorsGuarded={allPredecessorsGuarded}; checked={checkedReceiver}");
+            if (!allPredecessorsGuarded && classReceiver != null
+                && method.FullName == "GCommon.GameEngine::LoadAndRun"
+                && homeBlocks.TryGetValue(klassRead, out var guardedClassBlock))
+            {
+                var edgeDetails = string.Join(" || ", guardedClassBlock.Predecessors.Select(predecessor =>
+                {
+                    var tail = string.Join(" | ", predecessor.Instructions
+                        .Skip(Math.Max(0, predecessor.Instructions.Count - 6)));
+                    var edges = string.Join(",", predecessor.Successors.Select(successor =>
+                        $"B{successor.ID}:{IsVerifiedNonNullGuardEdge(predecessor, successor, classReceiver, definitions)}"));
+                    return $"pred=B{predecessor.ID}; tail=[{tail}]; edges=[{edges}]";
+                }));
+                TraceVTable($"GUARD_PATH_DIAGNOSTICS classBlock=B{guardedClassBlock.ID}; {edgeDetails}");
+            }
 
             if (first < 0 || first >= last)
             {
@@ -6307,18 +6321,40 @@ public static class MetadataResolver
         IReadOnlyDictionary<LocalVariable, Instruction> definitions)
     {
         if (pointerSize <= 0
-            || candidate is not
-                {
-                    OpCode: OpCode.Move,
-                    Operands: [FieldReference
-                        {
-                            Field.IsStatic: false,
-                            Field.FieldType: not CustomModifierTypeAnalysisContext,
-                            Offset: var fieldOffset,
-                            Local: var fieldReceiver
-                        }, _]
-                }
-            || fieldOffset < pointerSize)
+            || candidate is not { OpCode: OpCode.Move, Operands: [var destination, _] })
+            return false;
+
+        LocalVariable? storeReceiver = null;
+        long offset = -1;
+        switch (destination)
+        {
+            case FieldReference
+            {
+                Field.IsStatic: false,
+                Field.FieldType: not CustomModifierTypeAnalysisContext,
+                Offset: var fieldOffset,
+                Local: var fieldReceiver
+            }:
+                storeReceiver = fieldReceiver;
+                offset = fieldOffset;
+                break;
+            case MemoryOperand
+            {
+                Base: LocalVariable memoryReceiver,
+                Index: null,
+                Scale: 0,
+                Addend: var memoryOffset
+            }:
+                storeReceiver = memoryReceiver;
+                offset = memoryOffset;
+                break;
+        }
+
+        // The object header/vtable pointer occupies [0, pointerSize). Only
+        // pass through writes that start strictly beyond that immutable header.
+        if (storeReceiver == null
+            || offset < pointerSize
+            || candidate.MemoryAccessSize is int accessSize && accessSize <= 0)
             return false;
 
         static LocalVariable FollowCopies(
@@ -6334,7 +6370,7 @@ public static class MetadataResolver
         }
 
         return ReferenceEquals(
-            FollowCopies(fieldReceiver, definitions),
+            FollowCopies(storeReceiver, definitions),
             FollowCopies(receiver, definitions));
     }
 
