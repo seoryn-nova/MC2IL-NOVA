@@ -1218,11 +1218,11 @@ public static class MetadataResolver
                         $"BASE local={local.Name}; type={local.Type?.FullName ?? "<unknown>"}; typeContext={local.Type?.GetType().Name ?? "<null>"}");
 
                 // In Free Fire 1.62.2 LoadAndRun(Type), IL2CPP reads the first
-                // pointer-sized word of a System.Type object to obtain its actual
-                // Il2CppClass*. The following +0xD8/+0xDC reads are vtable method
-                // and MethodInfo entries. The concrete runtime type can vary, so
-                // retain System.Type only as a static upper bound and lower the
-                // resolved virtual slot back to callvirt (never a concrete call).
+                // pointer-sized word of managed objects to obtain their actual
+                // Il2CppClass*. The following vtable method/MethodInfo pair is
+                // resolved against the receiver's static type only. The concrete
+                // runtime type can vary, so the resulting managed call must remain
+                // virtual and preserve the actual override.
                 if (method.AppContext.InstructionSet is ArmV7InstructionSet
                     && method.AppContext.Binary.is32Bit
                     && method.AppContext.MetadataVersion == 24.1f
@@ -1232,7 +1232,8 @@ public static class MetadataResolver
                     && method.Parameters[0].ParameterType.FullName == "System.Type"
                     && IsArmV7ManagedObjectHeaderRead(instruction, method.AppContext.Binary.PointerSizeBytes)
                     && instruction.Destination is LocalVariable classPointer
-                    && local.Type is { FullName: "System.Type" } staticReceiverType
+                    && local.Type is { } staticReceiverType
+                    && IlGenerator.IsManagedReference(staticReceiverType)
                     && method.DeclaringType is { } callerType)
                 {
                     classPointer.Type = new RuntimeClassTypeAnalysisContext(
@@ -4971,7 +4972,7 @@ public static class MetadataResolver
                 MemoryAccessSize: var accessSize,
                 Operands:
                 [
-                    LocalVariable { Type: null },
+                    LocalVariable,
                     MemoryOperand
                     {
                         Base: LocalVariable { Type: { } receiverType },
