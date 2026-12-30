@@ -25,6 +25,7 @@ public static class MetadataResolver
             or "GCommon.GameEngine::LoadAndRun"
             or "GCommon.GameEngine+<LoadGameProcess>c__Iterator3::MoveNext"
             or "GCommon.ResourceManager::GetResource"
+            or "GCommon.UIBaseController::CreateView"
             or "COW.COWGameEntry::RefreshConfigData"
             or "COW.RoomCreateRuleDataManager::GetFirstMapConfig"
             or "COW.RoomCreateRuleDataManager::GetCSShopWeaponList"
