@@ -505,6 +505,19 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         TraceFfnovaSemantic("FIELD_OFFSETS_RESOLVED");
         TraceFfnovaCallTargets("FIELD_OFFSETS_RESOLVED");
 
+        // C# generic code can contain a redundant isinst T on a value already
+        // returned as T (for example Activator.CreateInstance<T> in UI view
+        // construction). Preserve null semantics, then fold later contradictory
+        // null branches only when a dominating CFG edge proves the same SSA value
+        // non-null on every path.
+        var identityInstanceCasts = MetadataResolver.ResolveIdentityIsInstanceCasts(this);
+        var dominatedNullBranches = MetadataResolver.SimplifyDominatedNullCheckBranches(this);
+        if (identityInstanceCasts != 0 || dominatedNullBranches != 0)
+        {
+            TraceFfnovaCallTargets("IDENTITY_ISINSTANCE_AND_DOMINATED_NULL_GUARD");
+            DeadCodeEliminator.Run(this);
+        }
+
         // ARMv7 object-header reads are typed as virtual-dispatch-only runtime-class
         // handles by ResolveFieldOffsets. Resolve their vtable calls only after those
         // managed receiver types are known; the earlier ResolveAll pass cannot see them.
