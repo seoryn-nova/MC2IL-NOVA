@@ -1,4 +1,5 @@
-using System.Linq;
+using System.Reflection;
+using LibMC2IL.BinaryStructures;
 using MC2IL.Core.Analysis;
 using MC2IL.Core.Model.Contexts;
 
@@ -7,7 +8,7 @@ namespace MC2IL.Core.Tests;
 public class TypeAnalysisContextTests
 {
     [Test]
-    public void GenericReceiverCompatibilityFollowsExplicitUnityComponentConstraint()
+    public void GenericReceiverCompatibilityFollowsExplicitClassConstraint()
     {
         var appContext = TestGameLoader.LoadSimple2022Game();
         var componentAssembly = appContext.GetAssemblyByName("UnityEngine.CoreModule");
@@ -15,20 +16,18 @@ public class TypeAnalysisContextTests
         Assert.That(componentType, Is.Not.Null,
             "The Unity CoreModule fixture must expose UnityEngine.Component.");
 
-        var constrainedParameter = appContext.Assemblies
-            .SelectMany(assembly => assembly.Types)
-            .SelectMany(type => type.Methods)
-            .SelectMany(method => method.GenericParameters)
-            .FirstOrDefault(parameter => parameter.ConstraintTypes.Any(constraint =>
-                MetadataResolver.IsSameType(constraint, componentType)));
+        // Construct the constraint directly instead of depending on the small
+        // test binary to contain a particular Unity generic method signature.
+        var constrainedParameter = new GenericParameterTypeAnalysisContext(
+            "T", 0, Il2CppTypeEnum.IL2CPP_TYPE_VAR,
+            GenericParameterAttributes.None, componentType!);
+        constrainedParameter.ConstraintTypes.Add(componentType!);
 
-        Assert.That(constrainedParameter, Is.Not.Null,
-            "The Unity fixture must contain a generic method parameter constrained to Component.");
-        Assert.That(MetadataResolver.IsReceiverTypeCompatible(constrainedParameter!, componentType!), Is.True,
-            "A generic receiver with a Component constraint may call Component members.");
+        Assert.That(MetadataResolver.IsReceiverTypeCompatible(constrainedParameter, componentType!), Is.True,
+            "A generic receiver with an explicit Component constraint may call Component members.");
         Assert.That(MetadataResolver.IsReceiverTypeCompatible(
-            constrainedParameter!, appContext.SystemTypes.SystemStringType), Is.False,
-            "An explicit Component constraint must not make T compatible with an unrelated reference type.");
+            constrainedParameter, appContext.SystemTypes.SystemStringType), Is.False,
+            "A Component constraint must not make T compatible with an unrelated reference type.");
     }
 
     [Test]
