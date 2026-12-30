@@ -5882,6 +5882,198 @@ public static class MetadataResolver
             && IlGenerator.IsManagedReference(receiverType);
     }
 
+    internal static bool TryRewriteIdentityIsInstance(Instruction instruction)
+    {
+        if (instruction is not
+            {
+                OpCode: OpCode.IsInstance,
+                Operands: [LocalVariable destination, LocalVariable source, TypeAnalysisContext targetType]
+            }
+            || source.Type is not { } sourceType
+            || !IsSameType(sourceType, targetType)
+            || !IsDefinitelyReferenceType(targetType))
+            return false;
+
+        // isinst T applied to a value already statically known to be T is the
+        // identity operation for reference-constrained T, including null.
+        // Preserve the reference value; the surrounding null test still decides
+        // whether the result is null.
+        instruction.OpCode = OpCode.Move;
+        instruction.SetOperands(destination, source);
+        return true;
+    }
+
+    private static bool IsDefinitelyReferenceType(TypeAnalysisContext type)
+    {
+        if (type.IsValueType || type.IsEnumType)
+            return false;
+
+        if (type is not GenericParameterTypeAnalysisContext generic)
+            return true;
+
+        if (generic.Attributes.HasFlag(GenericParameterAttributes.NotNullableValueTypeConstraint))
+            return false;
+        if (generic.Attributes.HasFlag(GenericParameterAttributes.ReferenceTypeConstraint))
+            return true;
+
+        // A concrete class constraint also proves reference semantics. Interface
+        // constraints do not: a value type may implement an interface.
+        return generic.ConstraintTypes.Any(constraint =>
+            !constraint.IsValueType
+            && !constraint.IsInterface
+            && constraint.FullName is not ("System.Object" or "System.ValueType" or "System.Enum"));
+    }
+
+    internal static int ResolveIdentityIsInstanceCasts(MethodAnalysisContext method)
+    {
+        var changed = 0;
+        foreach (var instruction in method.ControlFlowGraph!.Instructions)
+            if (TryRewriteIdentityIsInstance(instruction))
+                changed++;
+        return changed;
+    }
+
+    public static int SimplifyDominatedNullCheckBranches(MethodAnalysisContext method)
+        => SimplifyDominatedNullCheckBranches(method.ControlFlowGraph!);
+
+    internal static int SimplifyDominatedNullCheckBranches(ISILControlFlowGraph cfg)
+    {
+        var simplified = 0;
+        while (true)
+        {
+            var instructions = cfg.Instructions;
+            var definitions = new Dictionary<LocalVariable, Instruction>();
+            foreach (var instruction in instructions)
+                if (instruction.Destination is LocalVariable destination)
+                    definitions[destination] = instruction;
+
+            var dominators = new DominatorInfo(cfg);
+            var changed = false;
+            foreach (var block in cfg.Blocks.ToArray())
+            {
+                if (block.Instructions.LastOrDefault() is not
+                    {
+                        OpCode: OpCode.ConditionalJump,
+                        Operands: [Block taken, LocalVariable predicate]
+                    }
+                    || block.Successors.Count != 2
+                    || !block.Successors.Contains(taken)
+                    || !definitions.TryGetValue(predicate, out var comparison)
+                    || !TryResolveNullCondition(comparison, definitions, predicateTrueEdge: true,
+                        out var checkedValue, out var trueMeansNonNull))
+                    continue;
+
+                var stableValue = FollowLocalCopies(checkedValue, definitions);
+                var provenNonNull = false;
+                foreach (var guard in cfg.Blocks)
+                {
+                    if (ReferenceEquals(guard, block)
+                        || guard.Successors.Count != 2
+                        || guard.Instructions.LastOrDefault() is not
+                            { OpCode: OpCode.ConditionalJump, Operands: [Block guardTaken, LocalVariable guardPredicate] }
+                        || !definitions.TryGetValue(guardPredicate, out var guardComparison))
+                        continue;
+
+                    foreach (var successor in guard.Successors)
+                    {
+                        if (!TryResolveNullCondition(
+                                guardComparison, definitions,
+                                predicateTrueEdge: ReferenceEquals(successor, guardTaken),
+                                out var guardedValue, out var edgeMeansNonNull)
+                            || !edgeMeansNonNull
+                            || !ReferenceEquals(FollowLocalCopies(guardedValue, definitions), stableValue)
+                            || !dominators.Dominates(successor, block))
+                            continue;
+
+                        provenNonNull = true;
+                        break;
+                    }
+
+                    if (provenNonNull)
+                        break;
+                }
+
+                if (!provenNonNull)
+                    continue;
+
+                // The later comparison is now known: CheckNotEqual is true,
+                // CheckEqual is false (including Boolean Not/Move wrappers).
+                var selected = trueMeansNonNull
+                    ? taken
+                    : block.Successors.First(successor => !ReferenceEquals(successor, taken));
+                var discarded = block.Successors.First(successor => !ReferenceEquals(successor, selected));
+                var branch = block.Instructions[^1];
+                branch.OpCode = OpCode.Jump;
+                branch.SetOperands(selected);
+                block.CalculateBlockType();
+                cfg.RemoveEdge(block, discarded);
+                cfg.RemoveUnreachableBlocks();
+                simplified++;
+                changed = true;
+                break; // CFG changed: rebuild definitions and dominators before continuing.
+            }
+
+            if (!changed)
+                break;
+        }
+
+        return simplified;
+    }
+
+    private static LocalVariable FollowLocalCopies(
+        LocalVariable local,
+        IReadOnlyDictionary<LocalVariable, Instruction> definitions)
+    {
+        var visited = new HashSet<LocalVariable>();
+        while (visited.Add(local)
+            && definitions.TryGetValue(local, out var definition)
+            && definition is { OpCode: OpCode.Move, Operands: [_, LocalVariable source] })
+            local = source;
+        return local;
+    }
+
+    private static bool TryResolveNullCondition(
+        Instruction definition,
+        IReadOnlyDictionary<LocalVariable, Instruction> definitions,
+        bool predicateTrueEdge,
+        out LocalVariable receiver,
+        out bool edgeMeansNonNull)
+    {
+        receiver = null!;
+        edgeMeansNonNull = false;
+        return Resolve(definition, predicateTrueEdge, new HashSet<LocalVariable>());
+
+        bool Resolve(Instruction current, bool trueEdge, HashSet<LocalVariable> visited)
+        {
+            if (current is { OpCode: OpCode.Not, Operands: [_, LocalVariable negated] }
+                && definitions.TryGetValue(negated, out var negatedDefinition)
+                && visited.Add(negated))
+                return Resolve(negatedDefinition, !trueEdge, visited);
+
+            if (current is { OpCode: OpCode.Move, Operands: [_, LocalVariable copied] }
+                && definitions.TryGetValue(copied, out var copiedDefinition)
+                && visited.Add(copied))
+                return Resolve(copiedDefinition, trueEdge, visited);
+
+            if (current is not
+                {
+                    OpCode: OpCode.CheckEqual or OpCode.CheckNotEqual,
+                    Operands: [_, var lhs, var rhs]
+                })
+                return false;
+
+            var local = lhs is Immediate { Value: 0 } ? rhs as LocalVariable
+                : rhs is Immediate { Value: 0 } ? lhs as LocalVariable
+                : null;
+            if (local == null)
+                return false;
+
+            receiver = local;
+            edgeMeansNonNull = (current.OpCode == OpCode.CheckNotEqual) == trueEdge;
+            return true;
+        }
+    }
+
     public static bool ResolveVirtualCalls(MethodAnalysisContext method)
         => ResolveVirtualCalls(method, method.ControlFlowGraph!.Instructions);
 
