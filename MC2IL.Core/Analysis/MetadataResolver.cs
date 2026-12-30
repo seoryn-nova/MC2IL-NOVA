@@ -2078,6 +2078,19 @@ public static class MetadataResolver
             {
                 HandleKeyFunction(method.AppContext, callInstruction, target, keyFunctionAddresses);
 
+                // ARMv7 class-init thunks can also be registered in the generic key-function
+                // map. Handle them here as well: this branch runs before the fallback
+                // IsClassInitThunk branch below, so trimming only in that fallback never
+                // touches the original game's validated 0x775150 calls.
+                if (keyFunctionAddresses is ArmV7KeyFunctionAddresses mappedArmV7
+                    && mappedArmV7.IsClassInitThunk(target)
+                    && !TrimArmV7ClassInitThunkCall(callInstruction))
+                {
+                    method.AddWarning(
+                        $"ARMV7_CLASS_INIT_THUNK_ARGUMENT_LAYOUT_UNRESOLVED Method={method.FullName} "
+                        + $"Target=0x{target:X8}; Call={callInstruction}");
+                }
+
                 if (target == keyFunctionAddresses.il2cpp_codegen_initialize_runtime_metadata_inline
                     && callInstruction is { OpCode: OpCode.Call, Operands: [_, var initResult, var handle, ..] })
                 {
