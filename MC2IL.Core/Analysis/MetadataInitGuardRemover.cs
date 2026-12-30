@@ -444,15 +444,42 @@ public static class MetadataInitGuardRemover
         excisionMerge = null!;
         continuation = null;
 
+        // Narrow trace for the real Unity 2018.4 finished-only shape. This
+        // reports which proof clause rejected B176 without weakening any rule.
+        var traceFinishedRead = finishedOnlyCheck.Instructions.Any(instruction =>
+            instruction is { OpCode: OpCode.Move, MemoryAccessSize: 4, Operands:
+                [LocalVariable, MemoryOperand { Index: null, Scale: 0, Addend: var offset }] }
+            && offset == cctorFinishedOffset);
+        bool Reject(string reason)
+        {
+            if (traceFinishedRead)
+                Console.WriteLine(
+                    $"[ARMV7_CCTOR_CONTINUATION_PROOF] reject={reason}; outer=B{outerGuard.ID}; "
+                    + $"finished=B{finishedOnlyCheck.ID}; fast=B{directFastPath.ID}; "
+                    + $"outerPred=[{string.Join(",", outerGuard.Predecessors.Select(x => x.ID))}]; "
+                    + $"outerSucc=[{string.Join(",", outerGuard.Successors.Select(x => x.ID))}]; "
+                    + $"finishedPred=[{string.Join(",", finishedOnlyCheck.Predecessors.Select(x => x.ID))}]; "
+                    + $"finishedSucc=[{string.Join(",", finishedOnlyCheck.Successors.Select(x => x.ID))}]; "
+                    + $"fastPred=[{string.Join(",", directFastPath.Predecessors.Select(x => x.ID))}]; "
+                    + $"fastSucc=[{string.Join(",", directFastPath.Successors.Select(x => x.ID))}]; "
+                    + $"class={classPointer}; initialized={initializedClass}; "
+                    + $"sameClass={ReferenceEquals(FollowCopies(classPointer, definitions), FollowCopies(initializedClass, definitions))}; "
+                    + $"finishedOps={string.Join(" || ", finishedOnlyCheck.Instructions.Select(x => x.ToString()))}; "
+                    + $"fastOps={string.Join(" || ", directFastPath.Instructions.Select(x => x.ToString()))}");
+            return false;
+        }
+
         if (!ReferenceEquals(
                 FollowCopies(classPointer, definitions),
-                FollowCopies(initializedClass, definitions))
-            || outerGuard.Successors.Count != 2
+                FollowCopies(initializedClass, definitions)))
+            return Reject("class-pointer-mismatch");
+        if (outerGuard.Successors.Count != 2
             || !outerGuard.Successors.Contains(finishedOnlyCheck)
-            || !outerGuard.Successors.Contains(directFastPath)
-            || finishedOnlyCheck.Predecessors is not [var predecessor]
+            || !outerGuard.Successors.Contains(directFastPath))
+            return Reject("outer-guard-edges");
+        if (finishedOnlyCheck.Predecessors is not [var predecessor]
             || !ReferenceEquals(predecessor, outerGuard))
-            return false;
+            return Reject("finished-predecessor");
 
         if (finishedOnlyCheck.Successors is [var directSuccessor]
             && ReferenceEquals(directSuccessor, directFastPath)
@@ -461,27 +488,31 @@ public static class MetadataInitGuardRemover
                 cctorFinishedOffset, definitions, requireFinishedRead: false))
         {
             excisionMerge = directFastPath;
+            if (traceFinishedRead)
+                Console.WriteLine($"[ARMV7_CCTOR_CONTINUATION_PROOF] accept=direct; outer=B{outerGuard.ID}; finished=B{finishedOnlyCheck.ID}");
             return true;
         }
 
-        // Unity 2018.4 / Free Fire 1.62.2 can leave two one-way blocks that
-        // converge on the same ready block: the has_cctor-clear fast path and
-        // the previously validated cctor_finished continuation. The latter
-        // retains its exact +0x70 read and dead local copies until the final
-        // DCE sweep. Excising it must repair the READY block's phi, while the
-        // outer guard must continue through the original fast-path block.
-        if (!directFastPath.Predecessors.Contains(outerGuard)
-            || directFastPath.Successors is not [var readyTarget]
-            || finishedOnlyCheck.Successors is not [var finishedTarget]
-            || !ReferenceEquals(finishedTarget, readyTarget)
-            || !IsArmV7UnconditionalJumpTo(directFastPath, readyTarget)
-            || !IsArmV7FinishedOnlyJumpBlock(
+        if (!directFastPath.Predecessors.Contains(outerGuard))
+            return Reject("fast-path-does-not-keep-outer-edge");
+        if (directFastPath.Successors is not [var readyTarget])
+            return Reject("fast-path-successor-count");
+        if (finishedOnlyCheck.Successors is not [var finishedTarget]
+            || !ReferenceEquals(finishedTarget, readyTarget))
+            return Reject("finished-and-fast-target-mismatch");
+        if (!IsArmV7UnconditionalJumpTo(directFastPath, readyTarget))
+            return Reject("fast-path-not-unconditional-jump-to-ready");
+        if (!IsArmV7FinishedOnlyJumpBlock(
                 finishedOnlyCheck, readyTarget, classPointer,
                 cctorFinishedOffset, definitions, requireFinishedRead: true))
-            return false;
-
+            return Reject("finished-block-not-exact-read-and-local-only");
+        
         excisionMerge = readyTarget;
         continuation = directFastPath;
+        if (traceFinishedRead)
+            Console.WriteLine(
+                $"[ARMV7_CCTOR_CONTINUATION_PROOF] accept=converged; outer=B{outerGuard.ID}; "
+                + $"finished=B{finishedOnlyCheck.ID}; ready=B{readyTarget.ID}; fast=B{directFastPath.ID}");
         return true;
     }
 
