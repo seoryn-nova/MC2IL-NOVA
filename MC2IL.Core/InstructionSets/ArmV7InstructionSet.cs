@@ -456,8 +456,9 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
                         guardedUntilIndex = groupEnd;
                         Branch(native[groupEnd].Address, Not(Condition(condition)));
                     }
-                    var traceCleanAssetsState = method.FullName
-                        == "GCommon.GameEngine+<CleanAssets>c__Iterator0::MoveNext"
+                    var traceCleanAssetsState =
+                        method.DeclaringType?.FullName == "GCommon.GameEngine+<CleanAssets>c__Iterator0"
+                        && method.UnderlyingPointer == 0x01F64534
                         && instruction.Address is >= 0x1F6457C and <= 0x1F645A4;
                     var emittedStart = _result.Count;
                     var r0Before = _constants.TryGetValue("r0", out var r0BeforeBits)
