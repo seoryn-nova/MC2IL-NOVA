@@ -151,11 +151,11 @@ public class MethodInfoArgumentSelectionTests
 
         Assert.That(
             MetadataResolver.IsMethodInfoCandidateCompatibleWithNativeTarget(
-                _context, new Immediate(methods[0].UnderlyingPointer), methods[0]),
+                _context, new Immediate(checked((long)methods[0].UnderlyingPointer)), methods[0]),
             Is.True);
         Assert.That(
             MetadataResolver.IsMethodInfoCandidateCompatibleWithNativeTarget(
-                _context, new Immediate(methods[0].UnderlyingPointer), methods[1]),
+                _context, new Immediate(checked((long)methods[0].UnderlyingPointer)), methods[1]),
             Is.False);
     }
 
