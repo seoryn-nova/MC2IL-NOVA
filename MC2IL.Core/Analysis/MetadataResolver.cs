@@ -6488,14 +6488,35 @@ public static class MetadataResolver
                         || !DeadCodeEliminator.UsedLocals(consumer).Any(used => ReferenceEquals(used, local)))
                         continue;
 
-                    if (consumer is not
+                    if (consumer is
                         {
                             OpCode: OpCode.Move,
                             Operands: [LocalVariable destination, LocalVariable source]
                         }
-                        || !ReferenceEquals(source, local)
-                        || !AreAllConsumersRemovableCopies(destination, visiting))
-                        return false;
+                        && ReferenceEquals(source, local))
+                    {
+                        if (!AreAllConsumersRemovableCopies(destination, visiting))
+                            return false;
+                        continue;
+                    }
+
+                    if (consumer is
+                        {
+                            OpCode: OpCode.Phi,
+                            Operands: [LocalVariable destination, ..]
+                        }
+                        && consumer.Operands.Skip(1).Any(input => ReferenceEquals(input, local)))
+                    {
+                        // A Phi is a pure merge. If its destination flows only
+                        // through removable Move/Phi copies, this particular input
+                        // lane is dead too. Any observable consumer is rejected by
+                        // the recursive scan of the destination.
+                        if (!AreAllConsumersRemovableCopies(destination, visiting))
+                            return false;
+                        continue;
+                    }
+
+                    return false;
                 }
 
                 return true;
