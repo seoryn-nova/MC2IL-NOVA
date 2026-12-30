@@ -222,8 +222,17 @@ public class ArmV7FieldAddressPhiTests
         Assert.That(changed, Is.EqualTo(expected));
         if (expected)
         {
-            Assert.That(load.Operands[1], Is.TypeOf<FieldReference>());
-            Assert.That(((FieldReference)load.Operands[1]).Field.Name, Is.EqualTo("$locvar2"));
+            Assert.That(load.Operands[1], Is.TypeOf<LocalVariable>());
+            var resolvedValue = (LocalVariable)load.Operands[1];
+            var valuePhi = merge.Instructions.Single(instruction =>
+                instruction is { OpCode: OpCode.Phi, Operands: [LocalVariable destination, ..] }
+                && ReferenceEquals(destination, resolvedValue));
+
+            Assert.That(valuePhi.Operands.Count, Is.EqualTo(merge.Predecessors.Count + 1));
+            Assert.That(valuePhi.Operands.Skip(1).All(operand => operand is FieldReference), Is.True);
+            Assert.That(
+                valuePhi.Operands.Skip(1).Cast<FieldReference>().Select(field => field.Field.Name),
+                Is.All.EqualTo("$locvar2"));
             Assert.That(load.MemoryAccessSize, Is.Null);
             Assert.That(load.OperandWidth, Is.Null);
         }
