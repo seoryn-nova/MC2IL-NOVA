@@ -24,6 +24,7 @@ public static class MetadataResolver
             "COW.COWGameEntry::Awake"
             or "GCommon.GameEngine::LoadAndRun"
             or "GCommon.GameEngine+<LoadGameProcess>c__Iterator3::MoveNext"
+            or "GCommon.ResourceManager::GetResource"
             or "COW.COWGameEntry::RefreshConfigData"
             or "COW.RoomCreateRuleDataManager::GetFirstMapConfig"
             or "COW.RoomCreateRuleDataManager::GetCSShopWeaponList"
@@ -223,7 +224,8 @@ public static class MetadataResolver
         // For pre-v27 metadata, GOT entries can hold the address of a BSS metadata
         // usage slot. The following Move dereferences that BSS slot to obtain its
         // TypeInfo / MethodInfo / FieldInfo value; preserve that provenance.
-        var ffnovaMetadataUsageSlotLocals = FindFfnovaMetadataUsageSlotLocals(method, instructions);
+        var ffnovaMetadataUsageSlotLocals = FindFfnovaMetadataUsageSlotLocals(
+            method, instructions, out var ffnovaMetadataUsageSlotAddressLoads);
 
         foreach (var instruction in instructions)
         {
@@ -235,6 +237,13 @@ public static class MetadataResolver
 
         foreach (var instruction in instructions)
         {
+            // A PC-relative indexed GOT load has already been resolved against the exact
+            // loaded game image and replaced with its proven BSS metadata-slot address.
+            // Keep it as an integer address here; the following pointer-sized dereference
+            // is the operation that materializes the symbolic Type/MethodInfo/FieldInfo.
+            if (ffnovaMetadataUsageSlotAddressLoads.Contains(instruction))
+                continue;
+
             for (var i = 0; i < instruction.Operands.Count; i++)
             {
                 // The operand-zero slot of a Move is its destination, not a memory load.
@@ -665,26 +674,52 @@ public static class MetadataResolver
     }
 
     private static Dictionary<LocalVariable, MetadataUsage> FindFfnovaMetadataUsageSlotLocals(
-        MethodAnalysisContext method, List<Instruction> instructions)
+        MethodAnalysisContext method,
+        List<Instruction> instructions,
+        out HashSet<Instruction> resolvedPcRelativeAddressLoads)
     {
         var slots = new Dictionary<LocalVariable, MetadataUsage>();
+        resolvedPcRelativeAddressLoads = [];
         var app = method.AppContext;
         var libContext = app.LibMC2ILContext;
         var binary = app.Binary;
-        if (!binary.is32Bit || app.MetadataVersion != 24.1f)
+        if (!binary.is32Bit || app.MetadataVersion != 24.1f
+            || app.InstructionSet is not ArmV7InstructionSet
+            || binary.PointerSizeBytes != 4)
             return slots;
 
+        var immediateDefinitions = BuildFieldAccessDefinitionMap(instructions);
         foreach (var instruction in instructions)
         {
             if (instruction is not
                 {
                     OpCode: OpCode.Move,
-                    Operands: [LocalVariable destination,
-                        MemoryOperand { Base: null, Index: null, Scale: 0, Addend: > 0 } absoluteSlot]
+                    Operands: [LocalVariable destination, var source]
                 })
                 continue;
 
-            var gotAddress = unchecked((ulong)absoluteSlot.Addend);
+            ulong gotAddress;
+            var isPcRelativeIndexedLoad = false;
+            if (source is MemoryOperand
+                {
+                    Base: null,
+                    Index: null,
+                    Scale: 0,
+                    Addend: > 0
+                } absoluteSlot)
+            {
+                gotAddress = unchecked((ulong)absoluteSlot.Addend);
+            }
+            else if (source is MemoryOperand pcRelativeSlot
+                && TryResolveArmV7PcRelativeAddress(pcRelativeSlot, immediateDefinitions, out gotAddress))
+            {
+                isPcRelativeIndexedLoad = true;
+            }
+            else
+            {
+                continue;
+            }
+
             // A direct metadata-usage address is already the value slot; only
             // record the pointer provenance when the GOT indirection is required.
             if (ResolveMetadataGlobalAtAddress(libContext, gotAddress, followIndirection: false) is not null
@@ -703,8 +738,23 @@ public static class MetadataResolver
                 continue;
 
             slots[destination] = usage;
-            TraceFfnovaFieldResolution(method,
-                $"METADATA_USAGE_SLOT local={destination.Name}; got=0x{gotAddress:X}; slot=0x{usageSlotAddress:X}; usageType={usage.Type}; rawValue=0x{usage.RawValue:X}");
+            if (isPcRelativeIndexedLoad)
+            {
+                // Replace the load of the GOT pointer with its verified image value.
+                // The next [destination] load is retained as the metadata dereference
+                // and is converted below using the validated usage provenance.
+                instruction.SetOperand(1, new Immediate(unchecked((long)usageSlotAddress)));
+                resolvedPcRelativeAddressLoads.Add(instruction);
+                TraceFfnovaFieldResolution(method,
+                    $"PC_RELATIVE_METADATA_SLOT local={destination.Name}; got=0x{gotAddress:X}; "
+                    + $"slot=0x{usageSlotAddress:X}; usageType={usage.Type}; rawValue=0x{usage.RawValue:X}");
+            }
+            else
+            {
+                TraceFfnovaFieldResolution(method,
+                    $"METADATA_USAGE_SLOT local={destination.Name}; got=0x{gotAddress:X}; "
+                    + $"slot=0x{usageSlotAddress:X}; usageType={usage.Type}; rawValue=0x{usage.RawValue:X}");
+            }
         }
 
         // Preserve provenance through simple SSA copies.
@@ -729,6 +779,37 @@ public static class MetadataResolver
         }
 
         return slots;
+    }
+
+    internal static bool TryResolveArmV7PcRelativeAddress(
+        MemoryOperand memory,
+        IReadOnlyDictionary<LocalVariable, Instruction> immediateDefinitions,
+        out ulong effectiveAddress)
+    {
+        effectiveAddress = 0;
+        if (memory.Base != null
+            || memory.Index is not LocalVariable index
+            || memory.Addend <= 0
+            || memory.Scale is < 0 or > 1
+            || !TryResolveImmediateOperand(index, immediateDefinitions, out var indexValue)
+            || indexValue < 0)
+            return false;
+
+        try
+        {
+            // With an index register and no LSL shift, ARM uses a scale of one.
+            // Capstone/ISIL may represent the unshifted form as either 0 or 1.
+            var address = checked(memory.Addend + indexValue);
+            if (address <= 0 || address > uint.MaxValue)
+                return false;
+
+            effectiveAddress = (uint)address;
+            return true;
+        }
+        catch (OverflowException)
+        {
+            return false;
+        }
     }
 
     private static bool TryResolveFfnovaMetadataUsageSlotValue(
