@@ -460,7 +460,12 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
                         method.DeclaringType?.FullName == "GCommon.GameEngine+<CleanAssets>c__Iterator0"
                         && method.UnderlyingPointer == 0x01F64534
                         && instruction.Address is >= 0x1F6457C and <= 0x1F645A4;
+                    var traceMoveNextCctorFlags =
+                        method.FullName == "GCommon.GameEngine+<LoadGameProcess>c__Iterator3::MoveNext"
+                        && method.UnderlyingPointer == 0x01F64B20
+                        && instruction.Address is >= 0x1F65358 and <= 0x1F65394;
                     var emittedStart = _result.Count;
+                    var branchesBeforeLift = _branches.Count;
                     var r0Before = _constants.TryGetValue("r0", out var r0BeforeBits)
                         ? $"0x{r0BeforeBits:X8}"
                         : "<unknown>";
@@ -471,6 +476,19 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
                     var r0AfterLift = _constants.TryGetValue("r0", out var r0AfterBits)
                         ? $"0x{r0AfterBits:X8}"
                         : "<unknown>";
+                    if (traceMoveNextCctorFlags)
+                    {
+                        var operandDetails = string.Join(", ", instruction.Details.Operands.Select(operand =>
+                            $"{operand.Type}:{operand}"));
+                        var emitted = string.Join(" | ", _result.Skip(emittedStart).Select(item => item.ToString()));
+                        Console.Error.WriteLine(
+                            $"[FFNOVA_MOVE_NEXT_CCTOR_LIFTER_TRACE] address=0x{instruction.Address:X}; "
+                            + $"id={instruction.Id}; mnemonic={instruction.Mnemonic}; "
+                            + $"condition={instruction.Details.ConditionCode}; updateFlags={instruction.Details.UpdateFlags}; "
+                            + $"predicated={predicated}; guardedUntil={guardedUntilIndex}; "
+                            + $"branchCountBefore={branchesBeforeLift}; branchCountAfter={_branches.Count}; "
+                            + $"operands=[{operandDetails}]; emitted=[{emitted}]");
+                    }
                     if (predicated) _constants.Clear();
                     if (traceCleanAssetsState)
                     {
