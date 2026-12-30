@@ -3807,6 +3807,12 @@ public static class IlGenerator
                 candidate = leftType;
             else if (left is Immediate && IsIntegralArithmeticType(rightType))
                 candidate = rightType;
+            else if (ReferenceEquals(left, local) && right is Immediate
+                && instruction.OperandWidth == 32)
+                candidate = InferArmV7ArrayCounterComparisonType(local, context, instructions);
+            else if (ReferenceEquals(right, local) && left is Immediate
+                && instruction.OperandWidth == 32)
+                candidate = InferArmV7ArrayCounterComparisonType(local, context, instructions);
             else if (IsIntegralArithmeticType(leftType)
                 && IsIntegralArithmeticType(rightType)
                 && leftType!.FullName == rightType!.FullName)
@@ -3831,6 +3837,102 @@ public static class IlGenerator
             && HasOnlyIntegralArithmeticUses(local, context, instructions)
                 ? inferredType
                 : null;
+    }
+
+    private static TypeAnalysisContext? InferArmV7ArrayCounterComparisonType(
+        LocalVariable local, MethodAnalysisContext context, List<Instruction> instructions)
+    {
+        if (context.AppContext.InstructionSet is not ArmV7InstructionSet
+            || context.AppContext.MetadataVersion != 24.1f
+            || !context.AppContext.Binary.is32Bit)
+            return null;
+
+        var comparisonTypes = new List<TypeAnalysisContext>();
+        foreach (var instruction in instructions)
+        {
+            if (instruction is not
+                {
+                    OpCode: OpCode.CheckEqual or OpCode.CheckNotEqual
+                        or OpCode.CheckGreater or OpCode.CheckGreaterOrEqual
+                        or OpCode.CheckLess or OpCode.CheckLessOrEqual
+                        or OpCode.CheckGreaterUnsigned or OpCode.CheckGreaterOrEqualUnsigned
+                        or OpCode.CheckLessUnsigned or OpCode.CheckLessOrEqualUnsigned,
+                    Operands: [_, var left, var right]
+                })
+                continue;
+
+            var other = ReferenceEquals(left, local) ? right
+                : ReferenceEquals(right, local) ? left : null;
+            if (other == null)
+                continue;
+
+            var otherType = OperandType(other);
+            if (otherType?.FullName != "System.Int32")
+                return null;
+
+            comparisonTypes.Add(otherType);
+        }
+
+        return comparisonTypes.Count > 0
+            && comparisonTypes.All(type => type.FullName == "System.Int32")
+            ? comparisonTypes[0]
+            : null;
+    }
+
+    private static bool IsVerifiedArmV7ReferenceArrayElementIndexUse(
+        LocalVariable index, MethodAnalysisContext context, Instruction instruction)
+    {
+        if (context.AppContext.InstructionSet is not ArmV7InstructionSet
+            || context.AppContext.MetadataVersion != 24.1f
+            || !context.AppContext.Binary.is32Bit
+            || instruction is not
+                {
+                    OpCode: OpCode.Move,
+                    OperandWidth: 32,
+                    MemoryAccessSize: 4,
+                    Operands:
+                    [
+                        LocalVariable destination,
+                        MemoryOperand
+                        {
+                            Base: LocalVariable dataAddress,
+                            Index: LocalVariable memoryIndex,
+                            Scale: 4,
+                            Addend: 0
+                        }
+                    ]
+                }
+            || !ReferenceEquals(memoryIndex, index)
+            || context.ControlFlowGraph == null
+            || CountLocalUses(context.ControlFlowGraph, dataAddress) != 1)
+            return false;
+
+        var addressDefinitions = context.ControlFlowGraph.Instructions
+            .Where(candidate => ReferenceEquals(candidate.Destination, dataAddress))
+            .ToArray();
+        if (addressDefinitions is not
+            [
+                {
+                    OpCode: OpCode.Add,
+                    OperandWidth: 32,
+                    Operands:
+                    [
+                        LocalVariable,
+                        LocalVariable array,
+                        Immediate { Value: 16 }
+                    ]
+                }
+            ]
+            || array.Type is not SzArrayTypeAnalysisContext { ElementType: { } elementType }
+            || !IsManagedReference(elementType)
+            || !MetadataResolver.IsSameType(OperandType(destination), elementType))
+            return false;
+
+        // The exact 16-byte IL2CPP array header is admitted only for a 32-bit
+        // reference-element vector. Struct arrays and other offsets remain native.
+        return context.ControlFlowGraph.Instructions.Count(candidate =>
+            candidate.Operands.Any(operand => operand is MemoryOperand
+                { Base: LocalVariable baseAddress } && ReferenceEquals(baseAddress, dataAddress))) == 1;
     }
 
     private static bool IsIntegralArithmeticType(TypeAnalysisContext? type) =>
@@ -3878,6 +3980,11 @@ public static class IlGenerator
 
                 case { OpCode: OpCode.Move, Operands: [LocalVariable destination, LocalVariable source] }
                     when ReferenceEquals(source, local) && IsIntegralArithmeticType(destination.Type):
+                    continue;
+
+                case { OpCode: OpCode.Move, Operands: [LocalVariable, MemoryOperand { Index: LocalVariable memoryIndex }] }
+                    when ReferenceEquals(memoryIndex, local)
+                    && IsVerifiedArmV7ReferenceArrayElementIndexUse(local, context, instruction):
                     continue;
 
                 case { OpCode: OpCode.Return, Operands: [LocalVariable returned] }
