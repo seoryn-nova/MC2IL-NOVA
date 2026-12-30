@@ -6123,19 +6123,19 @@ public static class MetadataResolver
             {
                 if (traceVTable
                     && klassLocal != null
-                    && candidate is { OpCode: OpCode.Move, Operands: [LocalVariable, MemoryOperand read] }
-                    && ReferenceEquals(read.Base, klassLocal)
-                    && read.Addend >= vtableOffset)
+                    && candidate is { OpCode: OpCode.Move, Operands: [LocalVariable, MemoryOperand rejectedRead] }
+                    && ReferenceEquals(rejectedRead.Base, klassLocal)
+                    && rejectedRead.Addend >= vtableOffset)
                     TraceVTable($"DEAD_VTABLE_REJECT shape=false; read={candidate}; accessSize={candidate.MemoryAccessSize}; "
-                        + $"pointerSize={pointerSize}; vtableOffset=0x{vtableOffset:X}; baseMatch={ReferenceEquals(read.Base, klassLocal)}");
+                        + $"pointerSize={pointerSize}; vtableOffset=0x{vtableOffset:X}; baseMatch={ReferenceEquals(rejectedRead.Base, klassLocal)}");
                 return false;
             }
 
             var onlyCopies = HasOnlyRemovableMoveConsumers(instructions, candidate, value);
             if (traceVTable
                 && method.FullName == "GCommon.GameEngine+<LoadGameProcess>c__Iterator3::MoveNext"
-                && candidate is { OpCode: OpCode.Move, Operands: [LocalVariable, MemoryOperand read] }
-                && read.Addend >= 0x1A0 && read.Addend <= 0x1A8)
+                && candidate is { OpCode: OpCode.Move, Operands: [LocalVariable, MemoryOperand checkedRead] }
+                && checkedRead.Addend >= 0x1A0 && checkedRead.Addend <= 0x1A8)
             {
                 var consumers = string.Join(" || ", instructions
                     .Where(instruction => instruction != candidate
