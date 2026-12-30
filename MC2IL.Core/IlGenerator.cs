@@ -2202,18 +2202,37 @@ public static class IlGenerator
                     break;
                 }
 
-                // Recreate the native ARMv7 argument lanes from the typed formal
-                // parameter in the generated CIL signature. The method's managed
-                // signature already carries the original struct/Int64/UInt64 value;
-                // the low-level body still reads individual rN/stack_N locals.
-                LoadLocalAddress(source, method, locals);
-                if (byteOffset.Value != 0)
+                // A scalar Int64/UInt64 formal is already a typed 64-bit CIL
+                // value. Extracting its ARMv7 low/high lane with shifts avoids
+                // manufacturing a native pointer to a managed local. Preserve the
+                // address-based fallback for structs and other aggregate formals,
+                // whose ABI lanes still need their original byte layout.
+                if (source.Type?.FullName is "System.Int64" or "System.UInt64"
+                    && byteOffset.Value is 0 or 4)
                 {
-                    instructions.Add(CilOpCodes.Conv_I);
-                    instructions.Add(CilOpCodes.Ldc_I4, unchecked((int)byteOffset.Value));
-                    instructions.Add(CilOpCodes.Add);
+                    LoadOperand(source, method, locals, writeLine, source.Type);
+                    if (byteOffset.Value == 4)
+                    {
+                        instructions.Add(CilOpCodes.Ldc_I4, 32);
+                        instructions.Add(CilOpCodes.Shr_Un);
+                    }
+                    instructions.Add(CilOpCodes.Conv_I4);
                 }
-                instructions.Add(CilOpCodes.Ldind_I4);
+                else
+                {
+                    // Recreate the native ARMv7 argument lanes from the typed formal
+                    // parameter in the generated CIL signature. The method's managed
+                    // signature carries the original aggregate value; read its
+                    // individual rN/stack_N word without changing aggregate layout.
+                    LoadLocalAddress(source, method, locals);
+                    if (byteOffset.Value != 0)
+                    {
+                        instructions.Add(CilOpCodes.Conv_I);
+                        instructions.Add(CilOpCodes.Ldc_I4, unchecked((int)byteOffset.Value));
+                        instructions.Add(CilOpCodes.Add);
+                    }
+                    instructions.Add(CilOpCodes.Ldind_I4);
+                }
                 StoreToOperand(destination, method, locals, writeLine);
                 break;
             }
