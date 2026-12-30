@@ -1182,7 +1182,23 @@ public static class MetadataResolver
                 // deciding whether this access can be represented as a managed field.
                 if (traceFfnova)
                     TraceFfnovaFieldResolution(method,
-                        $"MEM operand={i}; instruction={instruction}; base={memory.Base?.ToString() ?? "<absolute>"}; baseType={(memory.Base as LocalVariable)?.Type?.FullName ?? "<unknown>"}; baseContext={(memory.Base as LocalVariable)?.Type?.GetType().Name ?? "<none>"}; addend=0x{memory.Addend:X}; index={memory.Index?.ToString() ?? "<none>"}; scale={memory.Scale}; accessSize={instruction.MemoryAccessSize?.ToString() ?? "<unknown>"}; operandWidth={instruction.OperandWidth?.ToString() ?? "<unknown>"}; destinationType={(instruction.Destination as LocalVariable)?.Type?.FullName ?? "<unknown>"}; destinationContext={(instruction.Destination as LocalVariable)?.Type?.GetType().Name ?? "<none>"}");
+                        $"MEM operand={i}; instruction={instruction}; native={(instruction.NativeAddress is { } nativeAddress ? $"0x{nativeAddress:X8}" : "<none>")}; base={memory.Base?.ToString() ?? "<absolute>"}; baseType={(memory.Base as LocalVariable)?.Type?.FullName ?? "<unknown>"}; baseContext={(memory.Base as LocalVariable)?.Type?.GetType().Name ?? "<none>"}; addend=0x{memory.Addend:X}; index={memory.Index?.ToString() ?? "<none>"}; scale={memory.Scale}; accessSize={instruction.MemoryAccessSize?.ToString() ?? "<unknown>"}; operandWidth={instruction.OperandWidth?.ToString() ?? "<unknown>"}; destinationType={(instruction.Destination as LocalVariable)?.Type?.FullName ?? "<unknown>"}; destinationContext={(instruction.Destination as LocalVariable)?.Type?.GetType().Name ?? "<none>"}");
+                    if (method.FullName == "GCommon.GameEngine::LoadAndRun"
+                        && method.UnderlyingPointer == 0x01F639E8
+                        && memory.Addend == 0
+                        && memory.Base is LocalVariable { Register.Name: "r6" or "r6_v8" } headerReceiver)
+                    {
+                        var headerMatches = IsArmV7ManagedObjectHeaderRead(
+                            instruction, method.AppContext.Binary.PointerSizeBytes);
+                        TraceFfnovaFieldResolution(method,
+                            $"OBJECT_HEADER_PROBE native={(instruction.NativeAddress is { } native ? $"0x{native:X8}" : "<none>")}; "
+                            + $"instruction={instruction}; base={headerReceiver.Name}; baseType={headerReceiver.Type?.FullName ?? "<unknown>"}; "
+                            + $"baseContext={headerReceiver.Type?.GetType().Name ?? "<none>"}; "
+                            + $"accessSize={instruction.MemoryAccessSize?.ToString() ?? "<unknown>"}; "
+                            + $"operandWidth={instruction.OperandWidth?.ToString() ?? "<unknown>"}; "
+                            + $"destinationType={(instruction.Destination as LocalVariable)?.Type?.FullName ?? "<unknown>"}; "
+                            + $"headerShapeMatches={headerMatches}; isManagedReference={headerReceiver.Type != null && IlGenerator.IsManagedReference(headerReceiver.Type)}");
+                    }
 
                 // ARMv7 IL2CPP static fields are often addressed as
                 // [Il2CppClass::static_fields + constantRegister]. Fold that register
