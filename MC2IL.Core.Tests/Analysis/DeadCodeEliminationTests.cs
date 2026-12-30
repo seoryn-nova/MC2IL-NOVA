@@ -73,6 +73,47 @@ public class DeadCodeEliminationTests
     }
 
     [Test]
+    public void DoesNotKeepUnrelatedStackSlotVersionsForOrdinarySsaReads()
+    {
+        var liveVersion = new LocalVariable("live", new Register(null, "stack_-44", 1));
+        var deadVersion = new LocalVariable("dead", new Register(null, "stack_-44", 2));
+        var graph = new ISILControlFlowGraph(new List<Instruction>
+        {
+            new(0, OpCode.Move, liveVersion, Imm(1)),
+            new(1, OpCode.Move, deadVersion, Imm(2)),
+            new(2, OpCode.Return, liveVersion),
+        });
+
+        DeadCodeEliminator.Run(graph);
+
+        var moves = Live(graph).Where(i => i.OpCode == OpCode.Move).ToList();
+        Assert.That(moves.Any(i => ReferenceEquals(i.Destination, liveVersion)), Is.True);
+        Assert.That(moves.Any(i => ReferenceEquals(i.Destination, deadVersion)), Is.False);
+    }
+
+    [Test]
+    public void KeepsAllStackSlotVersionsWhenOneVersionAddressIsExposed()
+    {
+        var firstVersion = new LocalVariable("first", new Register(null, "stack_-44", 1));
+        var secondVersion = new LocalVariable("second", new Register(null, "stack_-44", 2));
+        var address = new LocalVariable("address", new Register(null, "r0"));
+        var graph = new ISILControlFlowGraph(new List<Instruction>
+        {
+            new(0, OpCode.Move, firstVersion, Imm(1)),
+            new(1, OpCode.Move, secondVersion, Imm(2)),
+            new(2, OpCode.Move, address, new AddressOf(firstVersion)),
+            new(3, OpCode.CallVoid, Imm(0x1234), address),
+            new(4, OpCode.Return),
+        });
+
+        DeadCodeEliminator.Run(graph);
+
+        var moves = Live(graph).Where(i => i.OpCode == OpCode.Move).ToList();
+        Assert.That(moves.Any(i => ReferenceEquals(i.Destination, firstVersion)), Is.True);
+        Assert.That(moves.Any(i => ReferenceEquals(i.Destination, secondVersion)), Is.True);
+    }
+
+    [Test]
     public void RemovesDeadAbsoluteImageLoadsButKeepsDynamicMemoryReads()
     {
         var absoluteResult = new LocalVariable("absolute", new Register(null, "absolute"));
