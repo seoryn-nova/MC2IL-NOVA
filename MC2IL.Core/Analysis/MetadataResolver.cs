@@ -5825,7 +5825,7 @@ public static class MetadataResolver
         return rejected;
     }
 
-    private static bool IsReceiverTypeCompatible(TypeAnalysisContext actualType, TypeAnalysisContext expectedType)
+    internal static bool IsReceiverTypeCompatible(TypeAnalysisContext actualType, TypeAnalysisContext expectedType)
     {
         if (actualType is ByRefTypeAnalysisContext byReference)
             actualType = byReference.ElementType;
@@ -5842,6 +5842,14 @@ public static class MetadataResolver
 
             if (IsSameType(current, expectedType))
                 return true;
+
+            // Generic parameters are assignable to a base class or interface only
+            // through explicit constraints in IL2CPP metadata. A "class" or
+            // "new()" flag alone does not prove compatibility with a specific
+            // receiver type, so do not broaden those flags into an arbitrary cast.
+            if (current is GenericParameterTypeAnalysisContext genericParameter)
+                foreach (var constraintType in genericParameter.ConstraintTypes)
+                    pending.Push(constraintType);
 
             if (current.BaseType is { } baseType)
                 pending.Push(baseType);
