@@ -6019,7 +6019,7 @@ public static class MetadataResolver
                 $"generic-type:{instance.FullName};generic={instance.GenericType.FullName}",
             TypeAnalysisContext ownerType =>
                 $"type:{ownerType.GetType().Name}:{ownerType.FullName};hasDefinition={ownerType.Definition != null}",
-            _ => owner?.GetType().Name ?? "<null-owner>"
+            _ => parameter.Owner.GetType().Name
         };
 
         return $"parameter(Name={parameter.Name};Index={parameter.Index};Kind={parameter.Type};Owner={owner})";
