@@ -1338,6 +1338,20 @@ public static class MetadataResolver
                         }
                     }
                     TracePendingPhiEdges(local, 0);
+                    foreach (var blockId in new[] { 9, 10, 21, 23, 62, 79, 80, 85 })
+                    {
+                        var block = method.ControlFlowGraph!.Blocks.FirstOrDefault(candidate => candidate.ID == blockId);
+                        if (block == null)
+                            continue;
+                        TraceFfnovaFieldResolution(method,
+                            $"PENDING_TYPE_CFG_BLOCK id=B{block.ID}; predecessors=[{string.Join(",", block.Predecessors.Select(p => p.ID))}]; "
+                            + $"successors=[{string.Join(",", block.Successors.Select(p => p.ID))}]; "
+                            + $"instructionCount={block.Instructions.Count}");
+                        foreach (var blockInstruction in block.Instructions)
+                            TraceFfnovaFieldResolution(method,
+                                $"PENDING_TYPE_CFG_INSTRUCTION block=B{block.ID}; index={block.Instructions.IndexOf(blockInstruction)}; "
+                                + $"instruction={blockInstruction}");
+                    }
                 }
                 // The SceneChange branch materializes the same stack local from
                 // this + 0x18 in mutually exclusive paths, then loads it at ISIL 310.
