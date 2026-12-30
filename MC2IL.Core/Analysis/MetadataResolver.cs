@@ -6503,7 +6503,7 @@ public static class MetadataResolver
                     if (consumer is
                         {
                             OpCode: OpCode.Phi,
-                            Operands: [LocalVariable destination, ..]
+                            Operands: [LocalVariable phiDestination, ..]
                         }
                         && consumer.Operands.Skip(1).Any(input => ReferenceEquals(input, local)))
                     {
@@ -6511,7 +6511,7 @@ public static class MetadataResolver
                         // through removable Move/Phi copies, this particular input
                         // lane is dead too. Any observable consumer is rejected by
                         // the recursive scan of the destination.
-                        if (!AreAllConsumersRemovableCopies(destination, visiting))
+                        if (!AreAllConsumersRemovableCopies(phiDestination, visiting))
                             return false;
                         continue;
                     }
