@@ -1834,7 +1834,7 @@ public static class MetadataResolver
         TypeAnalysisContext parameterElementType)
     {
         if (addressType == null)
-            return true;
+            return false;
 
         if (addressType is ByRefTypeAnalysisContext { ElementType: { } localElementType })
             return IsSameType(parameterElementType, localElementType);

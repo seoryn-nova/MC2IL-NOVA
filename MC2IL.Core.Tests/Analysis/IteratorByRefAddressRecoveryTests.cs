@@ -61,9 +61,9 @@ public class IteratorByRefAddressRecoveryTests
     }
 
     [Test]
-    public void AllowsUnresolvedCarrierOnlyBecauseCallSignatureSuppliesByRefContract()
+    public void RejectsUnresolvedCarrierEvenWhenCallSignatureIsByRef()
     {
         Assert.That(MetadataResolver.IsCompatibleArmV7ByRefAddressCarrier(
-            null, _context.SystemTypes.SystemStringType), Is.True);
+            null, _context.SystemTypes.SystemStringType), Is.False);
     }
 }
