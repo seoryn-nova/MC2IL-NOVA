@@ -2727,17 +2727,17 @@ public static class MetadataResolver
                 selectedFields.Add(field);
             }
 
-            var pointerSize = method.AppContext.Binary.PointerSizeBytes;
-            var fieldSizeMatches = commonFieldType != null
+            var iteratorPointerSize = method.AppContext.Binary.PointerSizeBytes;
+            var iteratorFieldSizeMatches = commonFieldType != null
                 && (commonFieldType.IsValueType
-                    ? TypeSizes.UnboxedSize(commonFieldType, pointerSize) == accessSize
-                    : pointerSize == accessSize);
-            var destinationTypeMatches = commonFieldType != null
+                    ? TypeSizes.UnboxedSize(commonFieldType, iteratorPointerSize) == accessSize
+                    : iteratorPointerSize == accessSize);
+            var iteratorDestinationTypeMatches = commonFieldType != null
                 && (destination.Type == null || IsSameType(destination.Type, commonFieldType));
 
             if (!safe || commonReceiver == null || commonFieldType == null
                 || selectedFields.Count != selection.Block.Predecessors.Count
-                || !fieldSizeMatches || !destinationTypeMatches)
+                || !iteratorFieldSizeMatches || !iteratorDestinationTypeMatches)
                 continue;
 
             while (!usedNumbers.Add(nextNumber))
