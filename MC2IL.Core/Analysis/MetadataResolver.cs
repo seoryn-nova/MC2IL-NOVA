@@ -1258,9 +1258,9 @@ public static class MetadataResolver
                     && method.AppContext.InstructionSet is ArmV7InstructionSet
                     && method.AppContext.MetadataVersion == 24.1f
                     && method.AppContext.Binary.PointerSizeBytes == 4
-                    && instruction.NativeAddress is { } nativeAddress
-                    && (nativeAddress & ~1UL) == 0x01F63AA0UL
-                    && instruction is { OpCode: OpCode.Move, Operands: [LocalVariable classPointer, MemoryOperand
+                    && instruction.NativeAddress is { } pendingHeaderNativeAddress
+                    && (pendingHeaderNativeAddress & ~1UL) == 0x01F63AA0UL
+                    && instruction is { OpCode: OpCode.Move, Operands: [LocalVariable pendingTypeClassPointer, MemoryOperand
                         { Base: LocalVariable receiver, Index: null, Scale: 0, Addend: 0 }] }
                     && receiver.Register.Name.StartsWith("r6", StringComparison.Ordinal)
                     && (instruction.MemoryAccessSize == 4 || instruction.OperandWidth == 32)
@@ -1279,11 +1279,11 @@ public static class MetadataResolver
                         changed = true;
                     }
 
-                    if (classPointer.Type is not RuntimeClassTypeAnalysisContext runtimeClass
+                    if (pendingTypeClassPointer.Type is not RuntimeClassTypeAnalysisContext runtimeClass
                         || !runtimeClass.IsVirtualDispatchOnly
                         || !ReferenceEquals(runtimeClass.RepresentedType, pendingTypeField.FieldType))
                     {
-                        classPointer.Type = new RuntimeClassTypeAnalysisContext(
+                        pendingTypeClassPointer.Type = new RuntimeClassTypeAnalysisContext(
                             pendingTypeField.FieldType, method.DeclaringType!.DeclaringAssembly,
                             isVirtualDispatchOnly: true);
                         changed = true;
@@ -1292,9 +1292,9 @@ public static class MetadataResolver
                     if (method.ShouldTraceFfnovaSemantic)
                         Console.Error.WriteLine(
                             $"[FFNOVA_PENDING_GAME_TYPE_HEADER_PROVEN] method={method.FullName}; "
-                            + $"native=0x{nativeAddress:X8}; receiver={receiver.Name}; "
+                            + $"native=0x{pendingHeaderNativeAddress:X8}; receiver={receiver.Name}; "
                             + $"field={pendingTypeField.DeclaringType.FullName}::{pendingTypeField.Name}@0x{pendingTypeField.Offset:X}; "
-                            + $"classPointer={classPointer.Name}; type={pendingTypeField.FieldType.FullName}");
+                            + $"classPointer={pendingTypeClassPointer.Name}; type={pendingTypeField.FieldType.FullName}");
                 }
 
                 if (method.AppContext.InstructionSet is ArmV7InstructionSet
