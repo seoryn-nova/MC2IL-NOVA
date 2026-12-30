@@ -3560,6 +3560,14 @@ public static class IlGenerator
                 instructions.Add(CilOpCodes.Ldc_I4_0);
                 instructions.Add(CilOpCodes.Conv_I);
                 break;
+            case RuntimeClassTypeAnalysisContext runtimeClass when expectedType?.FullName == "System.RuntimeTypeHandle":
+                // A RuntimeClassTypeAnalysisContext is an Il2CppClass* carrying the
+                // managed type it describes. When the native code passes that value to
+                // Type.GetTypeFromHandle, emit the equivalent managed generic/type token
+                // (ldtoken T) instead of the zero native-pointer placeholder.
+                instructions.Add(CilOpCodes.Ldtoken,
+                    runtimeClass.RepresentedType.ToTypeSignature().ToTypeDefOrRef());
+                break;
             case RuntimeClassTypeAnalysisContext or RgctxTableTypeAnalysisContext
                 or MethodRgctxTableTypeAnalysisContext or StaticFieldStorageTypeAnalysisContext:
                 instructions.Add(CilOpCodes.Ldc_I4_0);

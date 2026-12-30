@@ -761,6 +761,78 @@ public class IlGeneratorTests
     }
 
     [Test]
+    public void RuntimeClassOperandPassedAsRuntimeTypeHandleEmitsLdtokenOfRepresentedType()
+    {
+        var app = MC2ILApi.CurrentAppContext!;
+        var systemTypes = app.SystemTypes;
+        var mscorlib = app.GetAssemblyByName("mscorlib")!;
+        var runtimeTypeHandle = mscorlib.GetTypeByFullName("System.RuntimeTypeHandle")!;
+        var representedType = systemTypes.SystemObjectType;
+        var systemType = systemTypes.SystemTypeType;
+        var systemVoid = systemTypes.SystemVoidType;
+        var runtimeClass = new RuntimeClassTypeAnalysisContext(representedType, app.Assemblies[0]);
+
+        var module = new ModuleDefinition("RuntimeClassTypeHandleArgument.dll",
+            new AssemblyReference("mscorlib", new Version(4, 0, 0, 0)));
+        var objectDefinition = new TypeDefinition("System", "Object", TypeAttributes.Public | TypeAttributes.Class);
+        var typeDefinition = new TypeDefinition("System", "Type",
+            TypeAttributes.Public | TypeAttributes.Class, objectDefinition);
+        var runtimeTypeHandleDefinition = new TypeDefinition("System", "RuntimeTypeHandle",
+            TypeAttributes.Public | TypeAttributes.Sealed,
+            module.CorLibTypeFactory.CorLibScope.CreateTypeReference("System", "ValueType"));
+        var callerTypeDefinition = new TypeDefinition("Tests", "RuntimeClassTypeHandleArgument",
+            TypeAttributes.Public | TypeAttributes.Class, objectDefinition);
+        module.TopLevelTypes.Add(objectDefinition);
+        module.TopLevelTypes.Add(typeDefinition);
+        module.TopLevelTypes.Add(runtimeTypeHandleDefinition);
+        module.TopLevelTypes.Add(callerTypeDefinition);
+
+        representedType.PutExtraData("AsmResolverType", objectDefinition);
+        systemType.PutExtraData("AsmResolverType", typeDefinition);
+        runtimeTypeHandle.PutExtraData("AsmResolverType", runtimeTypeHandleDefinition);
+
+        var targetDefinition = new MethodDefinition(
+            "GetTypeFromHandle",
+            MethodAttributes.Public | MethodAttributes.Static,
+            MethodSignature.CreateStatic(typeDefinition.ToTypeSignature(),
+                [runtimeTypeHandleDefinition.ToTypeSignature()]));
+        typeDefinition.Methods.Add(targetDefinition);
+
+        var targetContext = new InjectedMethodAnalysisContext(
+            systemType, "GetTypeFromHandle", systemType,
+            ReflectionMethodAttributes.Public | ReflectionMethodAttributes.Static,
+            [runtimeTypeHandle]);
+        targetContext.PutExtraData("AsmResolverMethod", targetDefinition);
+
+        var callerDefinition = new MethodDefinition(
+            "Invoke",
+            MethodAttributes.Public | MethodAttributes.Static,
+            MethodSignature.CreateStatic(typeDefinition.ToTypeSignature()));
+        callerTypeDefinition.Methods.Add(callerDefinition);
+        var caller = new InjectedMethodAnalysisContext(
+            systemTypes.SystemObjectType, "Invoke", systemType,
+            ReflectionMethodAttributes.Public | ReflectionMethodAttributes.Static, []);
+        var result = new LocalVariable("result", new Register(null, "r0"), systemType);
+        caller.ControlFlowGraph = new ISILControlFlowGraph([
+            new Instruction(0, OpCode.Call, targetContext, result, runtimeClass),
+            new Instruction(1, OpCode.Return, result)
+        ]);
+        caller.Locals = [result];
+        caller.ParameterLocals = [];
+        caller.AnalysisWarnings = [];
+
+        IlGenerator.GenerateIl(caller, callerDefinition);
+
+        var generated = callerDefinition.CilMethodBody!.Instructions;
+        Assert.That(generated.Count(instruction => instruction.OpCode == CilOpCodes.Ldtoken), Is.EqualTo(1));
+        Assert.That(generated.Any(instruction => instruction.OpCode == CilOpCodes.Ldc_I4_0), Is.False);
+        Assert.That(generated.Count(instruction => instruction.OpCode == CilOpCodes.Call), Is.EqualTo(1));
+        Assert.That(generated.Any(instruction => instruction.OpCode == CilOpCodes.Call
+            && ReferenceEquals(instruction.Operand, targetDefinition)), Is.True);
+        Assert.That(callerDefinition.CilMethodBody.ComputeMaxStack(), Is.GreaterThanOrEqualTo(1));
+    }
+
+    [Test]
     public void TypeOperandPassedAsSystemTypeStillMaterializesTypeObject()
     {
         var app = MC2ILApi.CurrentAppContext!;
