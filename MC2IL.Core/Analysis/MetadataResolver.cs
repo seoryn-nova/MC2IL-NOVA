@@ -4534,6 +4534,51 @@ public static class MetadataResolver
                     $"op={instruction.OpCode}; receiverIndex={receiverIndex}; operands=[{operandDump}]");
             }
 
+            if (method.FullName == "COW.COWGameEntry::RefreshConfigData"
+                && targetMethod.Name is "LoadCSVNoCache" or "LoadCSV")
+            {
+                string DescribeReceiverChain(
+                    LocalVariable local,
+                    int depth,
+                    HashSet<LocalVariable> visiting)
+                {
+                    var head = $"{local.Name}:{local.Type?.FullName ?? "<untyped>"}"
+                        + $"[reg={local.Register},isThis={local.IsThis}]";
+                    if (depth >= 5 || !visiting.Add(local))
+                        return head;
+                    if (!definitionMap.TryGetValue(local, out var definition))
+                        return head + " <- <multiple-or-no-def>";
+
+                    var sources = definition.Operands.Skip(1).OfType<LocalVariable>().ToArray();
+                    var sourceText = sources.Length == 0
+                        ? "<no-local-sources>"
+                        : string.Join(" | ", sources.Select(source =>
+                            DescribeReceiverChain(source, depth + 1, visiting)));
+                    visiting.Remove(local);
+                    return head + $" <- {definition}; sources=[{sourceText}]";
+                }
+
+                var receiverChain = receiver is null
+                    ? "<receiver-not-local>"
+                    : DescribeReceiverChain(receiver, 0, new HashSet<LocalVariable>());
+                var configOperands = string.Join(" || ", instruction.Operands.Select((operand, index) =>
+                {
+                    if (operand is LocalVariable local)
+                    {
+                        var definition = definitionMap.TryGetValue(local, out var definingInstruction)
+                            ? definingInstruction.ToString()
+                            : "<multiple-or-no-def>";
+                        return $"arg{index}={local}; type={local.Type?.FullName}; reg={local.Register}; def={definition}";
+                    }
+                    return $"arg{index}={operand}; type={operand.GetType().Name}";
+                }));
+                System.Console.Error.WriteLine(
+                    $"[FFNOVA_CONFIG_RECEIVER_DIAG] caller={method.FullNameWithSignature}; "
+                    + $"target={targetMethod.FullNameWithSignature}; ptr=0x{targetMethod.UnderlyingPointer:X8}; "
+                    + $"op={instruction.OpCode}; receiverIndex={receiverIndex}; receiverChain={receiverChain}; "
+                    + $"operands=[{configOperands}]");
+            }
+
             var originalTarget = instruction.OriginalUnresolvedCallTarget;
             var restored = instruction.RestoreOriginalUnresolvedCall();
             method.AddWarning(
