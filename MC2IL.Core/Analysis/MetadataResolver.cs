@@ -6039,11 +6039,13 @@ public static class MetadataResolver
         out LocalVariable receiver,
         out bool edgeMeansNonNull)
     {
-        receiver = null!;
-        edgeMeansNonNull = false;
-        return Resolve(definition, predicateTrueEdge, new HashSet<LocalVariable>());
+        var result = Resolve(definition, predicateTrueEdge, new HashSet<LocalVariable>());
+        receiver = result.Receiver!;
+        edgeMeansNonNull = result.EdgeMeansNonNull;
+        return result.Success;
 
-        bool Resolve(Instruction current, bool trueEdge, HashSet<LocalVariable> visited)
+        (bool Success, LocalVariable? Receiver, bool EdgeMeansNonNull) Resolve(
+            Instruction current, bool trueEdge, HashSet<LocalVariable> visited)
         {
             if (current is { OpCode: OpCode.Not, Operands: [_, LocalVariable negated] }
                 && definitions.TryGetValue(negated, out var negatedDefinition)
@@ -6060,17 +6062,15 @@ public static class MetadataResolver
                     OpCode: OpCode.CheckEqual or OpCode.CheckNotEqual,
                     Operands: [_, var lhs, var rhs]
                 })
-                return false;
+                return (false, null, false);
 
             var local = lhs is Immediate { Value: 0 } ? rhs as LocalVariable
                 : rhs is Immediate { Value: 0 } ? lhs as LocalVariable
                 : null;
             if (local == null)
-                return false;
+                return (false, null, false);
 
-            receiver = local;
-            edgeMeansNonNull = (current.OpCode == OpCode.CheckNotEqual) == trueEdge;
-            return true;
+            return (true, local, (current.OpCode == OpCode.CheckNotEqual) == trueEdge);
         }
     }
 
