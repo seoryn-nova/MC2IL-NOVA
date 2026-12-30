@@ -483,6 +483,48 @@ public class VirtualDispatchLoadRecoveryTests
     }
 
     [Test]
+    public void TreatsVTableLoadAsDeadWhenMovePhiCycleHasNoObservableConsumer()
+    {
+        var klass = Local("klass");
+        var methodInfo = Local("methodInfo");
+        var stackCopy = new LocalVariable("stackCopy", new Register(null, "stack_44"));
+        var mergedA = Local("mergedA");
+        var mergedB = Local("mergedB");
+        var otherA = Local("otherA");
+        var otherB = Local("otherB");
+        var source = new Instruction(10, OpCode.Move, methodInfo,
+            new MemoryOperand(klass, null, 0x1A4)) { MemoryAccessSize = 4 };
+        var copy = new Instruction(11, OpCode.Move, stackCopy, methodInfo);
+        var phiA = new Instruction(12, OpCode.Phi, mergedA, stackCopy, mergedB, otherA);
+        var phiB = new Instruction(13, OpCode.Phi, mergedB, mergedA, otherB);
+        var ret = new Instruction(14, OpCode.Return);
+
+        Assert.That(MetadataResolver.HasOnlyRemovableMoveConsumers(
+            [source, copy, phiA, phiB, ret], source, methodInfo), Is.True);
+    }
+
+    [Test]
+    public void KeepsVTableLoadWhenMovePhiCycleReachesAnObservableCall()
+    {
+        var klass = Local("klass");
+        var methodInfo = Local("methodInfo");
+        var stackCopy = new LocalVariable("stackCopy", new Register(null, "stack_44"));
+        var mergedA = Local("mergedA");
+        var mergedB = Local("mergedB");
+        var otherA = Local("otherA");
+        var otherB = Local("otherB");
+        var source = new Instruction(10, OpCode.Move, methodInfo,
+            new MemoryOperand(klass, null, 0x1A4)) { MemoryAccessSize = 4 };
+        var copy = new Instruction(11, OpCode.Move, stackCopy, methodInfo);
+        var phiA = new Instruction(12, OpCode.Phi, mergedA, stackCopy, mergedB, otherA);
+        var phiB = new Instruction(13, OpCode.Phi, mergedB, mergedA, otherB);
+        var call = new Instruction(14, OpCode.CallVoid, Imm(0x1000), mergedB);
+
+        Assert.That(MetadataResolver.HasOnlyRemovableMoveConsumers(
+            [source, copy, phiA, phiB, call], source, methodInfo), Is.False);
+    }
+
+    [Test]
     public void KeepsVTableLoadWhenPhiValueReachesAnObservableCall()
     {
         var klass = Local("klass");
