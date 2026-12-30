@@ -1296,6 +1296,48 @@ public static class MetadataResolver
                         }
                     }
                     TracePendingTypeDefinitions(local, 0);
+                    var phiLocations = BuildInstructionLocationMap(method.ControlFlowGraph!);
+                    var pendingNodes = new HashSet<LocalVariable>();
+                    void TracePendingPhiEdges(LocalVariable current, int depth)
+                    {
+                        if (depth > 5 || !pendingNodes.Add(current))
+                            return;
+                        foreach (var definition in instructions.Where(candidate =>
+                                     ReferenceEquals(candidate.Destination, current)))
+                        {
+                            if (definition.OpCode == OpCode.Phi
+                                && phiLocations.TryGetValue(definition, out var phiLocation))
+                            {
+                                var block = phiLocation.Block;
+                                TraceFfnovaFieldResolution(method,
+                                    $"PENDING_TYPE_PHI_BLOCK local={current.Name}; phiIndex={phiLocation.Index}; "
+                                    + $"block=B{block.ID}; predecessors=[{string.Join(",", block.Predecessors.Select(p => p.ID))}]; "
+                                    + $"successors=[{string.Join(",", block.Successors.Select(p => p.ID))}]; "
+                                    + $"operandCount={definition.Operands.Count}");
+                                for (var predecessorIndex = 0;
+                                     predecessorIndex < block.Predecessors.Count;
+                                     predecessorIndex++)
+                                {
+                                    var predecessor = block.Predecessors[predecessorIndex];
+                                    var incoming = predecessorIndex + 1 < definition.Operands.Count
+                                        ? definition.Operands[predecessorIndex + 1] : null;
+                                    TraceFfnovaFieldResolution(method,
+                                        $"PENDING_TYPE_PHI_EDGE phiLocal={current.Name}; slot={predecessorIndex}; "
+                                        + $"pred=B{predecessor.ID}; succ=[{string.Join(",", predecessor.Successors.Select(p => p.ID))}]; "
+                                        + $"terminator={predecessor.Instructions.LastOrDefault()}; incoming={incoming}; "
+                                        + $"recent=[{string.Join(" || ", predecessor.Instructions.TakeLast(5).Select(x => x.ToString()))}]");
+                                    if (incoming is LocalVariable incomingLocal)
+                                        TracePendingPhiEdges(incomingLocal, depth + 1);
+                                }
+                            }
+                            else
+                            {
+                                foreach (var source in definition.Sources.OfType<LocalVariable>())
+                                    TracePendingPhiEdges(source, depth + 1);
+                            }
+                        }
+                    }
+                    TracePendingPhiEdges(local, 0);
                 }
                 // The SceneChange branch materializes the same stack local from
                 // this + 0x18 in mutually exclusive paths, then loads it at ISIL 310.
