@@ -275,4 +275,93 @@ public class MetadataResolverStaticFieldIndexTests
         Assert.That(MetadataResolver.IsSameType(pointerA, byRefA), Is.False);
     }
 
+    [Test]
+    public void ResolvesStaleArmV7IteratorPhiWhenAllUniqueInputsAgree()
+    {
+        var app = _appContext;
+        var systemTypes = app.SystemTypes;
+        var assembly = new AssemblyAnalysisContext(null, app);
+        var iteratorType = new InjectedTypeAnalysisContext(
+            assembly, "GCommon", "<LoadPreloadResource>c__Iterator2",
+            systemTypes.SystemObjectType,
+            System.Reflection.TypeAttributes.Public | System.Reflection.TypeAttributes.Class);
+        var receiver = new LocalVariable("this", new Register(0, "r0"), iteratorType)
+        {
+            IsThis = true
+        };
+        var seed = new LocalVariable("seed", new Register(6, "r6_v0"));
+        var merged = new LocalVariable("merged", new Register(6, "r6_v1"));
+        var loopBack = new LocalVariable("loopBack", new Register(6, "r6_v2"));
+
+        var seedDefinition = new Instruction(1, OpCode.Add, seed, receiver, new Immediate(32))
+        {
+            OperandWidth = 32
+        };
+        var phiDefinition = new Instruction(-1, OpCode.Phi, merged, seed, loopBack);
+        var loopDefinition = new Instruction(2, OpCode.Move, loopBack, merged);
+        var definitions = new Dictionary<LocalVariable, Instruction[]>
+        {
+            [seed] = [seedDefinition],
+            [merged] = [phiDefinition],
+            [loopBack] = [loopDefinition]
+        };
+
+        var resolved = MetadataResolver.TryResolveArmV7ThisAddressFromUniqueDefinitions(
+            merged, definitions, iteratorType, out var resolvedReceiver, out var offset);
+
+        Assert.That(resolved, Is.True);
+        Assert.That(resolvedReceiver, Is.SameAs(receiver));
+        Assert.That(offset, Is.EqualTo(32));
+    }
+
+    [Test]
+    public void RejectsStaleArmV7IteratorPhiWhenInputsDisagreeOrAreAmbiguous()
+    {
+        var app = _appContext;
+        var systemTypes = app.SystemTypes;
+        var assembly = new AssemblyAnalysisContext(null, app);
+        var iteratorType = new InjectedTypeAnalysisContext(
+            assembly, "GCommon", "<LoadPreloadResource>c__Iterator2",
+            systemTypes.SystemObjectType,
+            System.Reflection.TypeAttributes.Public | System.Reflection.TypeAttributes.Class);
+        var receiver = new LocalVariable("this", new Register(0, "r0"), iteratorType)
+        {
+            IsThis = true
+        };
+        var firstSeed = new LocalVariable("firstSeed", new Register(6, "r6_v0"));
+        var differentSeed = new LocalVariable("differentSeed", new Register(6, "r6_v1"));
+        var merged = new LocalVariable("merged", new Register(6, "r6_v2"));
+        var firstDefinition = new Instruction(1, OpCode.Add, firstSeed, receiver, new Immediate(32))
+        {
+            OperandWidth = 32
+        };
+        var differentDefinition = new Instruction(2, OpCode.Add, differentSeed, receiver, new Immediate(52))
+        {
+            OperandWidth = 32
+        };
+        var phiDefinition = new Instruction(-1, OpCode.Phi, merged, firstSeed, differentSeed);
+        var conflictingDefinitions = new Dictionary<LocalVariable, Instruction[]>
+        {
+            [firstSeed] = [firstDefinition],
+            [differentSeed] = [differentDefinition],
+            [merged] = [phiDefinition]
+        };
+
+        Assert.That(
+            MetadataResolver.TryResolveArmV7ThisAddressFromUniqueDefinitions(
+                merged, conflictingDefinitions, iteratorType, out _, out _),
+            Is.False);
+
+        var ambiguousDefinitions = new Dictionary<LocalVariable, Instruction[]>
+        {
+            [firstSeed] = [firstDefinition, differentDefinition],
+            [differentSeed] = [differentDefinition],
+            [merged] = [phiDefinition]
+        };
+        Assert.That(
+            MetadataResolver.TryResolveArmV7ThisAddressFromUniqueDefinitions(
+                merged, ambiguousDefinitions, iteratorType, out _, out _),
+            Is.False);
+    }
+
 }
