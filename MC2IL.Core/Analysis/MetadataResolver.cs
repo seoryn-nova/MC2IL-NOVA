@@ -5807,6 +5807,12 @@ public static class MetadataResolver
     {
         var pointerSize = method.AppContext.Binary.PointerSizeBytes;
         var vtableOffset = GetVTableOffset(method.AppContext);
+        // This exact Unity 2018.4 helper is fingerprinted in the original
+        // Free Fire 1.62.2 binary. It consumes only R0 (Il2CppClass*);
+        // stale caller stack words are not managed arguments to that helper.
+        var verifiedArmV7ClassInitHelper =
+            MetadataInitGuardRemover.IsVerifiedArmV7ClassInitHelperTarget(
+                method.AppContext, 0x00775150);
         var invokeDataSize = 2L * pointerSize;
         var changed = false;
         var traceVTable = method.FullName == "COW.COWGameEntry::RefreshConfigData"
@@ -6131,7 +6137,9 @@ public static class MetadataResolver
                 return false;
             }
 
-            var onlyCopies = HasOnlyRemovableMoveConsumers(instructions, candidate, value);
+            var onlyCopies = HasOnlyRemovableMoveConsumers(
+                instructions, candidate, value,
+                allowVerifiedArmV7ClassInitHelperTrailingArguments: verifiedArmV7ClassInitHelper);
             if (traceVTable
                 && method.FullName == "GCommon.GameEngine+<LoadGameProcess>c__Iterator3::MoveNext"
                 && candidate is { OpCode: OpCode.Move, Operands: [LocalVariable, MemoryOperand checkedRead] }
@@ -6468,10 +6476,34 @@ public static class MetadataResolver
         return entryOffset >= 0 && (fieldOffset == 0 || fieldOffset == pointerSize);
     }
 
+    internal static bool IsUnusedVerifiedArmV7ClassInitHelperTrailingArgument(
+        Instruction consumer, LocalVariable local)
+    {
+        if (!consumer.IsCall
+            || consumer.Operands.FirstOrDefault() is not Immediate target
+            || target.UnsignedValue != 0x00775150)
+            return false;
+
+        // [target, result, arg0, ...] for Call; [target, arg0, ...] for CallVoid.
+        // The verified helper consumes arg0 only. If this local aliases arg0 as
+        // well as a trailing word, its use is not dead and must remain live.
+        var firstArgumentIndex = consumer.OpCode == OpCode.CallVoid ? 1 : 2;
+        if (consumer.Operands.Count <= firstArgumentIndex
+            || ReferenceEquals(consumer.Operands[firstArgumentIndex], local))
+            return false;
+
+        for (var i = firstArgumentIndex + 1; i < consumer.Operands.Count; i++)
+            if (ReferenceEquals(consumer.Operands[i], local))
+                return true;
+
+        return false;
+    }
+
     internal static bool HasOnlyRemovableMoveConsumers(
         IReadOnlyList<Instruction> instructions,
         Instruction sourceInstruction,
-        LocalVariable sourceLocal)
+        LocalVariable sourceLocal,
+        bool allowVerifiedArmV7ClassInitHelperTrailingArguments = false)
     {
         return AreAllConsumersRemovableCopies(sourceLocal, new HashSet<LocalVariable>());
 
@@ -6485,6 +6517,8 @@ public static class MetadataResolver
                 foreach (var consumer in instructions)
                 {
                     if (consumer == sourceInstruction
+                        || allowVerifiedArmV7ClassInitHelperTrailingArguments
+                            && IsUnusedVerifiedArmV7ClassInitHelperTrailingArgument(consumer, local)
                         || !DeadCodeEliminator.UsedLocals(consumer).Any(used => ReferenceEquals(used, local)))
                         continue;
 
