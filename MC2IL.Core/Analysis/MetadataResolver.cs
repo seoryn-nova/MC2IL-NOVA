@@ -4872,14 +4872,43 @@ public static class MetadataResolver
             var block = homeBlocks[call];
             var first = block.Instructions.IndexOf(klassRead);
             var last = block.Instructions.IndexOf(call);
-            if (first < 0 || first >= last)
-            {
-                TraceVTable($"COLLECT_SKIP bad-order block={block.ID}; first={first}; last={last}; klassRead={klassRead}; call={call}");
-                return;
-            }
-
             var checkedReceiver = klassRead.Operands[1] is MemoryOperand { Base: LocalVariable receiver }
                 && HasDirectNonNullEdge(block, receiver);
+
+            if (first < 0 || first >= last)
+            {
+                var splitBlockVerified = klassRead.Operands[1] is MemoryOperand
+                    { Base: LocalVariable splitReceiver }
+                    && ReferenceEquals(splitReceiver, receiver)
+                    && IsVerifiedArmV7SplitBlockDispatchRead(
+                        method.ControlFlowGraph!, klassRead, call, splitReceiver, definitions);
+
+                TraceVTable($"COLLECT_SPLIT_BLOCK block={block.ID}; klassBlock="
+                    + $"{(homeBlocks.TryGetValue(klassRead, out var classBlock) ? classBlock.ID : -1)}; "
+                    + $"first={first}; last={last}; checkedReceiver={checkedReceiver}; "
+                    + $"verified={splitBlockVerified}; preds=[{string.Join(",", block.Predecessors.Select(x => x.ID))}]; "
+                    + $"klassRead={klassRead}; call={call}");
+
+                if (!splitBlockVerified)
+                    return;
+
+                // The class header was loaded in the unique null-check predecessor.
+                // The call has already become a managed virtual call and carries its own
+                // null check. Mark only vtable-entry reads from this exact Il2CppClass
+                // whose produced locals have no remaining consumers. DCE keeps any load
+                // that still feeds another observable operation.
+                if (klassRead.Destination is not LocalVariable splitClassPointer)
+                    return;
+
+                foreach (var candidate in instructions)
+                    if (IsDeadVTableEntryLoad(candidate, splitClassPointer))
+                        discardableDispatchLoads.Add(candidate);
+
+                discardableDispatchLoads.Add(klassRead);
+                TraceVTable($"COLLECT_SPLIT_ACCEPT klassRead={klassRead}; deadVtableReads="
+                    + $"{discardableDispatchLoads.Count}; classPointer={splitClassPointer}");
+                return;
+            }
             TraceVTable($"COLLECT_BEGIN block={block.ID}; first={first}; last={last}; predecessors={string.Join(",", block.Predecessors.Select(x => x.ID))}; checkedReceiver={checkedReceiver}; targetRead={targetRead}; methodInfoRead={methodInfoRead}");
             for (var i = first + 1; i < last; i++)
             {
@@ -5032,6 +5061,47 @@ public static class MetadataResolver
             ReferenceEquals(firstArgument, receiver) && secondArgument is Immediate { Value: 0 }
             || ReferenceEquals(secondArgument, receiver) && firstArgument is Immediate { Value: 0 };
         return exactArguments && predicateTrueEdge;
+    }
+
+    internal static bool IsVerifiedArmV7SplitBlockDispatchRead(
+        ISILControlFlowGraph cfg,
+        Instruction classRead,
+        Instruction call,
+        LocalVariable receiver,
+        IReadOnlyDictionary<LocalVariable, Instruction> definitions)
+    {
+        if (classRead is not
+                { OpCode: OpCode.Move, Operands: [LocalVariable, MemoryOperand
+                    { Base: LocalVariable classReceiver, Index: null, Scale: 0, Addend: 0 }] }
+            || !ReferenceEquals(classReceiver, receiver))
+            return false;
+
+        Block? classBlock = null;
+        Block? callBlock = null;
+        foreach (var block in cfg.Blocks)
+        {
+            if (block.Instructions.Contains(classRead))
+                classBlock = block;
+            if (block.Instructions.Contains(call))
+                callBlock = block;
+        }
+
+        if (classBlock == null || callBlock == null || ReferenceEquals(classBlock, callBlock)
+            || callBlock.Predecessors is not [var guard]
+            || !ReferenceEquals(guard, classBlock)
+            || guard.Successors.Count != 2
+            || !guard.Successors.Contains(callBlock)
+            || guard.Instructions.LastOrDefault() is not
+                { OpCode: OpCode.ConditionalJump, Operands: [Block taken, LocalVariable predicate] }
+            || !definitions.TryGetValue(predicate, out var comparison))
+            return false;
+
+        var readIndex = guard.Instructions.IndexOf(classRead);
+        var branchIndex = guard.Instructions.Count - 1;
+        if (readIndex < 0 || readIndex >= branchIndex)
+            return false;
+
+        return IsNonNullGuardEdge(comparison, receiver, predicateTrueEdge: ReferenceEquals(taken, callBlock));
     }
 
     private static MethodAnalysisContext? ResolveVTableSlot(ApplicationAnalysisContext appContext, TypeAnalysisContext type, int slot)
