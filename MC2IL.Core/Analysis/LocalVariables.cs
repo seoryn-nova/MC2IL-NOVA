@@ -1419,7 +1419,8 @@ public static class LocalVariables
         // direct use is a 32-bit compare. A pointer/reference used for field access, calls,
         // memory addressing, or arbitrary arithmetic cannot satisfy this condition.
         var consumers = instructions.Where(instruction => instruction != phi
-            && instruction.Operands.Skip(1).Any(operand => ReferenceEquals(operand, destination)))
+            && DeadCodeEliminator.UsedLocals(instruction)
+                .Any(local => ReferenceEquals(local, destination)))
             .ToArray();
         if (consumers.Length == 0
             || consumers.Any(instruction =>
