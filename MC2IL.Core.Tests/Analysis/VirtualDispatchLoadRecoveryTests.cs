@@ -364,6 +364,107 @@ public class VirtualDispatchLoadRecoveryTests
     }
 
     [Test]
+    public void RewritesIsInstanceWhenSourceAndTargetAreTheSameReferenceType()
+    {
+        var context = TestGameLoader.LoadSimple2022Game();
+        var stringType = context.SystemTypes.SystemStringType;
+        var source = new LocalVariable("source", new Register(null, "r0"), stringType);
+        var destination = Local("castResult");
+        var cast = new Instruction(1, OpCode.IsInstance, destination, source, stringType);
+
+        Assert.That(MetadataResolver.TryRewriteIdentityIsInstance(cast), Is.True);
+        Assert.That(cast.OpCode, Is.EqualTo(OpCode.Move));
+        Assert.That(cast.Operands[0], Is.SameAs(destination));
+        Assert.That(cast.Operands[1], Is.SameAs(source));
+    }
+
+    [Test]
+    public void DoesNotRewriteIsInstanceForDifferentOrValueTypes()
+    {
+        var context = TestGameLoader.LoadSimple2022Game();
+        var source = new LocalVariable("source", new Register(null, "r0"),
+            context.SystemTypes.SystemObjectType);
+        var destination = Local("castResult");
+        var differentType = new Instruction(1, OpCode.IsInstance, destination, source,
+            context.SystemTypes.SystemStringType);
+        var valueSource = new LocalVariable("value", new Register(null, "r1"),
+            context.SystemTypes.SystemInt32Type);
+        var valueCast = new Instruction(2, OpCode.IsInstance, Local("valueCast"),
+            valueSource, context.SystemTypes.SystemInt32Type);
+
+        Assert.That(MetadataResolver.TryRewriteIdentityIsInstance(differentType), Is.False);
+        Assert.That(MetadataResolver.TryRewriteIdentityIsInstance(valueCast), Is.False);
+        Assert.That(differentType.OpCode, Is.EqualTo(OpCode.IsInstance));
+        Assert.That(valueCast.OpCode, Is.EqualTo(OpCode.IsInstance));
+    }
+
+    private static (ISILControlFlowGraph Graph, Instruction LaterBranch, Block InvalidCastBlock)
+        BuildDominatedRepeatedNullCheck(bool hasNonNullGuard)
+    {
+        var receiver = Local("createdView");
+        var firstCondition = Local("createdViewNotNull");
+        var castResult = Local("castResult");
+        var laterCondition = Local("castResultIsNull");
+        var nonNullBlock = new Instruction(3, OpCode.Nop);
+        var invalidCastLabel = new Instruction(8, OpCode.Nop);
+        var firstComparison = new Instruction(1, OpCode.CheckNotEqual,
+            firstCondition, receiver, Imm(0));
+        var laterBranch = new Instruction(6, OpCode.ConditionalJump,
+            invalidCastLabel, laterCondition);
+        var laterComparison = new Instruction(5, OpCode.CheckEqual,
+            laterCondition, castResult, Imm(0));
+
+        var instructions = new List<Instruction>();
+        if (hasNonNullGuard)
+        {
+            instructions.Add(firstComparison);
+            instructions.Add(new Instruction(2, OpCode.ConditionalJump, nonNullBlock, firstCondition));
+            instructions.Add(new Instruction(2, OpCode.Throw));
+        }
+        else
+        {
+            instructions.Add(new Instruction(2, OpCode.Jump, nonNullBlock));
+        }
+
+        instructions.Add(nonNullBlock);
+        instructions.Add(new Instruction(4, OpCode.Move, castResult, receiver));
+        instructions.Add(laterComparison);
+        instructions.Add(laterBranch);
+        instructions.Add(new Instruction(7, OpCode.Return, castResult));
+        instructions.Add(invalidCastLabel);
+        var classPointer = Local("runtimeClass");
+        instructions.Add(new Instruction(9, OpCode.Move, classPointer,
+            new MemoryOperand(receiver, null, 0)) { MemoryAccessSize = 4 });
+        instructions.Add(new Instruction(10, OpCode.Throw));
+
+        var graph = new ISILControlFlowGraph(instructions);
+        var invalidBlock = graph.Blocks.First(block => block.Instructions.Contains(invalidCastLabel));
+        return (graph, laterBranch, invalidBlock);
+    }
+
+    [Test]
+    public void RemovesNullFailureBranchAfterDominatingNonNullGuardAndIdentityCopy()
+    {
+        var (graph, laterBranch, invalidBlock) = BuildDominatedRepeatedNullCheck(
+            hasNonNullGuard: true);
+
+        Assert.That(MetadataResolver.SimplifyDominatedNullCheckBranches(graph), Is.EqualTo(1));
+        Assert.That(laterBranch.OpCode, Is.EqualTo(OpCode.Jump));
+        Assert.That(graph.Blocks, Does.Not.Contain(invalidBlock));
+    }
+
+    [Test]
+    public void KeepsNullFailureBranchWhenNoNonNullGuardDominates()
+    {
+        var (graph, laterBranch, invalidBlock) = BuildDominatedRepeatedNullCheck(
+            hasNonNullGuard: false);
+
+        Assert.That(MetadataResolver.SimplifyDominatedNullCheckBranches(graph), Is.EqualTo(0));
+        Assert.That(laterBranch.OpCode, Is.EqualTo(OpCode.ConditionalJump));
+        Assert.That(graph.Blocks, Does.Contain(invalidBlock));
+    }
+
+    [Test]
     public void RecognizesOnlyPointerSizedReadsFromVirtualInvokeDataPairs()
     {
         var klass = Local("klass");
