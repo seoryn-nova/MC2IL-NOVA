@@ -513,10 +513,13 @@ public static class MetadataInitGuardRemover
         for (var i = 0; i < block.Instructions.Count - 1; i++)
         {
             var instruction = block.Instructions[i];
-            if (instruction.OpCode == OpCode.Nop || IsSideEffectFree(instruction))
+            if (instruction.OpCode == OpCode.Nop)
                 continue;
 
-            if (instruction is not
+            // A memory Move is not covered by IsSideEffectFree: recognize the
+            // one proven cctor_finished read first, and reject every other memory
+            // access rather than accidentally treating a load as a local copy.
+            if (instruction is
                 {
                     OpCode: OpCode.Move,
                     MemoryAccessSize: 4,
@@ -527,12 +530,20 @@ public static class MetadataInitGuardRemover
                             Scale: 0,
                             Addend: var fieldOffset
                         }]
-                }
-                || fieldOffset != cctorFinishedOffset
-                || !ReferenceEquals(
-                    FollowCopies(fieldClass, definitions),
-                    FollowCopies(classPointer, definitions))
-                || ++finishedReadCount > 1)
+                })
+            {
+                if (fieldOffset != cctorFinishedOffset
+                    || !ReferenceEquals(
+                        FollowCopies(fieldClass, definitions),
+                        FollowCopies(classPointer, definitions))
+                    || ++finishedReadCount > 1)
+                    return false;
+
+                continue;
+            }
+
+            if (instruction is { OpCode: OpCode.Move, Operands: [LocalVariable, MemoryOperand] }
+                || !IsSideEffectFree(instruction))
                 return false;
         }
 
