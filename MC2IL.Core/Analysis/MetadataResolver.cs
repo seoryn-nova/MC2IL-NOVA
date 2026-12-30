@@ -3719,7 +3719,9 @@ public static class MetadataResolver
             || resolvedReceiver == null
             || resolvedOffset is < 0 or > int.MaxValue)
         {
-            if (method.ShouldTraceFfnovaSemantic)
+            if (method.ShouldTraceFfnovaSemantic
+                && method.UnderlyingPointer == 0x01F639E8
+                && method.FullName == "GCommon.GameEngine::LoadAndRun")
                 Console.WriteLine(
                     $"[FFNOVA_LOAD_AND_RUN_FIELD_ADDRESS_REJECTED] method={method.FullName}; "
                     + $"address={address.Name}; use={useInstruction.Index}; "
@@ -4999,6 +5001,7 @@ public static class MetadataResolver
         var invokeDataSize = 2L * pointerSize;
         var changed = false;
         var traceVTable = method.FullName == "COW.COWGameEntry::RefreshConfigData"
+            || method.FullName == "GCommon.GameEngine::LoadAndRun"
             || method.FullName == "GCommon.GameEngine+<LoadGameProcess>c__Iterator3::MoveNext";
         var traceVTableCount = 0;
         void TraceVTable(string message)

@@ -504,6 +504,17 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         MetadataResolver.ResolveFieldOffsets(this);
         TraceFfnovaSemantic("FIELD_OFFSETS_RESOLVED");
         TraceFfnovaCallTargets("FIELD_OFFSETS_RESOLVED");
+
+        // ARMv7 object-header reads are typed as virtual-dispatch-only runtime-class
+        // handles by ResolveFieldOffsets. Resolve their vtable calls only after those
+        // managed receiver types are known; the earlier ResolveAll pass cannot see them.
+        if (MetadataResolver.ResolveVirtualCalls(this))
+        {
+            TraceFfnovaCallTargets("LATE_VIRTUAL_DISPATCH_RECOVERY");
+            MetadataResolver.RevalidatePostSsaInstanceCallReceivers(this);
+            DeadCodeEliminator.Run(this);
+            TraceFfnovaCallTargets("LATE_VIRTUAL_DISPATCH_VALIDATION");
+        }
         FloatLiteralRecovery.RecoverTypedBitCopies(this);
         Arm64FloatFieldAddressRecovery.Run(this);
         ValueTypeReceiverRecovery.ResolveRefArgumentFieldAddresses(this);
