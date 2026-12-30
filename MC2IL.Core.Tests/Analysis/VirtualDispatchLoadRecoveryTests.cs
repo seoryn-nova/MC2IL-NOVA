@@ -297,6 +297,73 @@ public class VirtualDispatchLoadRecoveryTests
     }
 
     [Test]
+    public void AllowsPreservedFieldReadOnThisBeforeUncheckedVirtualDispatch()
+    {
+        var context = TestGameLoader.LoadSimple2022Game();
+        var field = new FieldAnalysisContext(null, context.SystemTypes.SystemObjectType)
+        {
+            OverrideAttributes = System.Reflection.FieldAttributes.Public,
+            OverrideFieldType = context.SystemTypes.SystemInt32Type
+        };
+        var thisLocal = Local("this");
+        thisLocal.IsThis = true;
+        var alias = Local("thisAlias");
+        var value = Local("fieldValue");
+        var copy = new Instruction(0, OpCode.Move, alias, thisLocal);
+        var read = new Instruction(1, OpCode.Move, value, new FieldReference(field, alias, 0x18));
+        var definitions = new Dictionary<LocalVariable, Instruction> { [alias] = copy };
+
+        Assert.That(MetadataResolver.IsArmV7SafeDispatchFieldLoad(
+            read, Local("currentGame"), dispatchReceiverNonNull: false,
+            pointerSize: 4, definitions), Is.True);
+    }
+
+    [Test]
+    public void RejectsFieldReadOnUnrelatedPotentiallyNullObjectBeforeDispatch()
+    {
+        var context = TestGameLoader.LoadSimple2022Game();
+        var field = new FieldAnalysisContext(null, context.SystemTypes.SystemObjectType)
+        {
+            OverrideAttributes = System.Reflection.FieldAttributes.Public,
+            OverrideFieldType = context.SystemTypes.SystemInt32Type
+        };
+        var unrelated = Local("unrelated");
+        var dispatchReceiver = Local("currentGame");
+        var value = Local("fieldValue");
+        var read = new Instruction(1, OpCode.Move, value, new FieldReference(field, unrelated, 0x18));
+        var definitions = new Dictionary<LocalVariable, Instruction>();
+
+        Assert.That(MetadataResolver.IsArmV7SafeDispatchFieldLoad(
+            read, dispatchReceiver, dispatchReceiverNonNull: false,
+            pointerSize: 4, definitions), Is.False);
+        Assert.That(MetadataResolver.IsArmV7SafeDispatchFieldLoad(
+            read, dispatchReceiver, dispatchReceiverNonNull: true,
+            pointerSize: 4, definitions), Is.False);
+    }
+
+    [Test]
+    public void AllowsFieldReadOnDispatchReceiverOnlyWhenReceiverWasAlreadyChecked()
+    {
+        var context = TestGameLoader.LoadSimple2022Game();
+        var field = new FieldAnalysisContext(null, context.SystemTypes.SystemObjectType)
+        {
+            OverrideAttributes = System.Reflection.FieldAttributes.Public,
+            OverrideFieldType = context.SystemTypes.SystemInt32Type
+        };
+        var receiver = Local("receiver");
+        var value = Local("fieldValue");
+        var read = new Instruction(1, OpCode.Move, value, new FieldReference(field, receiver, 0x18));
+        var definitions = new Dictionary<LocalVariable, Instruction>();
+
+        Assert.That(MetadataResolver.IsArmV7SafeDispatchFieldLoad(
+            read, receiver, dispatchReceiverNonNull: false,
+            pointerSize: 4, definitions), Is.False);
+        Assert.That(MetadataResolver.IsArmV7SafeDispatchFieldLoad(
+            read, receiver, dispatchReceiverNonNull: true,
+            pointerSize: 4, definitions), Is.True);
+    }
+
+    [Test]
     public void RecognizesOnlyPointerSizedReadsFromVirtualInvokeDataPairs()
     {
         var klass = Local("klass");
