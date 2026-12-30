@@ -1250,9 +1250,9 @@ public static class MetadataResolver
                 // The Free Fire 1.62.2 LoadAndRun(Type) path reads the header of
                 // m_PendingGameType at this exact ARM address. The preceding native
                 // sequence loads r6 from this+0x18 only on the non-null branch;
-                // the stale SSA Phi also carries the skipped-path r6 value, so its
-                // global type is intentionally ambiguous. Use the field metadata and
-                // the exact ISIL/native instruction pair to type this single use.
+                // the SSA register alias at the header read is not reliably typed.
+                // Use the field metadata and exact ISIL/native instruction pair to
+                // type only this use, rather than globally typing every r6 alias.
                 if (method.FullName == "GCommon.GameEngine::LoadAndRun"
                     && method.UnderlyingPointer == 0x01F639E8
                     && method.AppContext.InstructionSet is ArmV7InstructionSet
@@ -1271,7 +1271,7 @@ public static class MetadataResolver
                     && instructions.Any(candidate => candidate.Index == 85
                         && candidate is { OpCode: OpCode.Move, Operands: [LocalVariable fieldValue, MemoryOperand
                             { Index: null, Scale: 0, Addend: 0x18 }] }
-                        && fieldValue.Register.Name.StartsWith("r6", StringComparison.Ordinal));
+                        && fieldValue.Register.Name.StartsWith("r6", StringComparison.Ordinal))
                 {
                     if (receiver.Type == null
                         || receiver.Type is RuntimeClassTypeAnalysisContext
