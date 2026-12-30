@@ -90,6 +90,96 @@ public class ArmV7ImmediateComparisonPhiTests
     }
 
     [Test]
+    public void InfersInt32ForConstantPhiUsedOnlyAsAnEnumByteMask()
+    {
+        var zero = Local("zero");
+        var three = Local("three");
+        var merged = Local("merged");
+        var masked = new LocalVariable("masked", new Register(null, "r2"), Types.SystemInt32Type);
+
+        var zeroMove = new Instruction(1, OpCode.Move, zero, Imm(0));
+        var threeMove = new Instruction(2, OpCode.Move, three, Imm(3));
+        var phi = new Instruction(-1, OpCode.Phi, merged, zero, three);
+        var mask = new Instruction(3, OpCode.And, masked, merged, Imm(255))
+        {
+            OperandWidth = 32
+        };
+        var instructions = new List<Instruction> { zeroMove, threeMove, phi, mask };
+        var definitions = new Dictionary<LocalVariable, Instruction?>
+        {
+            [zero] = zeroMove,
+            [three] = threeMove,
+            [merged] = phi
+        };
+
+        Assert.That(LocalVariables.TryInferArmV7ImmediateMaskPhi(
+            phi, definitions, instructions, Types, is32Bit: true), Is.True);
+        Assert.That(merged.Type, Is.SameAs(Types.SystemInt32Type));
+        Assert.That(zero.Type, Is.SameAs(Types.SystemInt32Type));
+        Assert.That(three.Type, Is.SameAs(Types.SystemInt32Type));
+    }
+
+    [Test]
+    public void RejectsConstantMaskPhiWhenItAlsoFeedsMemoryAddressing()
+    {
+        var zero = Local("zero");
+        var three = Local("three");
+        var merged = Local("merged");
+        var masked = new LocalVariable("masked", new Register(null, "r2"), Types.SystemInt32Type);
+        var loaded = Local("loaded");
+        var zeroMove = new Instruction(1, OpCode.Move, zero, Imm(0));
+        var threeMove = new Instruction(2, OpCode.Move, three, Imm(3));
+        var phi = new Instruction(-1, OpCode.Phi, merged, zero, three);
+        var mask = new Instruction(3, OpCode.And, masked, merged, Imm(255))
+        {
+            OperandWidth = 32
+        };
+        var memoryRead = new Instruction(4, OpCode.Move, loaded,
+            new MemoryOperand(merged, null, 0));
+        var instructions = new List<Instruction> { zeroMove, threeMove, phi, mask, memoryRead };
+        var definitions = new Dictionary<LocalVariable, Instruction?>
+        {
+            [zero] = zeroMove,
+            [three] = threeMove,
+            [merged] = phi
+        };
+
+        Assert.That(LocalVariables.TryInferArmV7ImmediateMaskPhi(
+            phi, definitions, instructions, Types, is32Bit: true), Is.False);
+        Assert.That(merged.Type, Is.Null);
+        Assert.That(zero.Type, Is.Null);
+        Assert.That(three.Type, Is.Null);
+    }
+
+    [Test]
+    public void RejectsMaskPhiWithNonConstantIncomingAddress()
+    {
+        var constant = Local("constant");
+        var dynamic = Local("dynamic");
+        var merged = Local("merged");
+        var masked = new LocalVariable("masked", new Register(null, "r2"), Types.SystemInt32Type);
+        var load = new Instruction(1, OpCode.Move, dynamic,
+            new MemoryOperand(null, null, 0x01000000));
+        var constantMove = new Instruction(2, OpCode.Move, constant, Imm(3));
+        var phi = new Instruction(-1, OpCode.Phi, merged, dynamic, constant);
+        var mask = new Instruction(3, OpCode.And, masked, merged, Imm(255))
+        {
+            OperandWidth = 32
+        };
+        var instructions = new List<Instruction> { load, constantMove, phi, mask };
+        var definitions = new Dictionary<LocalVariable, Instruction?>
+        {
+            [dynamic] = load,
+            [constant] = constantMove,
+            [merged] = phi
+        };
+
+        Assert.That(LocalVariables.TryInferArmV7ImmediateMaskPhi(
+            phi, definitions, instructions, Types, is32Bit: true), Is.False);
+        Assert.That(merged.Type, Is.Null);
+    }
+
+    [Test]
     public void RejectsPhiUsedByNonComparisonOperation()
     {
         var three = new LocalVariable("three", new Register(null, "three"));
