@@ -1080,8 +1080,7 @@ public static class MetadataResolver
                             is not ByRefTypeAnalysisContext { ElementType: { } parameterElementType }
                         || call.Operands[firstArgumentIndex + parameterIndex]
                             is not LocalVariable addressLocal
-                        || addressLocal.Type is not ByRefTypeAnalysisContext { ElementType: { } localElementType }
-                        || !IsSameType(parameterElementType, localElementType)
+                        || !IsCompatibleArmV7ByRefAddressCarrier(addressLocal.Type, parameterElementType)
                         || !TryResolveArmV7ThisAddressAtUse(
                             addressLocal, callLocation.Block, callLocation.Index,
                             instructionLocations, addressDefinitions, iteratorDeclaringType,
@@ -1828,6 +1827,24 @@ public static class MetadataResolver
         {
             visiting.Remove(local);
         }
+    }
+
+    internal static bool IsCompatibleArmV7ByRefAddressCarrier(
+        TypeAnalysisContext? addressType,
+        TypeAnalysisContext parameterElementType)
+    {
+        if (addressType == null)
+            return true;
+
+        if (addressType is ByRefTypeAnalysisContext { ElementType: { } localElementType })
+            return IsSameType(parameterElementType, localElementType);
+
+        // ARMv7 pointer arithmetic often loses the managed ByRef wrapper after conv.i4/conv.u4.
+        // Accept only the ABI's 32-bit pointer carriers; the call's declared ByRef<T>, a
+        // reaching-definition proof from this+constant, a unique metadata field, exact field
+        // type, and field-size validation are still mandatory before rewriting the argument.
+        return addressType.FullName is
+            "System.IntPtr" or "System.UIntPtr" or "System.Int32" or "System.UInt32";
     }
 
     private static FieldAnalysisContext? FindUniqueInstanceFieldAtOffset(TypeAnalysisContext owner, int offset)
