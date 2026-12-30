@@ -3119,10 +3119,20 @@ public static class MetadataResolver
         var uniqueDefinitions = new Dictionary<LocalVariable, Instruction>();
         foreach (var pair in definitions)
         {
-            if (pair.Value.Length != 1)
+            if (pair.Value.Length == 0)
                 continue;
 
-            uniqueDefinitions.Add(pair.Key, pair.Value[0]);
+            // Stack-slot normalization can leave several native definitions for one
+            // SSA local even when every definition computes the exact same address.
+            // Keep that local in the consensus graph only when all definitions are
+            // structurally identical Move/Add copies. Different offsets, sources,
+            // Phi nodes, loads, or calls remain ambiguous and are rejected.
+            var firstDefinition = pair.Value[0];
+            if (pair.Value.Skip(1).Any(definition =>
+                    !AreEquivalentArmV7AddressDefinitions(firstDefinition, definition)))
+                continue;
+
+            uniqueDefinitions.Add(pair.Key, firstDefinition);
         }
 
         return TryResolveArmV7ThisAddress(
