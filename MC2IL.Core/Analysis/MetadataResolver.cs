@@ -2687,13 +2687,13 @@ public static class MetadataResolver
                         is not { } field)
                     continue;
 
-                var pointerSize = method.AppContext.Binary.PointerSizeBytes;
-                var fieldSizeMatches = field.FieldType.IsValueType
-                    ? TypeSizes.UnboxedSize(field.FieldType, pointerSize) == accessSize
-                    : pointerSize == accessSize;
-                var destinationTypeMatches = destination.Type == null
+                var stalePhiPointerSize = method.AppContext.Binary.PointerSizeBytes;
+                var stalePhiFieldSizeMatches = field.FieldType.IsValueType
+                    ? TypeSizes.UnboxedSize(field.FieldType, stalePhiPointerSize) == accessSize
+                    : stalePhiPointerSize == accessSize;
+                var stalePhiDestinationTypeMatches = destination.Type == null
                     || IsSameType(destination.Type, field.FieldType);
-                if (!fieldSizeMatches || !destinationTypeMatches)
+                if (!stalePhiFieldSizeMatches || !stalePhiDestinationTypeMatches)
                     continue;
 
                 load.SetOperands(destination,
