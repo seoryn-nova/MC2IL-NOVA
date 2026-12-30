@@ -6065,6 +6065,7 @@ public static class MetadataResolver
                 if (candidate == targetRead || candidate == methodInfoRead || candidate.OpCode == OpCode.Nop
                     || candidate is { OpCode: OpCode.Move, Operands: [LocalVariable, LocalVariable or Immediate] }
                     || candidate is { OpCode: OpCode.Move, Operands: [LocalVariable, MemoryOperand] }
+                        && (!checkedReceiver || !IsDeadVTableEntryLoad(candidate, klassRead.Destination as LocalVariable))
                     || checkedReceiver && candidate.OpCode == OpCode.PackFloatAggregate
                         && candidate.Operands.Skip(2).All(operand => operand is LocalVariable or FloatLiteral or DoubleLiteral)
                     || checkedReceiver && candidate is { OpCode: OpCode.Move, Operands: [LocalVariable,
@@ -6095,16 +6096,8 @@ public static class MetadataResolver
 
         bool IsDeadVTableEntryLoad(Instruction candidate, LocalVariable? klassLocal)
         {
-            if (klassLocal == null || candidate is not
-                { OpCode: OpCode.Move, Operands: [LocalVariable value, MemoryOperand
-                    { Base: LocalVariable baseLocal, Index: null, Scale: 0 } memory] }
-                || baseLocal != klassLocal
-                || candidate.MemoryAccessSize is int accessSize && accessSize != pointerSize)
-                return false;
-
-            var entryOffset = memory.Addend - vtableOffset;
-            var fieldOffset = entryOffset % invokeDataSize;
-            if (entryOffset < 0 || fieldOffset != 0 && fieldOffset != pointerSize)
+            if (!IsArmV7VTableEntryLoad(candidate, klassLocal, pointerSize, vtableOffset)
+                || candidate.Operands[0] is not LocalVariable value)
                 return false;
 
             return HasOnlyRemovableMoveConsumers(instructions, candidate, value);
@@ -6297,6 +6290,33 @@ public static class MetadataResolver
             LocalVariable local when loads.TryGetValue(local, out var load) => load,
             _ => null
         };
+    }
+
+    internal static bool IsArmV7VTableEntryLoad(
+        Instruction candidate,
+        LocalVariable? klassLocal,
+        int pointerSize,
+        int vtableOffset)
+    {
+        if (pointerSize <= 0
+            || klassLocal == null
+            || candidate is not
+                {
+                    OpCode: OpCode.Move,
+                    Operands: [LocalVariable, MemoryOperand
+                        { Base: LocalVariable baseLocal, Index: null, Scale: 0 } memory]
+                }
+            || !ReferenceEquals(baseLocal, klassLocal)
+            || candidate.MemoryAccessSize is int accessSize && accessSize != pointerSize)
+            return false;
+
+        // IL2CPP ARMv7 VirtualInvokeData is exactly two native pointers:
+        // method pointer followed by MethodInfo*. Accept only either lane of
+        // an aligned entry in the class vtable, never an arbitrary object field.
+        var invokeDataSize = 2L * pointerSize;
+        var entryOffset = memory.Addend - vtableOffset;
+        var fieldOffset = entryOffset % invokeDataSize;
+        return entryOffset >= 0 && (fieldOffset == 0 || fieldOffset == pointerSize);
     }
 
     internal static bool HasOnlyRemovableMoveConsumers(
