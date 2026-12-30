@@ -1,6 +1,7 @@
 using System;
 using System.Reflection;
 using MC2IL.Core.Analysis;
+using MC2IL.Core.Graphs;
 using MC2IL.Core.ISIL;
 using MC2IL.Core.Model.Contexts;
 using NUnit.Framework;
