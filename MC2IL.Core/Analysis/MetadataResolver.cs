@@ -3039,7 +3039,11 @@ public static class MetadataResolver
         try
         {
             if (!TryFindReachingDefinitions(current, useBlock, beforeIndex, out var reachingDefinitions))
+            {
+                TracePreloadIteratorAddressFailure(
+                    declaringType, current, useBlock, beforeIndex, "no-reaching-definition", definitions);
                 return false;
+            }
 
             LocalVariable? mergedReceiver = null;
             long? mergedOffset = null;
@@ -3050,7 +3054,12 @@ public static class MetadataResolver
                         definition, definitionLocation.Block, definitionLocation.Index,
                         instructionLocations, definitions, declaringType, visiting, depth + 1,
                         out var candidateReceiver, out var candidateOffset))
+                {
+                    TracePreloadIteratorAddressFailure(
+                        declaringType, current, useBlock, beforeIndex,
+                        $"unresolved-definition:{definition}", definitions);
                     return false;
+                }
 
                 if (candidateReceiver == null)
                     continue;
@@ -3075,6 +3084,33 @@ public static class MetadataResolver
         {
             visiting.Remove(state);
         }
+    }
+
+    private static void TracePreloadIteratorAddressFailure(
+        TypeAnalysisContext declaringType,
+        LocalVariable local,
+        Block block,
+        int beforeIndex,
+        string reason,
+        IReadOnlyDictionary<LocalVariable, Instruction[]> definitions)
+    {
+        if (!string.Equals(
+                Environment.GetEnvironmentVariable("MC2IL_FFNOVA_SEMANTIC_TRACE"),
+                "1", StringComparison.Ordinal)
+            || !declaringType.FullName.Contains("<LoadPreloadResource>c__Iterator2", StringComparison.Ordinal)
+            || !(local.Register.Name.StartsWith("r6_", StringComparison.Ordinal)
+                || local.Register.Name.StartsWith("stack_-2C", StringComparison.Ordinal)))
+            return;
+
+        var allDefinitions = definitions.TryGetValue(local, out var found)
+            ? string.Join(" || ", found.Select(definition =>
+                $"{definition} [width={definition.OperandWidth?.ToString() ?? "<null>"}; access={definition.MemoryAccessSize?.ToString() ?? "<null>"}]"))
+            : "<none>";
+        Console.Error.WriteLine(
+            $"[FFNOVA_PRELOAD_ADDRESS_RESOLUTION_TRACE] local={local.Name}; register={local.Register.Name}; "
+            + $"type={local.Type?.FullName ?? "<null>"}; block=B{block.ID}; before={beforeIndex}; reason={reason}; "
+            + $"pred=[{string.Join(",", block.Predecessors.Select(predecessor => predecessor.ID))}]; "
+            + $"allDefinitions={allDefinitions}");
     }
 
     private static bool TryFindReachingDefinitions(
