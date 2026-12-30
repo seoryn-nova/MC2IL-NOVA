@@ -2626,6 +2626,15 @@ public static class MetadataResolver
         if (phiDefinitions.Count == 0)
             return false;
 
+        // Keep definitions from every CFG block for stale-Phi consensus. A loop back-edge may be removed from the reachable instruction stream while its
+        // Phi input remains in SSA. Edge-local resolution must still use the reachable
+        // map passed by the caller; only whole-Phi consensus may consult retained blocks.
+        var consensusDefinitions = graph.Blocks
+            .SelectMany(block => block.Instructions)
+            .Where(instruction => instruction.Destination is LocalVariable)
+            .GroupBy(instruction => (LocalVariable)instruction.Destination!)
+            .ToDictionary(group => group.Key, group => group.ToArray());
+
         var usedNumbers = new HashSet<int>(method.Locals.Select(local => local.Register.Number));
         foreach (var instruction in instructions)
             foreach (var operand in instruction.Operands)
@@ -2658,7 +2667,7 @@ public static class MetadataResolver
             {
                 if (selection.Phi.Destination is not LocalVariable phiAddress
                     || !TryResolveArmV7ThisAddressFromUniqueDefinitions(
-                        phiAddress, definitions, method.DeclaringType!,
+                        phiAddress, consensusDefinitions, method.DeclaringType!,
                         out var phiReceiver, out var phiOffset)
                     || phiReceiver == null)
                 {
@@ -2744,7 +2753,7 @@ public static class MetadataResolver
                     // this-relative address; neutral loop cycles are not proof.
                     if (selection.Phi.Destination is LocalVariable phiAddress
                         && TryResolveArmV7ThisAddressFromUniqueDefinitions(
-                            phiAddress, definitions, method.DeclaringType!,
+                            phiAddress, consensusDefinitions, method.DeclaringType!,
                             out var consensusReceiver, out var consensusOffset)
                         && consensusReceiver != null)
                     {
