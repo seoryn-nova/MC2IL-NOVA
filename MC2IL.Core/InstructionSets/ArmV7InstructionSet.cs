@@ -461,7 +461,7 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
                         && method.UnderlyingPointer == 0x01F64534
                         && instruction.Address is >= 0x1F6457C and <= 0x1F645A4;
                     var traceMoveNextCctorFlags =
-                        method.FullName == "GCommon.GameEngine+<LoadGameProcess>c__Iterator3::MoveNext"
+                        method.DeclaringType?.FullName == "GCommon.GameEngine+<LoadGameProcess>c__Iterator3"
                         && method.UnderlyingPointer == 0x01F64B20
                         && instruction.Address is >= 0x1F65358 and <= 0x1F65394;
                     var emittedStart = _result.Count;
