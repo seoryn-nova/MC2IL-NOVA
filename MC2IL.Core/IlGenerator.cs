@@ -3191,7 +3191,8 @@ public static class IlGenerator
         if (OperandType(destination) is { IsValueType: true, IsEnumType: false } valueType
             && valueType.Type is LibMC2IL.BinaryStructures.Il2CppTypeEnum.IL2CPP_TYPE_VALUETYPE
                 or LibMC2IL.BinaryStructures.Il2CppTypeEnum.IL2CPP_TYPE_GENERICINST
-            && MetadataResolver.IsSameType(valueType, OperandType(move.Operands[1])))
+            && (MetadataResolver.IsSameType(valueType, OperandType(move.Operands[1]))
+                || IsAddressOfSameArrayValueType(move.Operands[1], valueType)))
             return;
 
         // CIL uses the same stack width for both signed and unsigned 32-bit values.
@@ -3400,10 +3401,19 @@ public static class IlGenerator
                 }
                 break;
             case AddressOf { Target: ArrayAccess elementAddress }:
+                var elementType = ((SzArrayTypeAnalysisContext)elementAddress.Array.Type!).ElementType;
                 LoadLocal(elementAddress.Array, method, locals);
                 LoadOperand(elementAddress.Index, method, locals, writeLine);
-                instructions.Add(CilOpCodes.Ldelema,
-                    ((SzArrayTypeAnalysisContext)elementAddress.Array.Type!).ElementType.ToTypeSignature().ToTypeDefOrRef());
+                instructions.Add(CilOpCodes.Ldelema, elementType.ToTypeSignature().ToTypeDefOrRef());
+                if (expectedType is { IsValueType: true } and not ByRefTypeAnalysisContext
+                    && MetadataResolver.IsSameType(elementType, expectedType))
+                {
+                    // Native ARMv7 can use the address of an array element as a
+                    // temporary while still passing the value-type element by value.
+                    // Materialize that value with ldobj; only an expected ByRef<T>
+                    // argument should retain the managed pointer from ldelema.
+                    instructions.Add(CilOpCodes.Ldobj, elementType.ToTypeSignature().ToTypeDefOrRef());
+                }
                 break;
             case AddressOf { Target: FieldReference fieldAddress }:
                 if (fieldAddress.Parent == null && fieldAddress.Field.IsStatic)
@@ -4102,6 +4112,18 @@ public static class IlGenerator
             ? type
             : null;
     }
+
+    private static bool IsAddressOfSameArrayValueType(
+        IOperand operand, TypeAnalysisContext expectedType) =>
+        operand is AddressOf
+        {
+            Target: ArrayAccess
+            {
+                Array.Type: SzArrayTypeAnalysisContext { ElementType: { } elementType }
+            }
+        }
+        && expectedType.IsValueType
+        && MetadataResolver.IsSameType(elementType, expectedType);
 
     private static TypeAnalysisContext? OperandType(IOperand operand) =>
         operand switch
