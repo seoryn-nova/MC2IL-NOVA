@@ -1677,9 +1677,6 @@ public static class MetadataResolver
                 selectedFields.Add(field);
             }
 
-            if (foldedWholePhiByConsensus)
-                continue;
-
             var pointerSize = method.AppContext.Binary.PointerSizeBytes;
             var fieldSizeMatches = commonFieldType != null
                 && (commonFieldType.IsValueType
@@ -2848,6 +2845,11 @@ public static class MetadataResolver
                 commonFieldType ??= field.FieldType;
                 selectedFields.Add(field);
             }
+
+            // A consensus fold already rewrote the load to a FieldReference.
+            // Do not also synthesize the normal per-edge value Phi.
+            if (foldedWholePhiByConsensus)
+                continue;
 
             var pointerSize = method.AppContext.Binary.PointerSizeBytes;
             var fieldSizeMatches = commonFieldType != null
