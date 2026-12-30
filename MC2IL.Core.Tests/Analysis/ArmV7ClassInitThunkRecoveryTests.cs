@@ -25,6 +25,13 @@ public class ArmV7ClassInitThunkRecoveryTests
     }
 
     [Test]
+    public void DoesNotApplyPinnedUnity2018ClassInitFingerprintToLaterMetadata()
+    {
+        Assert.That(MetadataResolver.IsVerifiedArmV7ClassInitHelperTarget(
+            _context, 0x00775150), Is.False);
+    }
+
+    [Test]
     public void TrimsArmV7RuntimeClassInitThunkToItsSingleClassArgument()
     {
         var klass = new LocalVariable("klass", new Register(null, "r0"), _runtimeClass);
