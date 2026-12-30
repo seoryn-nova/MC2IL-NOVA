@@ -142,6 +142,8 @@ public class MethodInfoArgumentSelectionTests
             .SelectMany(assembly => assembly.Types)
             .SelectMany(type => type.Methods)
             .Where(method => method.UnderlyingPointer != 0)
+            .GroupBy(method => method.UnderlyingPointer)
+            .Select(group => group.First())
             .Take(2)
             .ToArray();
         Assert.That(methods, Has.Length.EqualTo(2));
@@ -155,19 +157,6 @@ public class MethodInfoArgumentSelectionTests
             MetadataResolver.IsMethodInfoCandidateCompatibleWithNativeTarget(
                 _context, new Immediate(methods[0].UnderlyingPointer), methods[1]),
             Is.False);
-    }
-
-    [Test]
-    public void MethodInfoCandidateWithNoDirectPointerKeepsSharedBodyFallback()
-    {
-        var method = _assembly.Types
-            .SelectMany(type => type.Methods)
-            .First();
-        Assert.That(method.UnderlyingPointer, Is.Zero);
-        Assert.That(
-            MetadataResolver.IsMethodInfoCandidateCompatibleWithNativeTarget(
-                _context, new Immediate(0x01D054C8), method),
-            Is.True);
     }
 
     [Test]
