@@ -1,6 +1,7 @@
 using System.Reflection;
 using LibMC2IL.BinaryStructures;
 using MC2IL.Core.Analysis;
+using MC2IL.Core.ISIL;
 using MC2IL.Core.Model.Contexts;
 
 namespace MC2IL.Core.Tests;
@@ -38,13 +39,18 @@ public class TypeAnalysisContextTests
             .GetTypeByFullName("UnityEngine.Component")!;
         var stringType = appContext.SystemTypes.SystemStringType;
 
+        Assert.That(componentType.Methods.Count, Is.GreaterThan(0));
+        var methodOwner = componentType.Methods[0];
+        Assert.That(methodOwner.Definition, Is.Not.Null);
+        var equivalentMethodOwner = new MethodAnalysisContext(methodOwner.Definition, componentType);
+
         var sourceType = new GenericParameterTypeAnalysisContext(
             "T", 0, Il2CppTypeEnum.IL2CPP_TYPE_MVAR,
-            GenericParameterAttributes.None, componentType);
+            GenericParameterAttributes.None, methodOwner);
         sourceType.ConstraintTypes.Add(componentType);
         var equivalentTargetType = new GenericParameterTypeAnalysisContext(
             "T", 0, Il2CppTypeEnum.IL2CPP_TYPE_MVAR,
-            GenericParameterAttributes.None, componentType);
+            GenericParameterAttributes.None, equivalentMethodOwner);
         equivalentTargetType.ConstraintTypes.Add(componentType);
         var differentOwnerType = new GenericParameterTypeAnalysisContext(
             "T", 0, Il2CppTypeEnum.IL2CPP_TYPE_MVAR,
