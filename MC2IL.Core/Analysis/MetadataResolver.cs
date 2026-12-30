@@ -1677,6 +1677,9 @@ public static class MetadataResolver
                 selectedFields.Add(field);
             }
 
+            if (foldedWholePhiByConsensus)
+                continue;
+
             var pointerSize = method.AppContext.Binary.PointerSizeBytes;
             var fieldSizeMatches = commonFieldType != null
                 && (commonFieldType.IsValueType
@@ -2720,6 +2723,7 @@ public static class MetadataResolver
             TypeAnalysisContext? commonFieldType = null;
             var selectedFields = new List<FieldAnalysisContext>(selection.Block.Predecessors.Count);
             var safe = true;
+            var foldedWholePhiByConsensus = false;
 
             for (var input = 1; input < selection.Phi.Operands.Count; input++)
             {
@@ -2737,6 +2741,56 @@ public static class MetadataResolver
                         0, out var receiver, out var addressOffset)
                     || receiver == null)
                 {
+                    // A simplified CFG can lose the loop-back edge while the old
+                    // Phi operand remains in SSA. Recover only from complete graph
+                    // consensus: every concrete seed must resolve to the same
+                    // this-relative address; neutral loop cycles are not proof.
+                    if (selection.Phi.Destination is LocalVariable phiAddress
+                        && TryResolveArmV7ThisAddressFromUniqueDefinitions(
+                            phiAddress, definitions, method.DeclaringType!,
+                            out var consensusReceiver, out var consensusOffset)
+                        && consensusReceiver != null)
+                    {
+                        long consensusFieldOffset;
+                        try
+                        {
+                            consensusFieldOffset = checked(consensusOffset + memoryAddend);
+                        }
+                        catch (OverflowException)
+                        {
+                            consensusFieldOffset = -1;
+                        }
+
+                        if (consensusFieldOffset is >= 0 and <= int.MaxValue
+                            && FindUniqueInstanceFieldAtOffset(
+                                method.DeclaringType!, (int)consensusFieldOffset) is { } consensusField)
+                        {
+                            var consensusPointerSize = method.AppContext.Binary.PointerSizeBytes;
+                            var consensusFieldSizeMatches = consensusField.FieldType.IsValueType
+                                ? TypeSizes.UnboxedSize(consensusField.FieldType, consensusPointerSize) == accessSize
+                                : consensusPointerSize == accessSize;
+                            var consensusDestinationTypeMatches = destination.Type == null
+                                || IsSameType(destination.Type, consensusField.FieldType);
+                            if (consensusFieldSizeMatches && consensusDestinationTypeMatches)
+                            {
+                                load.SetOperands(destination,
+                                    new FieldReference(consensusField, consensusReceiver, consensusField.Offset));
+                                load.MemoryAccessSize = null;
+                                load.OperandWidth = null;
+                                changed = true;
+                                foldedWholePhiByConsensus = true;
+                                if (method.ShouldTraceFfnovaSemantic)
+                                    Console.Error.WriteLine(
+                                        $"[FFNOVA_ITERATOR_PHI_FIELD_CONSENSUS_RESOLVED] method={method.FullName}; "
+                                        + $"load={load.Index}; phi={selection.Phi.Index}; failedEdge={input - 1}; "
+                                        + $"pred=B{predecessor.ID}; field={consensusField.Name}@0x{consensusField.Offset:X}; "
+                                        + $"type={consensusField.FieldType.FullName}; receiver={consensusReceiver.Name}; "
+                                        + $"accessSize={accessSize}; phiInputs={selection.Phi.Operands.Count - 1}");
+                                break;
+                            }
+                        }
+                    }
+
                     if (method.ShouldTraceFfnovaSemantic)
                     {
                         var incomingDefinitions = definitions.TryGetValue(incoming, out var defs)
