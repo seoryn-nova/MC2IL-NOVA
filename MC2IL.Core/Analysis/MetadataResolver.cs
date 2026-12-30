@@ -1602,6 +1602,7 @@ public static class MetadataResolver
                             memory.Addend = checked(memory.Addend + gameEngineOffset);
                             instruction.SetOperand(i, memory);
                             local = gameEngineReceiver;
+                            changed = true;
                             if (traceFfnova)
                                 TraceFfnovaFieldResolution(method,
                                     $"ARMV7_LOAD_AND_RUN_PENDING_TYPE_FOLD receiver={gameEngineReceiver.Name}; "
@@ -3946,6 +3947,130 @@ public static class MetadataResolver
         return false;
     }
 
+    internal static bool TryResolveArmV7ThisAddressWithEntryRegister(
+        LocalVariable address,
+        IReadOnlyDictionary<LocalVariable, Instruction[]> definitions,
+        TypeAnalysisContext declaringType,
+        string allowedEntryRegisterName,
+        out LocalVariable receiver,
+        out long offset,
+        out bool usedEntryRegister)
+    {
+        receiver = null!;
+        offset = 0;
+        usedEntryRegister = false;
+        var visiting = new HashSet<LocalVariable>();
+
+        if (!TryResolve(address, 0, out var resolvedReceiver, out var resolvedOffset)
+            || resolvedReceiver == null
+            || !usedEntryRegister)
+            return false;
+
+        receiver = resolvedReceiver;
+        offset = resolvedOffset;
+        return true;
+
+        bool TryResolve(
+            LocalVariable current,
+            int depth,
+            out LocalVariable? resolved,
+            out long resolvedOffset)
+        {
+            resolved = null;
+            resolvedOffset = 0;
+            if (depth >= 32 || !visiting.Add(current))
+                return false;
+
+            try
+            {
+                if (current.IsThis
+                    && ReferenceEquals(current.Type, declaringType)
+                    && IlGenerator.IsManagedReference(current.Type))
+                {
+                    resolved = current;
+                    return true;
+                }
+
+                // This is not a general unknown-value escape hatch. Only the
+                // unversioned entry value of the caller-approved callee-saved
+                // register can be neutral, and only inside a Phi whose other
+                // concrete incoming values agree on one this-relative address.
+                if (current.Register.Name == allowedEntryRegisterName
+                    && current.Register.Version == -1
+                    && !definitions.ContainsKey(current))
+                {
+                    usedEntryRegister = true;
+                    return true;
+                }
+
+                if (!definitions.TryGetValue(current, out var localDefinitions)
+                    || localDefinitions.Length != 1)
+                    return false;
+
+                var definition = localDefinitions[0];
+                if (definition is { OpCode: OpCode.Move, Operands: [_, LocalVariable source] })
+                    return TryResolve(source, depth + 1, out resolved, out resolvedOffset);
+
+                if (definition.OpCode == OpCode.Phi && definition.Operands.Count > 1)
+                {
+                    LocalVariable? mergedReceiver = null;
+                    long? mergedOffset = null;
+                    for (var i = 1; i < definition.Operands.Count; i++)
+                    {
+                        if (definition.Operands[i] is not LocalVariable incoming
+                            || !TryResolve(incoming, depth + 1, out var incomingReceiver, out var incomingOffset))
+                            return false;
+
+                        if (incomingReceiver == null)
+                            continue;
+
+                        if (mergedReceiver != null
+                            && (!ReferenceEquals(mergedReceiver, incomingReceiver)
+                                || mergedOffset != incomingOffset))
+                            return false;
+
+                        mergedReceiver ??= incomingReceiver;
+                        mergedOffset ??= incomingOffset;
+                    }
+
+                    if (mergedReceiver == null || mergedOffset == null)
+                        return false;
+
+                    resolved = mergedReceiver;
+                    resolvedOffset = mergedOffset.Value;
+                    return true;
+                }
+
+                if (definition is not
+                        {
+                            OpCode: OpCode.Add,
+                            OperandWidth: 32,
+                            Operands: [_, LocalVariable baseAddress, var immediateOperand]
+                        }
+                    || !TryResolve(baseAddress, depth + 1, out var baseReceiver, out var parentOffset)
+                    || baseReceiver == null
+                    || !TryResolveArmV7ImmediateOperand(immediateOperand, definitions, out var addend))
+                    return false;
+
+                var totalOffset = checked(parentOffset + addend);
+                if (totalOffset is < 0 or > int.MaxValue)
+                    return false;
+
+                resolved = baseReceiver;
+                resolvedOffset = totalOffset;
+                return true;
+            }
+            catch (OverflowException)
+            {
+                return false;
+            }
+            finally
+            {
+                visiting.Remove(current);
+            }
+        }
+    }
+
     private static bool TryResolveArmV7LoadAndRunFieldAddress(
         MethodAnalysisContext method,
         Instruction useInstruction,
@@ -3965,13 +4090,71 @@ public static class MetadataResolver
         // the same this-relative address, so resolve reaching definitions at
         // this exact load instead of requiring one global SSA definition.
         if (method.Name != "LoadAndRun"
-            || method.DeclaringType?.FullName != "GCommon.GameEngine"
-            || !instructionLocations.TryGetValue(useInstruction, out var useLocation)
-            || !TryResolveArmV7ThisAddressAtUse(
+            || method.DeclaringType?.FullName != "GCommon.GameEngine")
+            return false;
+
+        var declaringType = method.DeclaringType;
+        LocalVariable resolvedReceiver = null!;
+        long resolvedOffset = 0;
+        var addressResolved = instructionLocations.TryGetValue(useInstruction, out var useLocation)
+            && TryResolveArmV7ThisAddressAtUse(
                 address, useLocation.Block, useLocation.Index, instructionLocations,
-                definitions, method.DeclaringType,
+                definitions, declaringType,
                 new HashSet<(LocalVariable Local, Block Block, int BeforeIndex)>(),
-                0, out var resolvedReceiver, out var resolvedOffset)
+                0, out resolvedReceiver, out resolvedOffset);
+
+        // Original 1.62.2 ARMv7 instruction 0x01F63C9C is LDR r7,[sl].
+        // Its reaching Phi merges:
+        //   - ADD sl,this,#24 on the non-loading path;
+        //   - the write-back result of LDRNE r6,[sl,#24]! on the loading path.
+        // The lifter preserves the second path as an unversioned entry sl Phi
+        // operand, so the normal SSA address resolver rejects the otherwise
+        // identical this+0x18 values. Permit that one entry register only for
+        // this exact method/load, and only when every concrete incoming arm
+        // independently proves the same this-relative field address.
+        if (!addressResolved
+            && method.UnderlyingPointer == 0x01F639E8
+            && method.Parameters.Count == 4
+            && method.Parameters[0].ParameterType.FullName == "System.Type"
+            && useInstruction.Index == 310
+            && address.Register.Name == "sl"
+            && address.Register.Version >= 0
+            && useInstruction is
+            {
+                OpCode: OpCode.Move,
+                OperandWidth: 32,
+                MemoryAccessSize: 4,
+                Operands:
+                [
+                    LocalVariable,
+                    MemoryOperand
+                    {
+                        Base: LocalVariable loadBase,
+                        Index: null,
+                        Scale: 0,
+                        Addend: 0
+                    }
+                ]
+            }
+            && ReferenceEquals(loadBase, address)
+            && TryResolveArmV7ThisAddressWithEntryRegister(
+                address, definitions, declaringType, "sl",
+                out var entryReceiver, out var entryOffset, out var usedEntryRegister)
+            && usedEntryRegister
+            && entryReceiver.IsThis
+            && entryOffset == 0x18)
+        {
+            resolvedReceiver = entryReceiver;
+            resolvedOffset = entryOffset;
+            addressResolved = true;
+            if (method.ShouldTraceFfnovaSemantic)
+                Console.Error.WriteLine(
+                    $"[FFNOVA_LOAD_AND_RUN_ENTRY_SL_FIELD_ADDRESS_PROVEN] method={method.FullName}; "
+                    + $"use={useInstruction.Index}; base={address.Name}; receiver={entryReceiver.Name}; "
+                    + "field=m_PendingGameType@0x18; neutralEntryRegister=sl");
+        }
+
+        if (!addressResolved
             || resolvedReceiver == null
             || resolvedOffset is < 0 or > int.MaxValue)
         {
@@ -3984,8 +4167,6 @@ public static class MetadataResolver
                     + $"definitions={(definitions.TryGetValue(address, out var found) ? found.Length : 0)}");
             return false;
         }
-
-        var declaringType = method.DeclaringType;
         var field = FindUniqueInstanceFieldAtOffset(declaringType, (int)resolvedOffset);
         if (field is not
             {

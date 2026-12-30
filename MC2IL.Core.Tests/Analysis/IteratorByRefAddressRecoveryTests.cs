@@ -1,4 +1,6 @@
+using System.Collections.Generic;
 using MC2IL.Core.Analysis;
+using MC2IL.Core.ISIL;
 using MC2IL.Core.Model.Contexts;
 using MC2IL.Core.Utils;
 using NUnit.Framework;
@@ -29,6 +31,104 @@ public class IteratorByRefAddressRecoveryTests
         var expected = TypeSizes.UnboxedSize(_context.SystemTypes.SystemBooleanType, pointerSize: 4);
         Assert.That(MetadataResolver.GetArmV7ByRefFieldStorageSize(
             _context.SystemTypes.SystemBooleanType, pointerSize: 4), Is.EqualTo(expected));
+    }
+
+    [Test]
+    public void ResolvesLoadAndRunPhiWhenOnlyEntrySlArmIsUnversioned()
+    {
+        var declaringType = _context.SystemTypes.SystemObjectType;
+        var thisLocal = new LocalVariable("this", new Register(0, "r0"), declaringType)
+        {
+            IsThis = true
+        };
+        var addressFromFirstArm = new LocalVariable("sl_v4", new Register(null, "sl", 4));
+        var addressFromSecondArm = new LocalVariable("sl_v7", new Register(null, "sl", 7));
+        var innerPhi = new LocalVariable("sl_v5", new Register(null, "sl", 5));
+        var outerPhi = new LocalVariable("sl_v3", new Register(null, "sl", 3));
+        var entrySl = new LocalVariable("sl", new Register(null, "sl"));
+
+        var addFirstArm = new Instruction(188, OpCode.Add,
+            addressFromFirstArm, thisLocal, new Immediate(24));
+        var addSecondArm = new Instruction(86, OpCode.Add,
+            addressFromSecondArm, thisLocal, new Immediate(24));
+        var innerPhiInstruction = new Instruction(-1, OpCode.Phi,
+            innerPhi, addressFromSecondArm, entrySl);
+        var outerPhiInstruction = new Instruction(-1, OpCode.Phi,
+            outerPhi, addressFromFirstArm, innerPhi);
+
+        var definitions = new Dictionary<LocalVariable, Instruction[]>
+        {
+            [addressFromFirstArm] = [addFirstArm],
+            [addressFromSecondArm] = [addSecondArm],
+            [innerPhi] = [innerPhiInstruction],
+            [outerPhi] = [outerPhiInstruction]
+        };
+
+        var resolved = MetadataResolver.TryResolveArmV7ThisAddressWithEntryRegister(
+            outerPhi, definitions, declaringType, "sl",
+            out var receiver, out var offset, out var usedEntryRegister);
+
+        Assert.That(resolved, Is.True);
+        Assert.That(receiver, Is.SameAs(thisLocal));
+        Assert.That(offset, Is.EqualTo(24));
+        Assert.That(usedEntryRegister, Is.True);
+    }
+
+    [Test]
+    public void RejectsConflictingConcreteLoadAndRunPhiArms()
+    {
+        var declaringType = _context.SystemTypes.SystemObjectType;
+        var thisLocal = new LocalVariable("this", new Register(0, "r0"), declaringType)
+        {
+            IsThis = true
+        };
+        var first = new LocalVariable("sl_v4", new Register(null, "sl", 4));
+        var second = new LocalVariable("sl_v7", new Register(null, "sl", 7));
+        var phi = new LocalVariable("sl_v3", new Register(null, "sl", 3));
+        var entrySl = new LocalVariable("sl", new Register(null, "sl"));
+
+        var addFirst = new Instruction(188, OpCode.Add, first, thisLocal, new Immediate(24));
+        var addSecond = new Instruction(86, OpCode.Add, second, thisLocal, new Immediate(28));
+        var phiInstruction = new Instruction(-1, OpCode.Phi, phi, first, second, entrySl);
+        var definitions = new Dictionary<LocalVariable, Instruction[]>
+        {
+            [first] = [addFirst],
+            [second] = [addSecond],
+            [phi] = [phiInstruction]
+        };
+
+        var resolved = MetadataResolver.TryResolveArmV7ThisAddressWithEntryRegister(
+            phi, definitions, declaringType, "sl",
+            out _, out _, out _);
+
+        Assert.That(resolved, Is.False);
+    }
+
+    [Test]
+    public void RejectsUnapprovedUnversionedRegisterInAddressPhi()
+    {
+        var declaringType = _context.SystemTypes.SystemObjectType;
+        var thisLocal = new LocalVariable("this", new Register(0, "r0"), declaringType)
+        {
+            IsThis = true
+        };
+        var first = new LocalVariable("sl_v4", new Register(null, "sl", 4));
+        var phi = new LocalVariable("sl_v3", new Register(null, "sl", 3));
+        var unknown = new LocalVariable("r8", new Register(null, "r8"));
+
+        var addFirst = new Instruction(188, OpCode.Add, first, thisLocal, new Immediate(24));
+        var phiInstruction = new Instruction(-1, OpCode.Phi, phi, first, unknown);
+        var definitions = new Dictionary<LocalVariable, Instruction[]>
+        {
+            [first] = [addFirst],
+            [phi] = [phiInstruction]
+        };
+
+        var resolved = MetadataResolver.TryResolveArmV7ThisAddressWithEntryRegister(
+            phi, definitions, declaringType, "sl",
+            out _, out _, out _);
+
+        Assert.That(resolved, Is.False);
     }
 
     [Test]
