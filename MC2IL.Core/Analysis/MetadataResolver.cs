@@ -5978,9 +5978,51 @@ public static class MetadataResolver
     {
         var changed = 0;
         foreach (var instruction in method.ControlFlowGraph!.Instructions)
+        {
+            if (method.FullName == "GCommon.UIBaseController::CreateView"
+                && instruction is
+                {
+                    OpCode: OpCode.IsInstance,
+                    Operands: [LocalVariable destination, LocalVariable source, TypeAnalysisContext targetType]
+                })
+            {
+                var sourceType = source.Type;
+                Console.Error.WriteLine(
+                    $"[FFNOVA_IDENTITY_ISINSTANCE_TRACE] method={method.FullName}; instruction={instruction}; "
+                    + $"sourceType={sourceType?.GetType().Name ?? "<null>"}:{sourceType?.FullName ?? "<null>"}; "
+                    + $"targetType={targetType.GetType().Name}:{targetType.FullName}; "
+                    + $"sameType={(sourceType != null && IsSameType(sourceType, targetType))}; "
+                    + $"referenceType={IsDefinitelyReferenceType(targetType)}; "
+                    + $"sourceOwner={DescribeGenericTypeOwner(sourceType)}; "
+                    + $"targetOwner={DescribeGenericTypeOwner(targetType)}; "
+                    + $"destination={destination}; source={source}");
+            }
+
             if (TryRewriteIdentityIsInstance(instruction))
                 changed++;
+        }
         return changed;
+    }
+
+    private static string DescribeGenericTypeOwner(TypeAnalysisContext? type)
+    {
+        if (type is not GenericParameterTypeAnalysisContext parameter)
+            return type == null ? "<null>" : $"non-generic:{type.GetType().Name}:{type.FullName}";
+
+        var owner = parameter.Owner switch
+        {
+            ConcreteGenericMethodAnalysisContext concrete =>
+                $"concrete-method:{concrete.BaseMethodContext.FullName};decl={concrete.DeclaringType.FullName};ref={concrete.MethodRef}",
+            MethodAnalysisContext method =>
+                $"method:{method.FullName};decl={method.DeclaringType?.FullName};hasDefinition={method.Definition != null}",
+            GenericInstanceTypeAnalysisContext instance =>
+                $"generic-type:{instance.FullName};generic={instance.GenericType.FullName}",
+            TypeAnalysisContext ownerType =>
+                $"type:{ownerType.GetType().Name}:{ownerType.FullName};hasDefinition={ownerType.Definition != null}",
+            _ => owner?.GetType().Name ?? "<null-owner>"
+        };
+
+        return $"parameter(Name={parameter.Name};Index={parameter.Index};Kind={parameter.Type};Owner={owner})";
     }
 
     public static int SimplifyDominatedNullCheckBranches(MethodAnalysisContext method)
