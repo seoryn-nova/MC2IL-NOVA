@@ -6149,9 +6149,9 @@ public static class MetadataResolver
                 foreach (var successor in guard.Successors)
                 {
                     var predicateTrueEdge = ReferenceEquals(successor, taken);
-                    if (!IsNonNullGuardEdge(comparison, receiver, predicateTrueEdge)
+                    if (!IsNonNullGuardEdge(comparison, receiver, predicateTrueEdge, definitions)
                         && (stableReceiver == null
-                            || !IsNonNullGuardEdge(comparison, stableReceiver, predicateTrueEdge)))
+                            || !IsNonNullGuardEdge(comparison, stableReceiver, predicateTrueEdge, definitions)))
                         continue;
 
                     if (dominators.Dominates(successor, classBlock)
@@ -6213,7 +6213,7 @@ public static class MetadataResolver
                 || !definitions.TryGetValue(predicate, out var comparison))
                 return false;
 
-            return IsNonNullGuardEdge(comparison, receiver, predicateTrueEdge: taken == block);
+            return IsNonNullGuardEdge(comparison, receiver, predicateTrueEdge: taken == block, definitions);
         }
 
         void RewriteTailCall(Instruction tailCall, MethodAnalysisContext targetMethod)
@@ -6411,13 +6411,64 @@ public static class MetadataResolver
 
         var readIndex = classBlock.Instructions.IndexOf(classRead);
         if (readIndex < 0 || readIndex >= classBlock.Instructions.Count - 1
-            || !IsNonNullGuardEdge(comparison, receiver, predicateTrueEdge: ReferenceEquals(taken, classBlock)))
+            || !IsNonNullGuardEdge(comparison, receiver, predicateTrueEdge: ReferenceEquals(taken, classBlock), definitions))
             return false;
 
         // The guarded class read must execute on every path to the resolved call.
         // This supports intervening branches/joins while rejecting paths that can
         // bypass the class-header read and reach the call with a different local value.
         return new DominatorInfo(cfg).Dominates(classBlock, callBlock);
+    }
+
+    internal static bool IsNonNullGuardEdge(
+        Instruction predicateDefinition,
+        LocalVariable receiver,
+        bool predicateTrueEdge,
+        IReadOnlyDictionary<LocalVariable, Instruction> definitions)
+    {
+        var visiting = new HashSet<LocalVariable>();
+        return ResolvePredicate(predicateDefinition, predicateTrueEdge);
+
+        bool ResolvePredicate(Instruction definition, bool trueEdge)
+        {
+            if (definition is
+                {
+                    OpCode: OpCode.Not,
+                    Operands: [_, LocalVariable source]
+                }
+                && definitions.TryGetValue(source, out var sourceDefinition)
+                && visiting.Add(source))
+            {
+                try
+                {
+                    return ResolvePredicate(sourceDefinition, !trueEdge);
+                }
+                finally
+                {
+                    visiting.Remove(source);
+                }
+            }
+
+            if (definition is
+                {
+                    OpCode: OpCode.Move,
+                    Operands: [_, LocalVariable source]
+                }
+                && definitions.TryGetValue(source, out var copyDefinition)
+                && visiting.Add(source))
+            {
+                try
+                {
+                    return ResolvePredicate(copyDefinition, trueEdge);
+                }
+                finally
+                {
+                    visiting.Remove(source);
+                }
+            }
+
+            return IsNonNullGuardEdge(definition, receiver, trueEdge);
+        }
     }
 
     private static MethodAnalysisContext? ResolveVTableSlot(ApplicationAnalysisContext appContext, TypeAnalysisContext type, int slot)

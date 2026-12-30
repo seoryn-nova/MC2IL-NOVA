@@ -81,6 +81,49 @@ public class VirtualDispatchLoadRecoveryTests
     }
 
     [Test]
+    public void FollowsNotWhenProvingNonNullBranchFromEqualNullComparison()
+    {
+        var receiver = Local("receiver");
+        var comparisonResult = Local("comparison");
+        var invertedResult = Local("inverted");
+        var comparison = new Instruction(1, OpCode.CheckEqual, comparisonResult, receiver, Imm(0));
+        var not = new Instruction(2, OpCode.Not, invertedResult, comparisonResult);
+        var definitions = new Dictionary<LocalVariable, Instruction>
+        {
+            [comparisonResult] = comparison,
+            [invertedResult] = not,
+        };
+
+        Assert.That(MetadataResolver.IsNonNullGuardEdge(
+            not, receiver, predicateTrueEdge: true, definitions), Is.True);
+        Assert.That(MetadataResolver.IsNonNullGuardEdge(
+            not, receiver, predicateTrueEdge: false, definitions), Is.False);
+    }
+
+    [Test]
+    public void FollowsNotAndMoveWithoutInvertingTheCopiedEdgeTwice()
+    {
+        var receiver = Local("receiver");
+        var comparisonResult = Local("comparison");
+        var invertedResult = Local("inverted");
+        var copiedResult = Local("copied");
+        var comparison = new Instruction(1, OpCode.CheckNotEqual, comparisonResult, receiver, Imm(0));
+        var not = new Instruction(2, OpCode.Not, invertedResult, comparisonResult);
+        var move = new Instruction(3, OpCode.Move, copiedResult, invertedResult);
+        var definitions = new Dictionary<LocalVariable, Instruction>
+        {
+            [comparisonResult] = comparison,
+            [invertedResult] = not,
+            [copiedResult] = move,
+        };
+
+        Assert.That(MetadataResolver.IsNonNullGuardEdge(
+            move, receiver, predicateTrueEdge: false, definitions), Is.True);
+        Assert.That(MetadataResolver.IsNonNullGuardEdge(
+            move, receiver, predicateTrueEdge: true, definitions), Is.False);
+    }
+
+    [Test]
     public void TreatsVTableLoadAsDeadWhenItOnlyFeedsUnusedMoveCopies()
     {
         var klass = Local("klass");
