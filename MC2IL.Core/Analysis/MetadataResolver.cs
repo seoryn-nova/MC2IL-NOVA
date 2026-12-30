@@ -6088,8 +6088,8 @@ public static class MetadataResolver
                         && (!checkedReceiver || !IsDeadVTableEntryLoad(candidate, klassRead.Destination as LocalVariable))
                     || checkedReceiver && candidate.OpCode == OpCode.PackFloatAggregate
                         && candidate.Operands.Skip(2).All(operand => operand is LocalVariable or FloatLiteral or DoubleLiteral)
-                    || checkedReceiver && candidate is { OpCode: OpCode.Move, Operands: [LocalVariable,
-                        FieldReference { Field.IsStatic: false, Field.FieldType: not CustomModifierTypeAnalysisContext }] }
+                    || IsArmV7SafeDispatchFieldLoad(
+                        candidate, classReceiver, checkedReceiver, pointerSize, definitions)
                     || checkedReceiver && classReceiver != null
                         && IsArmV7SameReceiverFieldStore(candidate, classReceiver, pointerSize, definitions))
                     continue;
@@ -6336,6 +6336,49 @@ public static class MetadataResolver
             LocalVariable local when loads.TryGetValue(local, out var load) => load,
             _ => null
         };
+    }
+
+    internal static bool IsArmV7SafeDispatchFieldLoad(
+        Instruction candidate,
+        LocalVariable? dispatchReceiver,
+        bool dispatchReceiverNonNull,
+        int pointerSize,
+        IReadOnlyDictionary<LocalVariable, Instruction> definitions)
+    {
+        if (pointerSize <= 0
+            || candidate is not
+                {
+                    OpCode: OpCode.Move,
+                    Operands: [LocalVariable, FieldReference
+                        {
+                            Field.IsStatic: false,
+                            Field.FieldType: not CustomModifierTypeAnalysisContext,
+                            Offset: var fieldOffset,
+                            Local: var fieldReceiver
+                        }]
+                }
+            || fieldOffset < pointerSize)
+            return false;
+
+        static LocalVariable FollowCopies(
+            LocalVariable value,
+            IReadOnlyDictionary<LocalVariable, Instruction> definitions)
+        {
+            var seen = new HashSet<LocalVariable>();
+            while (seen.Add(value)
+                && definitions.TryGetValue(value, out var definition)
+                && definition is { OpCode: OpCode.Move, Operands: [_, LocalVariable source] })
+                value = source;
+            return value;
+        }
+
+        var stableFieldReceiver = FollowCopies(fieldReceiver, definitions);
+        if (stableFieldReceiver.IsThis)
+            return true;
+
+        return dispatchReceiverNonNull
+            && dispatchReceiver != null
+            && ReferenceEquals(stableFieldReceiver, FollowCopies(dispatchReceiver, definitions));
     }
 
     internal static bool IsArmV7SameReceiverFieldStore(
