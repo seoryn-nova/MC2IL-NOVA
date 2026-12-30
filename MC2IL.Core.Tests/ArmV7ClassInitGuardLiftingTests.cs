@@ -14,6 +14,9 @@ namespace MC2IL.Core.Tests;
 
 public class ArmV7ClassInitGuardLiftingTests
 {
+    private static LocalVariable Local(string name)
+        => new(name, new Register(null, name));
+
     private ApplicationAnalysisContext _appContext = null!;
 
     [OneTimeSetUp]
