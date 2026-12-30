@@ -2645,9 +2645,75 @@ public static class MetadataResolver
                 }
                 || !phiDefinitions.TryGetValue(address, out var selection)
                 || !instructionLocations.TryGetValue(load, out var loadLocation)
-                || !ReferenceEquals(selection.Block, loadLocation.Block)
-                || selection.Phi.Operands.Count != selection.Block.Predecessors.Count + 1
-                || selection.Block.Predecessors.Count == 0)
+                || !ReferenceEquals(selection.Block, loadLocation.Block))
+                continue;
+
+            // CFG simplification can remove a loop predecessor while leaving its
+            // SSA Phi input behind. Positional edge-to-predecessor mapping is no
+            // longer valid in that case. Resolve the complete SSA definition
+            // graph instead, accepting it only when every unique seed agrees on
+            // the same this-relative field offset. This also handles neutral
+            // Move/Phi loop back-edges without confusing r6 reuse across states.
+            if (selection.Phi.Operands.Count != selection.Block.Predecessors.Count + 1)
+            {
+                if (selection.Phi.Destination is not LocalVariable phiAddress
+                    || !TryResolveArmV7ThisAddressFromUniqueDefinitions(
+                        phiAddress, definitions, method.DeclaringType!,
+                        out var phiReceiver, out var phiOffset)
+                    || phiReceiver == null)
+                {
+                    if (method.ShouldTraceFfnovaSemantic)
+                        Console.Error.WriteLine(
+                            $"[FFNOVA_ITERATOR_STALE_PHI_FIELD_REJECT] method={method.FullName}; "
+                            + $"load={load.Index}; phi={selection.Phi.Index}; "
+                            + $"predCount={selection.Block.Predecessors.Count}; "
+                            + $"phiInputCount={selection.Phi.Operands.Count - 1}; "
+                            + $"address={address.Name}");
+                    continue;
+                }
+
+                long fieldOffset;
+                try
+                {
+                    fieldOffset = checked(phiOffset + memoryAddend);
+                }
+                catch (OverflowException)
+                {
+                    continue;
+                }
+
+                if (fieldOffset is < 0 or > int.MaxValue
+                    || FindUniqueInstanceFieldAtOffset(method.DeclaringType!, (int)fieldOffset)
+                        is not { } field)
+                    continue;
+
+                var pointerSize = method.AppContext.Binary.PointerSizeBytes;
+                var fieldSizeMatches = field.FieldType.IsValueType
+                    ? TypeSizes.UnboxedSize(field.FieldType, pointerSize) == accessSize
+                    : pointerSize == accessSize;
+                var destinationTypeMatches = destination.Type == null
+                    || IsSameType(destination.Type, field.FieldType);
+                if (!fieldSizeMatches || !destinationTypeMatches)
+                    continue;
+
+                load.SetOperands(destination,
+                    new FieldReference(field, phiReceiver, field.Offset));
+                load.MemoryAccessSize = null;
+                load.OperandWidth = null;
+                changed = true;
+
+                if (method.ShouldTraceFfnovaSemantic)
+                    Console.Error.WriteLine(
+                        $"[FFNOVA_ITERATOR_STALE_PHI_FIELD_RESOLVED] method={method.FullName}; "
+                        + $"load={load.Index}; phi={selection.Phi.Index}; "
+                        + $"field={field.Name}@0x{field.Offset:X}; "
+                        + $"type={field.FieldType.FullName}; receiver={phiReceiver.Name}; "
+                        + $"accessSize={accessSize}; phiInputs={selection.Phi.Operands.Count - 1}; "
+                        + $"predCount={selection.Block.Predecessors.Count}");
+                continue;
+            }
+
+            if (selection.Block.Predecessors.Count == 0)
                 continue;
 
             LocalVariable? commonReceiver = null;
