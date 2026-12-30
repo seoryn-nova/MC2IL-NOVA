@@ -136,6 +136,41 @@ public class MethodInfoArgumentSelectionTests
 
 
     [Test]
+    public void MethodInfoCandidateMustMatchKnownNativeCallTarget()
+    {
+        var methods = _context.Assemblies
+            .SelectMany(assembly => assembly.Types)
+            .SelectMany(type => type.Methods)
+            .Where(method => method.UnderlyingPointer != 0)
+            .Take(2)
+            .ToArray();
+        Assert.That(methods, Has.Length.EqualTo(2));
+        Assert.That(methods[0].UnderlyingPointer, Is.Not.EqualTo(methods[1].UnderlyingPointer));
+
+        Assert.That(
+            MetadataResolver.IsMethodInfoCandidateCompatibleWithNativeTarget(
+                _context, new Immediate(methods[0].UnderlyingPointer), methods[0]),
+            Is.True);
+        Assert.That(
+            MetadataResolver.IsMethodInfoCandidateCompatibleWithNativeTarget(
+                _context, new Immediate(methods[0].UnderlyingPointer), methods[1]),
+            Is.False);
+    }
+
+    [Test]
+    public void MethodInfoCandidateWithNoDirectPointerKeepsSharedBodyFallback()
+    {
+        var method = _assembly.Types
+            .SelectMany(type => type.Methods)
+            .First();
+        Assert.That(method.UnderlyingPointer, Is.Zero);
+        Assert.That(
+            MetadataResolver.IsMethodInfoCandidateCompatibleWithNativeTarget(
+                _context, new Immediate(0x01D054C8), method),
+            Is.True);
+    }
+
+    [Test]
     public void RejectsMethodInfoWhenItsReturnTypeConflictsWithCallDestination()
     {
         var booleanMethod = _assembly.Types

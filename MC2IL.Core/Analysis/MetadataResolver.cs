@@ -4346,6 +4346,8 @@ public static class MetadataResolver
                     && callTarget is Immediate { UnsignedValue: 0x01F1387C or 0x01389BC0 }
                 || method.FullName == "COW.UIModelCustomRoom::InitDefaultCSSettingFromConfig"
                     && callTarget is Immediate { UnsignedValue: 0x01D054C8 }
+                || method.FullName == "COW.COWGameEntry::RefreshConfigData"
+                    && callTarget is Immediate { UnsignedValue: 0x01D054C8 }
                 || method.FullName == "COW.RoomCreateRuleDataManager::LoadRoomCreateCSShop"
                     && callTarget is Immediate { UnsignedValue: 0x01D054C8 or 0x0079DE20 or 0x034FF2BC };
             var traceTargetAddress = callTarget is Immediate { UnsignedValue: var traceAddress }
@@ -4583,6 +4585,21 @@ public static class MetadataResolver
             DeadCodeEliminator.Run(method.ControlFlowGraph!, discardedEntryLoads);
 
         return changed;
+    }
+
+    internal static bool IsMethodInfoCandidateCompatibleWithNativeTarget(
+        ApplicationAnalysisContext app,
+        IOperand callTarget,
+        MethodAnalysisContext representedMethod)
+    {
+        // A MethodInfo in the AAPCS32 hidden slot is not sufficient when the candidate
+        // advertises a different, non-zero native implementation pointer. Generic/shared
+        // candidates with no direct pointer retain the existing MethodInfo path; their
+        // native body cannot be disproved from this metadata alone.
+        if (callTarget is not Immediate || representedMethod.UnderlyingPointer == 0)
+            return true;
+
+        return IsNativeTargetCompatible(app, callTarget, representedMethod);
     }
 
     private static bool IsNativeTargetCompatible(
@@ -5322,6 +5339,22 @@ public static class MetadataResolver
             if (!IsCalleeMethodInfoCandidate(
                     candidate, caller, i, hiddenIndex, hiddenMethodInfo))
                 continue;
+
+            if (!IsMethodInfoCandidateCompatibleWithNativeTarget(
+                    caller.AppContext, call.Operands[0], representedMethod))
+            {
+                if (caller.FullName == "COW.COWGameEntry::RefreshConfigData")
+                {
+                    var nativeTarget = call.Operands[0] is Immediate address
+                        ? $"0x{address.UnsignedValue:X8}" : call.Operands[0].ToString();
+                    Console.Error.WriteLine(
+                        $"[FFNOVA_METHODINFO_REJECTED_NATIVE_TARGET] caller={caller.FullName}; "
+                        + $"target={nativeTarget}; candidate={representedMethod.FullNameWithSignature}; "
+                        + $"candidatePointer=0x{representedMethod.UnderlyingPointer:X8}; "
+                        + $"hiddenIndex={hiddenIndex}; candidateOperandIndex={i}");
+                }
+                continue;
+            }
 
             // Check the ABI-proven hidden MethodInfo slot before applying any return-type
             // constraint. A concrete generic getter can carry the authoritative closed T
