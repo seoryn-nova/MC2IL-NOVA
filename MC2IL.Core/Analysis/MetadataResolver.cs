@@ -2095,6 +2095,10 @@ public static class MetadataResolver
                 {
                     HandleKeyFunction(method.AppContext, callInstruction,
                         armV7.il2cpp_runtime_class_init_actual, keyFunctionAddresses);
+                    if (!TrimArmV7ClassInitThunkCall(callInstruction))
+                        method.AddWarning(
+                            $"ARMV7_CLASS_INIT_THUNK_ARGUMENT_LAYOUT_UNRESOLVED Method={method.FullName} "
+                            + $"Target=0x{target:X8}; Call={callInstruction}");
                     continue;
                 }
 
@@ -2198,6 +2202,29 @@ public static class MetadataResolver
         if (throwTopologyChanged)
             cfg.RemoveUnreachableBlocks();
         cfg.MergeCallBlocks();
+    }
+
+    internal static bool TrimArmV7ClassInitThunkCall(Instruction call)
+    {
+        if (call.OpCode is not (OpCode.Call or OpCode.CallVoid))
+            return false;
+
+        var firstArgument = call.OpCode == OpCode.CallVoid ? 1 : 2;
+        if (call.Operands.Count <= firstArgument
+            || call.Operands[firstArgument] is not LocalVariable
+                { Type: RuntimeClassTypeAnalysisContext })
+            return false;
+
+        // IL2CPP runtime class initialization takes exactly one Il2CppClass*.
+        // The ARMv7 decoder appends every live core/stack register to an unresolved
+        // native call; those extra values are not arguments and must not keep unrelated
+        // pointer loads alive. The thunk is represented as void, so drop the raw r0
+        // return placeholder as well as every non-ABI operand.
+        var target = call.Operands[0];
+        var klass = call.Operands[firstArgument];
+        call.OpCode = OpCode.CallVoid;
+        call.SetOperands(target, klass);
+        return true;
     }
 
     internal static int ResolveArmV7BoxHelpers(MethodAnalysisContext method)
