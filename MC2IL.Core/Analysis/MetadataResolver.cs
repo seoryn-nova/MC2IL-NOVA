@@ -5501,7 +5501,7 @@ public static class MetadataResolver
 
             if (classLocal.Type is { } existing
                 && existing is not (PointerTypeAnalysisContext or RuntimeClassTypeAnalysisContext)
-                && existing.FullName is not ("System.IntPtr" or "System.UIntPtr"))
+                && existing.FullName is not ("System.IntPtr" or "System.UIntPtr" or "System.Int32" or "System.UInt32"))
                 return false;
 
             classLocal.Type = new RuntimeClassTypeAnalysisContext(
