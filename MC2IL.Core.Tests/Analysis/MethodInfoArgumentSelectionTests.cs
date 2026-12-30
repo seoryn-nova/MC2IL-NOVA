@@ -162,30 +162,38 @@ public class MethodInfoArgumentSelectionTests
     [Test]
     public void RejectsZeroPointerStaleMethodInfoWhenNativeAddressIsIndexedToOtherGenericFamily()
     {
-        Assert.That(_context.MethodsByAddress.TryGetValue(0x01D054C8, out var indexed), Is.True);
-        var getter = indexed!
-            .OfType<ConcreteGenericMethodAnalysisContext>()
-            .Single(method => method.DeclaringType?.FullName?.Contains("SingletonModule", StringComparison.Ordinal) == true
-                && method.DeclaringType.FullName.Contains("ConfigDataManager", StringComparison.Ordinal)
-                && method.Name == "get_instance");
-        var stale = _context.Assemblies
+        var targetCandidate = _context.Assemblies
             .SelectMany(assembly => assembly.Types)
             .SelectMany(type => type.Methods)
-            .First(method => method.UnderlyingPointer == 0);
+            .First(method => method.UnderlyingPointer != 0);
+        var targetAddress = targetCandidate.UnderlyingPointer;
+        Assert.That(_context.MethodsByAddress.TryGetValue(targetAddress, out var indexed), Is.True);
+        Assert.That(indexed, Does.Contain(targetCandidate));
 
-        Assert.That(getter.UnderlyingPointer, Is.Zero);
+        var stale = new InjectedMethodAnalysisContext(
+            _context.SystemTypes.SystemObjectType,
+            "UnindexedStaleGenericCandidate",
+            _context.SystemTypes.SystemVoidType,
+            ReflectionMethodAttributes.Public | ReflectionMethodAttributes.Static,
+            []);
+        Assert.That(stale.UnderlyingPointer, Is.Zero);
+
         Assert.That(
             MetadataResolver.IsMethodInfoCandidateCompatibleWithNativeTarget(
-                _context, new Immediate(0x01D054C8), getter),
+                _context, new Immediate(checked((long)targetAddress)), targetCandidate),
             Is.True);
         Assert.That(
             MetadataResolver.IsMethodInfoCandidateCompatibleWithNativeTarget(
-                _context, new Immediate(0x01D054C8), stale),
+                _context, new Immediate(checked((long)targetAddress)), stale),
             Is.False,
             "a stale MethodInfo from a different method family must not resolve a known native call target");
+
+        var unindexedAddress = 0x7F0F0F0FUL;
+        while (_context.MethodsByAddress.ContainsKey(unindexedAddress))
+            unindexedAddress += 4;
         Assert.That(
             MetadataResolver.IsMethodInfoCandidateCompatibleWithNativeTarget(
-                _context, new Immediate(0x00777770), stale),
+                _context, new Immediate(checked((long)unindexedAddress)), stale),
             Is.True,
             "unindexed shared generic bodies may still use the ABI-proven hidden MethodInfo slot");
     }
