@@ -260,6 +260,62 @@ public class ArmV7ClassInitGuardLiftingTests
     }
 
     [Test]
+    public void ExcisingFinishedOnlyPathRepairsOnlyItsReadyPhiInputAndKeepsFastPath()
+    {
+        var graph = new ISILControlFlowGraph(new System.Collections.Generic.List<Instruction>());
+        var guard = new Block { ID = 10 };
+        var finishedOnly = new Block { ID = 11 };
+        var fastPath = new Block { ID = 12 };
+        var ready = new Block { ID = 13 };
+        var exit = new Block { ID = 14 };
+        graph.Blocks.Clear();
+        graph.EntryBlock = guard;
+        graph.ExitBlock = exit;
+        graph.Blocks.AddRange([guard, finishedOnly, fastPath, ready, exit]);
+
+        var condition = Local("condition");
+        var selected = Local("selected");
+        var fastValue = Local("fastValue");
+        var finishedValue = Local("finishedValue");
+        var branch = new Instruction(1, OpCode.ConditionalJump, finishedOnly, condition);
+        guard.Instructions.Add(branch);
+        guard.Successors.AddRange([finishedOnly, fastPath]);
+        finishedOnly.Predecessors.Add(guard);
+        fastPath.Predecessors.Add(guard);
+
+        var finishedJump = new Instruction(2, OpCode.Jump, ready);
+        finishedOnly.Instructions.Add(finishedJump);
+        finishedOnly.Successors.Add(ready);
+        var fastJump = new Instruction(3, OpCode.Jump, ready);
+        fastPath.Instructions.Add(fastJump);
+        fastPath.Successors.Add(ready);
+
+        ready.Predecessors.AddRange([fastPath, finishedOnly]);
+        var phi = new Instruction(4, OpCode.Phi, selected, fastValue, finishedValue);
+        ready.Instructions.Add(phi);
+        ready.Instructions.Add(new Instruction(5, OpCode.Return, selected));
+        ready.Successors.Add(exit);
+        exit.Predecessors.Add(ready);
+
+        MetadataInitGuardRemover.Excise(
+            graph, guard, finishedOnly, ready,
+            new System.Collections.Generic.HashSet<Block> { finishedOnly },
+            continuation: fastPath);
+
+        Assert.That(graph.Blocks, Does.Not.Contain(finishedOnly));
+        Assert.That(guard.Successors, Is.EqualTo(new[] { fastPath }));
+        Assert.That(branch.OpCode, Is.EqualTo(OpCode.Jump));
+        Assert.That(branch.Operands[0], Is.SameAs(fastPath));
+        Assert.That(finishedOnly.Predecessors, Is.Empty);
+        Assert.That(finishedOnly.Successors, Is.Empty);
+        Assert.That(ready.Predecessors, Is.EqualTo(new[] { fastPath }));
+        Assert.That(phi.Operands.Count, Is.EqualTo(2));
+        Assert.That(phi.Operands[0], Is.SameAs(selected));
+        Assert.That(phi.Operands[1], Is.SameAs(fastValue));
+        Assert.That(ready.Instructions[1].Operands[0], Is.SameAs(selected));
+    }
+
+    [Test]
     public void RejectsFinishedOnlyContinuationForDifferentClassOrDifferentMerge()
     {
         var guard = new Block { ID = 1 };
