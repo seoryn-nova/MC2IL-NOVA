@@ -4876,15 +4876,14 @@ public static class MetadataResolver
                 { Base: LocalVariable receiver }
                 ? receiver
                 : null;
-            var checkedReceiver = classReceiver != null
-                && HasDirectNonNullEdge(block, classReceiver);
+            var splitBlockVerified = classReceiver != null
+                && IsVerifiedArmV7SplitBlockDispatchRead(
+                    method.ControlFlowGraph!, klassRead, call, classReceiver, definitions);
+            var checkedReceiver = splitBlockVerified
+                || classReceiver != null && HasDirectNonNullEdge(block, classReceiver);
 
             if (first < 0 || first >= last)
             {
-                var splitBlockVerified = checkedReceiver
-                    && classReceiver != null
-                    && IsVerifiedArmV7SplitBlockDispatchRead(
-                        method.ControlFlowGraph!, klassRead, call, classReceiver, definitions);
 
                 TraceVTable($"COLLECT_SPLIT_BLOCK block={block.ID}; klassBlock="
                     + $"{(homeBlocks.TryGetValue(klassRead, out var classBlock) ? classBlock.ID : -1)}; "
@@ -5090,21 +5089,24 @@ public static class MetadataResolver
         }
 
         if (classBlock == null || callBlock == null || ReferenceEquals(classBlock, callBlock)
-            || callBlock.Predecessors is not [var guard]
-            || !ReferenceEquals(guard, classBlock)
+            || classBlock.Predecessors is not [var guard]
             || guard.Successors.Count != 2
-            || !guard.Successors.Contains(callBlock)
+            || !guard.Successors.Contains(classBlock)
             || guard.Instructions.LastOrDefault() is not
                 { OpCode: OpCode.ConditionalJump, Operands: [Block taken, LocalVariable predicate] }
             || !definitions.TryGetValue(predicate, out var comparison))
             return false;
 
-        var readIndex = guard.Instructions.IndexOf(classRead);
-        var branchIndex = guard.Instructions.Count - 1;
-        if (readIndex < 0 || readIndex >= branchIndex)
+        var readIndex = classBlock.Instructions.IndexOf(classRead);
+        var branchIndex = classBlock.Instructions.Count - 1;
+        if (readIndex < 0 || readIndex >= branchIndex
+            || !IsNonNullGuardEdge(comparison, receiver, predicateTrueEdge: ReferenceEquals(taken, classBlock)))
             return false;
 
-        return IsNonNullGuardEdge(comparison, receiver, predicateTrueEdge: ReferenceEquals(taken, callBlock));
+        // The guarded class read must execute on every path to the resolved call.
+        // This supports intervening branches/joins while rejecting paths that can
+        // bypass the class-header read and reach the call with a different local value.
+        return new DominatorInfo(cfg).Dominates(classBlock, callBlock);
     }
 
     private static MethodAnalysisContext? ResolveVTableSlot(ApplicationAnalysisContext appContext, TypeAnalysisContext type, int slot)
