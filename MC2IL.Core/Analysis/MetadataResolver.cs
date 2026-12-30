@@ -5152,6 +5152,12 @@ public static class MetadataResolver
             && b is SzArrayTypeAnalysisContext rightSzArray)
             return IsSameType(leftSzArray.ElementType, rightSzArray.ElementType);
 
+        if (a is GenericParameterTypeAnalysisContext leftParameter
+            && b is GenericParameterTypeAnalysisContext rightParameter)
+            return leftParameter.Index == rightParameter.Index
+                && leftParameter.Type == rightParameter.Type
+                && IsSameGenericParameterOwner(leftParameter.Owner, rightParameter.Owner);
+
         if (a is not GenericInstanceTypeAnalysisContext leftInstance
             || b is not GenericInstanceTypeAnalysisContext rightInstance
             || !ReferenceEquals(leftInstance.GenericType, rightInstance.GenericType)
@@ -5165,6 +5171,42 @@ public static class MetadataResolver
         }
 
         return true;
+    }
+
+    private static bool IsSameGenericParameterOwner(
+        HasGenericParameters left,
+        HasGenericParameters right)
+    {
+        if (ReferenceEquals(left, right))
+            return true;
+
+        // A concrete generic method creates a separate owner context for its
+        // method parameters. Compare its original method definition and the
+        // instantiated declaring type, not just the parameter's printed name.
+        if (left is ConcreteGenericMethodAnalysisContext leftConcrete
+            && right is ConcreteGenericMethodAnalysisContext rightConcrete)
+            return ReferenceEquals(
+                    leftConcrete.BaseMethodContext.Definition,
+                    rightConcrete.BaseMethodContext.Definition)
+                && IsSameType(leftConcrete.DeclaringType, rightConcrete.DeclaringType);
+
+        if (left is MethodAnalysisContext leftMethod
+            && right is MethodAnalysisContext rightMethod)
+            return leftMethod.Definition != null
+                && ReferenceEquals(leftMethod.Definition, rightMethod.Definition)
+                && IsSameType(leftMethod.DeclaringType, rightMethod.DeclaringType);
+
+        if (left is GenericInstanceTypeAnalysisContext leftGenericType
+            && right is GenericInstanceTypeAnalysisContext rightGenericType)
+            return IsSameType(leftGenericType, rightGenericType);
+
+        if (left is TypeAnalysisContext leftType
+            && right is TypeAnalysisContext rightType)
+            return leftType.Definition != null
+                && ReferenceEquals(leftType.Definition, rightType.Definition)
+                && IsSameType(leftType.DeclaringType, rightType.DeclaringType);
+
+        return false;
     }
 
     private static bool IsSameMethodInstantiation(MethodAnalysisContext left, MethodAnalysisContext right)
