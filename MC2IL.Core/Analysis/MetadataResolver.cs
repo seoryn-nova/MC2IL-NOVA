@@ -1079,36 +1079,82 @@ public static class MetadataResolver
                     if (targetMethod.Parameters[parameterIndex].ParameterType
                             is not ByRefTypeAnalysisContext { ElementType: { } parameterElementType }
                         || call.Operands[firstArgumentIndex + parameterIndex]
-                            is not LocalVariable addressLocal
-                        || !IsCompatibleArmV7ByRefAddressCarrier(addressLocal.Type, parameterElementType)
-                        || !TryResolveArmV7ThisAddressAtUse(
-                            addressLocal, callLocation.Block, callLocation.Index,
-                            instructionLocations, addressDefinitions, iteratorDeclaringType,
-                            new HashSet<(LocalVariable Local, Block Block, int BeforeIndex)>(),
-                            0, out var receiver, out var fieldOffset)
-                        || receiver == null
-                        || fieldOffset is < 0 or > int.MaxValue
-                        || FindUniqueInstanceFieldAtOffset(iteratorDeclaringType, (int)fieldOffset)
-                            is not { } field
-                        || !IsSameType(field.FieldType, parameterElementType))
+                            is not LocalVariable addressLocal)
+                        continue;
+
+                    var carrierCompatible = IsCompatibleArmV7ByRefAddressCarrier(
+                        addressLocal.Type, parameterElementType);
+                    LocalVariable receiver = null!;
+                    long fieldOffset = 0;
+                    var addressResolved = carrierCompatible && TryResolveArmV7ThisAddressAtUse(
+                        addressLocal, callLocation.Block, callLocation.Index,
+                        instructionLocations, addressDefinitions, iteratorDeclaringType,
+                        new HashSet<(LocalVariable Local, Block Block, int BeforeIndex)>(),
+                        0, out receiver, out fieldOffset);
+
+                    FieldAnalysisContext? field = null;
+                    if (addressResolved && receiver != null && fieldOffset is >= 0 and <= int.MaxValue)
+                        field = FindUniqueInstanceFieldAtOffset(iteratorDeclaringType, (int)fieldOffset);
+
+                    var fieldTypeMatches = field != null
+                        && IsSameType(field.FieldType, parameterElementType);
+                    if (method.ShouldTraceFfnovaSemantic
+                        && iteratorDeclaringType.FullName.Contains("<LoadGameProcess>c__Iterator3", StringComparison.Ordinal)
+                        && targetMethod.Name == "IsResourceUseAB")
+                    {
+                        var reason = !carrierCompatible ? "byref-carrier-type-mismatch"
+                            : !addressResolved ? "this-relative-address-unresolved"
+                            : receiver == null ? "receiver-null"
+                            : fieldOffset is < 0 or > int.MaxValue ? "field-offset-out-of-range"
+                            : field == null ? "no-unique-field-at-offset"
+                            : !fieldTypeMatches ? "field-type-mismatch"
+                            : "field-type-and-address-proven";
+                        Console.Error.WriteLine(
+                            $"[FFNOVA_LOADGAMEPROCESS_BYREF_DIAG] method={method.FullName}; call={call.Index}; "
+                            + $"callee={targetMethod.FullName}; parameter={parameterIndex}; "
+                            + $"operand={addressLocal.Name}; register={addressLocal.Register.Name}; "
+                            + $"carrierType={addressLocal.Type?.FullName ?? "<unknown>"}; "
+                            + $"expectedElement={parameterElementType.FullName}; compatible={carrierCompatible}; "
+                            + $"addressResolved={addressResolved}; receiver={receiver?.Name ?? "<none>"}; "
+                            + $"fieldOffset=0x{fieldOffset:X}; field={field?.DeclaringType.FullName + "::" + field?.Name ?? "<none>"}; "
+                            + $"fieldType={field?.FieldType.FullName ?? "<none>"}; reason={reason}");
+                    }
+
+                    if (!addressResolved || receiver == null || field == null || !fieldTypeMatches)
                         continue;
 
                     long fieldSize;
+                    long expectedSize;
                     try
                     {
                         fieldSize = TypeSizes.UnboxedSize(
                             field.FieldType, method.AppContext.Binary.PointerSizeBytes);
+                        expectedSize = parameterElementType.IsValueType
+                            ? TypeSizes.UnboxedSize(parameterElementType, method.AppContext.Binary.PointerSizeBytes)
+                            : method.AppContext.Binary.PointerSizeBytes;
                     }
-                    catch
+                    catch (Exception exception)
                     {
+                        if (method.ShouldTraceFfnovaSemantic
+                            && iteratorDeclaringType.FullName.Contains("<LoadGameProcess>c__Iterator3", StringComparison.Ordinal)
+                            && targetMethod.Name == "IsResourceUseAB")
+                            Console.Error.WriteLine(
+                                $"[FFNOVA_LOADGAMEPROCESS_BYREF_SIZE_ERROR] method={method.FullName}; "
+                                + $"call={call.Index}; field={field.Name}; type={field.FieldType.FullName}; "
+                                + $"error={exception.GetType().Name}:{exception.Message}");
                         continue;
                     }
 
-                    var expectedSize = parameterElementType.IsValueType
-                        ? TypeSizes.UnboxedSize(parameterElementType, method.AppContext.Binary.PointerSizeBytes)
-                        : method.AppContext.Binary.PointerSizeBytes;
                     if (fieldSize <= 0 || fieldSize != expectedSize)
+                    {
+                        if (method.ShouldTraceFfnovaSemantic
+                            && iteratorDeclaringType.FullName.Contains("<LoadGameProcess>c__Iterator3", StringComparison.Ordinal)
+                            && targetMethod.Name == "IsResourceUseAB")
+                            Console.Error.WriteLine(
+                                $"[FFNOVA_LOADGAMEPROCESS_BYREF_SIZE_MISMATCH] method={method.FullName}; "
+                                + $"call={call.Index}; field={field.Name}; fieldSize={fieldSize}; expectedSize={expectedSize}");
                         continue;
+                    }
 
                     call.SetOperand(
                         firstArgumentIndex + parameterIndex,
