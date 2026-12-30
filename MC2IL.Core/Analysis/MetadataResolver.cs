@@ -3095,7 +3095,7 @@ public static class MetadataResolver
             {
                 TracePreloadIteratorAddressFailure(
                     declaringType, current, useBlock, beforeIndex,
-                    $"no-concrete-reaching-address;reaching={string.Join(" || ", reachingDefinitions)}", definitions);
+                    $"no-concrete-reaching-address;reaching={string.Join(" || ", reachingDefinitions.Select(definition => definition.ToString()))}", definitions);
                 return false;
             }
 
