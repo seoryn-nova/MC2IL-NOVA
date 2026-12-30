@@ -124,6 +124,29 @@ public class VirtualDispatchLoadRecoveryTests
     }
 
     [Test]
+    public void RecognizesOnlyPointerSizedReadsFromVirtualInvokeDataPairs()
+    {
+        var klass = Local("klass");
+        var otherClass = Local("otherClass");
+        var methodPointer = new Instruction(1, OpCode.Move, Local("methodPointer"),
+            new MemoryOperand(klass, null, 0x1C8)) { MemoryAccessSize = 4 };
+        var methodInfo = new Instruction(2, OpCode.Move, Local("methodInfo"),
+            new MemoryOperand(klass, null, 0x1CC)) { MemoryAccessSize = 4 };
+        var ordinaryField = new Instruction(3, OpCode.Move, Local("field"),
+            new MemoryOperand(klass, null, 0x1CA)) { MemoryAccessSize = 4 };
+        var wrongBase = new Instruction(4, OpCode.Move, Local("wrongBase"),
+            new MemoryOperand(otherClass, null, 0x1C8)) { MemoryAccessSize = 4 };
+        var byteRead = new Instruction(5, OpCode.Move, Local("byteRead"),
+            new MemoryOperand(klass, null, 0x1C8)) { MemoryAccessSize = 1 };
+
+        Assert.That(MetadataResolver.IsArmV7VTableEntryLoad(methodPointer, klass, 4, 0xC0), Is.True);
+        Assert.That(MetadataResolver.IsArmV7VTableEntryLoad(methodInfo, klass, 4, 0xC0), Is.True);
+        Assert.That(MetadataResolver.IsArmV7VTableEntryLoad(ordinaryField, klass, 4, 0xC0), Is.False);
+        Assert.That(MetadataResolver.IsArmV7VTableEntryLoad(wrongBase, klass, 4, 0xC0), Is.False);
+        Assert.That(MetadataResolver.IsArmV7VTableEntryLoad(byteRead, klass, 4, 0xC0), Is.False);
+    }
+
+    [Test]
     public void TreatsVTableLoadAsDeadWhenItOnlyFeedsUnusedMoveCopies()
     {
         var klass = Local("klass");
