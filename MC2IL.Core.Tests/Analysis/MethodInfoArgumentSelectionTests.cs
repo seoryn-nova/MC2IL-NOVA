@@ -1,5 +1,6 @@
 using System;
 using System.Linq;
+using System.Reflection;
 using MC2IL.Core.Analysis;
 using MC2IL.Core.Model.Contexts;
 using MC2IL.Core.ISIL;
@@ -174,7 +175,7 @@ public class MethodInfoArgumentSelectionTests
             _context.SystemTypes.SystemObjectType,
             "UnindexedStaleGenericCandidate",
             _context.SystemTypes.SystemVoidType,
-            ReflectionMethodAttributes.Public | ReflectionMethodAttributes.Static,
+            MethodAttributes.Public | MethodAttributes.Static,
             []);
         Assert.That(stale.UnderlyingPointer, Is.Zero);
 
