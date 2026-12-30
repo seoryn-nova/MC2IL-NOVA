@@ -6107,6 +6107,13 @@ public static class MetadataResolver
 
         foreach (var instruction in instructions)
         {
+            if (instruction.OpCode is OpCode.Call or OpCode.CallVoid
+                && instruction.Operands.FirstOrDefault() is MethodAnalysisContext directTarget)
+            {
+                CollectAlreadyResolvedDirectVirtualDispatchLoads(instruction, directTarget);
+                continue;
+            }
+
             if (instruction.OpCode is not (OpCode.IndirectCall or OpCode.IndirectJump))
                 continue;
 
@@ -6274,6 +6281,126 @@ public static class MetadataResolver
                    && definition is { OpCode: OpCode.Move, Operands: [_, LocalVariable source] })
                 value = source;
             return value;
+        }
+
+        void CollectAlreadyResolvedDirectVirtualDispatchLoads(
+            Instruction call, MethodAnalysisContext targetMethod)
+        {
+            // Some IL2CPP BLX instructions are already resolved to a managed virtual
+            // MethodInfo before ResolveVirtualCalls runs. Their native method-pointer
+            // and MethodInfo reads remain as dead integer loads beside the managed call.
+            // Remove only the exact vtable pair whose metadata slot resolves to this
+            // same virtual method and whose receiver has a dominating non-null proof.
+            if (method.AppContext.InstructionSet is not ArmV7InstructionSet
+                || !method.AppContext.Binary.is32Bit
+                || method.AppContext.MetadataVersion != 24.1f
+                || !targetMethod.IsVirtual
+                || targetMethod.IsStatic
+                || targetMethod.DeclaringType?.IsValueType == true)
+                return;
+
+            var receiverIndex = call.OpCode == OpCode.CallVoid ? 1 : 2;
+            if (receiverIndex >= call.Operands.Count
+                || call.Operands[receiverIndex] is not LocalVariable receiver
+                || receiver.Type is not { } receiverType
+                || !IlGenerator.IsManagedReference(receiverType)
+                || !homeBlocks.TryGetValue(call, out var callBlock))
+                return;
+
+            var callIndex = callBlock.Instructions.IndexOf(call);
+            if (callIndex < 0)
+                return;
+
+            foreach (var klassRead in instructions)
+            {
+                if (klassRead is not
+                    {
+                        OpCode: OpCode.Move,
+                        Operands:
+                        [
+                            LocalVariable klassLocal,
+                            MemoryOperand
+                            {
+                                Base: LocalVariable headerReceiver,
+                                Index: null,
+                                Scale: 0,
+                                Addend: 0
+                            }
+                        ]
+                    }
+                    || !ReferenceEquals(headerReceiver, receiver)
+                    || !IsArmV7ManagedObjectHeaderRead(klassRead, pointerSize)
+                    || !homeBlocks.TryGetValue(klassRead, out var klassBlock)
+                    || !ReferenceEquals(klassBlock, callBlock))
+                    continue;
+
+                var klassIndex = callBlock.Instructions.IndexOf(klassRead);
+                if (klassIndex < 0 || klassIndex >= callIndex)
+                    continue;
+
+                var nonNullProven = receiver.IsThis
+                    || IsVerifiedArmV7DominatedNonNullDispatchRead(klassRead, call, receiver)
+                    || IsVerifiedArmV7NonNullGuardCoverage(
+                        method.ControlFlowGraph!, klassRead, call, receiver, definitions)
+                    || HasDirectNonNullEdge(callBlock, receiver);
+                if (!nonNullProven)
+                {
+                    TraceVTable(
+                        $"DIRECT_CALL_VTABLE_KEEP no-nonnull-proof; receiver={receiver}; "
+                        + $"classRead={klassRead}; call={call}");
+                    continue;
+                }
+
+                foreach (var methodRead in callBlock.Instructions
+                    .Skip(klassIndex + 1).Take(callIndex - klassIndex - 1))
+                {
+                    if (!IsArmV7VTableEntryLoad(methodRead, klassLocal, pointerSize, vtableOffset)
+                        || methodRead.Operands.Count < 2
+                        || methodRead.Operands[0] is not LocalVariable
+                        || methodRead.Operands[1] is not MemoryOperand methodMemory)
+                        continue;
+
+                    var entryOffset = methodMemory.Addend - vtableOffset;
+                    if (entryOffset < 0 || entryOffset % invokeDataSize != 0)
+                        continue;
+
+                    var slot = (int)(entryOffset / invokeDataSize);
+                    var slotMethod = ResolveVTableSlot(method.AppContext, receiverType, slot);
+                    if (slotMethod == null
+                        || !string.Equals(
+                            slotMethod.FullNameWithSignature,
+                            targetMethod.FullNameWithSignature,
+                            StringComparison.Ordinal))
+                        continue;
+
+                    var expectedInfoOffset = methodMemory.Addend + pointerSize;
+                    var methodInfoRead = callBlock.Instructions
+                        .Skip(callBlock.Instructions.IndexOf(methodRead) + 1)
+                        .Take(callIndex - callBlock.Instructions.IndexOf(methodRead) - 1)
+                        .FirstOrDefault(candidate =>
+                            IsArmV7VTableEntryLoad(candidate, klassLocal, pointerSize, vtableOffset)
+                            && candidate.Operands.Count >= 2
+                            && candidate.Operands[1] is MemoryOperand infoMemory
+                            && infoMemory.Addend == expectedInfoOffset);
+
+                    if (methodInfoRead == null
+                        || !IsDeadVTableEntryLoad(methodRead, klassLocal)
+                        || !IsDeadVTableEntryLoad(methodInfoRead, klassLocal))
+                        continue;
+
+                    call.NullCheckReceiver = true;
+                    discardableDispatchLoads.Add(methodRead);
+                    discardableDispatchLoads.Add(methodInfoRead);
+                    discardableDispatchLoads.Add(klassRead);
+                    changed = true;
+                    TraceVTable(
+                        $"DIRECT_CALL_VTABLE_CLEANUP receiver={receiverType.FullName}; "
+                        + $"slot={slot}; method={targetMethod.FullNameWithSignature}; "
+                        + $"classRead={klassRead}; methodRead={methodRead}; methodInfoRead={methodInfoRead}; "
+                        + $"call={call}");
+                    break;
+                }
+            }
         }
 
         void CollectDispatchLoads(Instruction call, Instruction klassRead, Instruction? targetRead, Instruction? methodInfoRead)
