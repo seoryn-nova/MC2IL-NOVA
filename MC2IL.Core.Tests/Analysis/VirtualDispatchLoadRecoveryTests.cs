@@ -2,6 +2,7 @@ using System.Collections.Generic;
 using MC2IL.Core.Analysis;
 using MC2IL.Core.Graphs;
 using MC2IL.Core.ISIL;
+using MC2IL.Core.Model.Contexts;
 using NUnit.Framework;
 
 namespace MC2IL.Core.Tests.Analysis;
@@ -77,6 +78,25 @@ public class VirtualDispatchLoadRecoveryTests
             [methodInfo] = methodInfoLoad,
         };
         return (graph, classRead, call, receiver, definitions);
+    }
+
+    [Test]
+    public void RecognizesOnlyPointerSizedManagedObjectHeaderReads()
+    {
+        var context = TestGameLoader.LoadSimple2022Game();
+        var receiver = new LocalVariable(
+            "typeObject", new Register(null, "r6"), context.SystemTypes.SystemObjectType);
+        var classPointer = new LocalVariable("classPointer", new Register(null, "r0"));
+        var header = new Instruction(1, OpCode.Move, classPointer,
+            new MemoryOperand(receiver, null, 0)) { MemoryAccessSize = 4 };
+        var field = new Instruction(2, OpCode.Move, classPointer,
+            new MemoryOperand(receiver, null, 4)) { MemoryAccessSize = 4 };
+        var byteRead = new Instruction(3, OpCode.Move, classPointer,
+            new MemoryOperand(receiver, null, 0)) { MemoryAccessSize = 1 };
+
+        Assert.That(MetadataResolver.IsArmV7ManagedObjectHeaderRead(header, pointerSize: 4), Is.True);
+        Assert.That(MetadataResolver.IsArmV7ManagedObjectHeaderRead(field, pointerSize: 4), Is.False);
+        Assert.That(MetadataResolver.IsArmV7ManagedObjectHeaderRead(byteRead, pointerSize: 4), Is.False);
     }
 
     [Test]

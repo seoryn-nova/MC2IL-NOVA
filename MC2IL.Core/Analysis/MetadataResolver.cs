@@ -1217,6 +1217,34 @@ public static class MetadataResolver
                     TraceFfnovaFieldResolution(method,
                         $"BASE local={local.Name}; type={local.Type?.FullName ?? "<unknown>"}; typeContext={local.Type?.GetType().Name ?? "<null>"}");
 
+                // In Free Fire 1.62.2 LoadAndRun(Type), IL2CPP reads the first
+                // pointer-sized word of a System.Type object to obtain its actual
+                // Il2CppClass*. The following +0xD8/+0xDC reads are vtable method
+                // and MethodInfo entries. The concrete runtime type can vary, so
+                // retain System.Type only as a static upper bound and lower the
+                // resolved virtual slot back to callvirt (never a concrete call).
+                if (method.AppContext.InstructionSet is ArmV7InstructionSet
+                    && method.AppContext.Binary.is32Bit
+                    && method.AppContext.MetadataVersion == 24.1f
+                    && method.UnderlyingPointer == 0x01F639E8
+                    && method.FullName == "GCommon.GameEngine::LoadAndRun"
+                    && method.Parameters.Count == 4
+                    && method.Parameters[0].ParameterType.FullName == "System.Type"
+                    && IsArmV7ManagedObjectHeaderRead(instruction, method.AppContext.Binary.PointerSizeBytes)
+                    && instruction.Operands[1] is LocalVariable classPointer
+                    && local.Type is { FullName: "System.Type" } staticReceiverType
+                    && method.DeclaringType is { } callerType)
+                {
+                    classPointer.Type = new RuntimeClassTypeAnalysisContext(
+                        staticReceiverType, callerType.DeclaringAssembly, isVirtualDispatchOnly: true);
+                    if (method.ShouldTraceFfnovaSemantic)
+                        Console.WriteLine(
+                            $"[FFNOVA_OBJECT_HEADER_VTABLE_TYPE] method={method.FullName}; "
+                            + $"classPointer={classPointer.Name}; staticReceiver={staticReceiverType.FullName}; "
+                            + $"native=0x{method.UnderlyingPointer:X8}");
+                    continue;
+                }
+
                 // ARM64 often computes the base of an inline struct once, then loads
                 // several fields through it. Recover the original object and byte offset.
                 if ((local.Type == null || local.Type.FullName is "System.IntPtr" or "System.UIntPtr" or "System.Int64" or "System.UInt64")
@@ -2345,7 +2373,8 @@ public static class MetadataResolver
         var firstArgument = call.OpCode == OpCode.CallVoid ? 1 : 2;
         if (call.Operands.Count <= firstArgument
             || call.Operands[firstArgument] is not LocalVariable
-                { Type: RuntimeClassTypeAnalysisContext runtimeClass })
+                { Type: RuntimeClassTypeAnalysisContext runtimeClass }
+            || runtimeClass.IsVirtualDispatchOnly)
             return false;
 
         // The pinned native helper is IL2CPP's Class::Init: it consumes exactly one
@@ -4934,6 +4963,28 @@ public static class MetadataResolver
 
     // Resolves virtual dispatch through <c>[klass + vtableOffset + slot * sizeof(VirtualInvokeData)]</c>
     // as long as the klass local's represented type is known.
+    internal static bool IsArmV7ManagedObjectHeaderRead(Instruction instruction, int pointerSize)
+    {
+        return instruction is
+            {
+                OpCode: OpCode.Move,
+                MemoryAccessSize: var accessSize,
+                Operands:
+                [
+                    LocalVariable { Type: null },
+                    MemoryOperand
+                    {
+                        Base: LocalVariable { Type: { } receiverType },
+                        Index: null,
+                        Scale: 0,
+                        Addend: 0
+                    }
+                ]
+            }
+            && accessSize == pointerSize
+            && IlGenerator.IsManagedReference(receiverType);
+    }
+
     public static bool ResolveVirtualCalls(MethodAnalysisContext method)
         => ResolveVirtualCalls(method, method.ControlFlowGraph!.Instructions);
 
