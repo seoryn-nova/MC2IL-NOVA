@@ -3172,15 +3172,6 @@ public static class MetadataResolver
         if (phiDefinitions.Count == 0)
             return false;
 
-        // Keep definitions from every CFG block for stale-Phi consensus. A loop back-edge may be removed from the reachable instruction stream while its
-        // Phi input remains in SSA. Edge-local resolution must still use the reachable
-        // map passed by the caller; only whole-Phi consensus may consult retained blocks.
-        var consensusDefinitions = graph.Blocks
-            .SelectMany(block => block.Instructions)
-            .Where(instruction => instruction.Destination is LocalVariable)
-            .GroupBy(instruction => (LocalVariable)instruction.Destination!)
-            .ToDictionary(group => group.Key, group => group.ToArray());
-
         var usedNumbers = new HashSet<int>(method.Locals.Select(local => local.Register.Number));
         foreach (var instruction in instructions)
             foreach (var operand in instruction.Operands)
@@ -3200,82 +3191,15 @@ public static class MetadataResolver
                 }
                 || !phiDefinitions.TryGetValue(address, out var selection)
                 || !instructionLocations.TryGetValue(load, out var loadLocation)
-                || !ReferenceEquals(selection.Block, loadLocation.Block))
-                continue;
-
-            // CFG simplification can remove a loop predecessor while leaving its
-            // SSA Phi input behind. Positional edge-to-predecessor mapping is no
-            // longer valid in that case. Resolve the complete SSA definition
-            // graph instead, accepting it only when every unique seed agrees on
-            // the same this-relative field offset. This also handles neutral
-            // Move/Phi loop back-edges without confusing r6 reuse across states.
-            if (selection.Phi.Operands.Count != selection.Block.Predecessors.Count + 1)
-            {
-                if (selection.Phi.Destination is not LocalVariable phiAddress
-                    || !TryResolveArmV7ThisAddressFromUniqueDefinitions(
-                        phiAddress, consensusDefinitions, method.DeclaringType!,
-                        out var phiReceiver, out var phiOffset)
-                    || phiReceiver == null)
-                {
-                    if (method.ShouldTraceFfnovaSemantic)
-                        Console.Error.WriteLine(
-                            $"[FFNOVA_ITERATOR_STALE_PHI_FIELD_REJECT] method={method.FullName}; "
-                            + $"load={load.Index}; phi={selection.Phi.Index}; "
-                            + $"predCount={selection.Block.Predecessors.Count}; "
-                            + $"phiInputCount={selection.Phi.Operands.Count - 1}; "
-                            + $"address={address.Name}");
-                    continue;
-                }
-
-                long fieldOffset;
-                try
-                {
-                    fieldOffset = checked(phiOffset + memoryAddend);
-                }
-                catch (OverflowException)
-                {
-                    continue;
-                }
-
-                if (fieldOffset is < 0 or > int.MaxValue
-                    || FindUniqueInstanceFieldAtOffset(method.DeclaringType!, (int)fieldOffset)
-                        is not { } field)
-                    continue;
-
-                var stalePhiPointerSize = method.AppContext.Binary.PointerSizeBytes;
-                var stalePhiFieldSizeMatches = field.FieldType.IsValueType
-                    ? TypeSizes.UnboxedSize(field.FieldType, stalePhiPointerSize) == accessSize
-                    : stalePhiPointerSize == accessSize;
-                var stalePhiDestinationTypeMatches = destination.Type == null
-                    || IsSameType(destination.Type, field.FieldType);
-                if (!stalePhiFieldSizeMatches || !stalePhiDestinationTypeMatches)
-                    continue;
-
-                load.SetOperands(destination,
-                    new FieldReference(field, phiReceiver, field.Offset));
-                load.MemoryAccessSize = null;
-                load.OperandWidth = null;
-                changed = true;
-
-                if (method.ShouldTraceFfnovaSemantic)
-                    Console.Error.WriteLine(
-                        $"[FFNOVA_ITERATOR_STALE_PHI_FIELD_RESOLVED] method={method.FullName}; "
-                        + $"load={load.Index}; phi={selection.Phi.Index}; "
-                        + $"field={field.Name}@0x{field.Offset:X}; "
-                        + $"type={field.FieldType.FullName}; receiver={phiReceiver.Name}; "
-                        + $"accessSize={accessSize}; phiInputs={selection.Phi.Operands.Count - 1}; "
-                        + $"predCount={selection.Block.Predecessors.Count}");
-                continue;
-            }
-
-            if (selection.Block.Predecessors.Count == 0)
+                || !ReferenceEquals(selection.Block, loadLocation.Block)
+                || selection.Phi.Operands.Count != selection.Block.Predecessors.Count + 1
+                || selection.Block.Predecessors.Count == 0)
                 continue;
 
             LocalVariable? commonReceiver = null;
             TypeAnalysisContext? commonFieldType = null;
             var selectedFields = new List<FieldAnalysisContext>(selection.Block.Predecessors.Count);
             var safe = true;
-            var foldedWholePhiByConsensus = false;
 
             for (var input = 1; input < selection.Phi.Operands.Count; input++)
             {
@@ -3286,63 +3210,11 @@ public static class MetadataResolver
                 }
 
                 var predecessor = selection.Block.Predecessors[input - 1];
-                if (!TryResolveArmV7ThisAddressAtUse(
+                if (!TryResolveArmV7IteratorPhiInputAddress(
                         incoming, predecessor, predecessor.Instructions.Count,
                         instructionLocations, definitions, method.DeclaringType!,
-                        new HashSet<(LocalVariable Local, Block Block, int BeforeIndex)>(),
-                        0, out var receiver, out var addressOffset)
-                    || receiver == null)
+                        out var receiver, out var addressOffset))
                 {
-                    // A simplified CFG can lose the loop-back edge while the old
-                    // Phi operand remains in SSA. Recover only from complete graph
-                    // consensus: every concrete seed must resolve to the same
-                    // this-relative address; neutral loop cycles are not proof.
-                    if (selection.Phi.Destination is LocalVariable phiAddress
-                        && TryResolveArmV7ThisAddressFromUniqueDefinitions(
-                            phiAddress, consensusDefinitions, method.DeclaringType!,
-                            out var consensusReceiver, out var consensusOffset)
-                        && consensusReceiver != null)
-                    {
-                        long consensusFieldOffset;
-                        try
-                        {
-                            consensusFieldOffset = checked(consensusOffset + memoryAddend);
-                        }
-                        catch (OverflowException)
-                        {
-                            consensusFieldOffset = -1;
-                        }
-
-                        if (consensusFieldOffset is >= 0 and <= int.MaxValue
-                            && FindUniqueInstanceFieldAtOffset(
-                                method.DeclaringType!, (int)consensusFieldOffset) is { } consensusField)
-                        {
-                            var consensusPointerSize = method.AppContext.Binary.PointerSizeBytes;
-                            var consensusFieldSizeMatches = consensusField.FieldType.IsValueType
-                                ? TypeSizes.UnboxedSize(consensusField.FieldType, consensusPointerSize) == accessSize
-                                : consensusPointerSize == accessSize;
-                            var consensusDestinationTypeMatches = destination.Type == null
-                                || IsSameType(destination.Type, consensusField.FieldType);
-                            if (consensusFieldSizeMatches && consensusDestinationTypeMatches)
-                            {
-                                load.SetOperands(destination,
-                                    new FieldReference(consensusField, consensusReceiver, consensusField.Offset));
-                                load.MemoryAccessSize = null;
-                                load.OperandWidth = null;
-                                changed = true;
-                                foldedWholePhiByConsensus = true;
-                                if (method.ShouldTraceFfnovaSemantic)
-                                    Console.Error.WriteLine(
-                                        $"[FFNOVA_ITERATOR_PHI_FIELD_CONSENSUS_RESOLVED] method={method.FullName}; "
-                                        + $"load={load.Index}; phi={selection.Phi.Index}; failedEdge={input - 1}; "
-                                        + $"pred=B{predecessor.ID}; field={consensusField.Name}@0x{consensusField.Offset:X}; "
-                                        + $"type={consensusField.FieldType.FullName}; receiver={consensusReceiver.Name}; "
-                                        + $"accessSize={accessSize}; phiInputs={selection.Phi.Operands.Count - 1}");
-                                break;
-                            }
-                        }
-                    }
-
                     if (method.ShouldTraceFfnovaSemantic)
                     {
                         var incomingDefinitions = definitions.TryGetValue(incoming, out var defs)
@@ -3401,22 +3273,17 @@ public static class MetadataResolver
                 selectedFields.Add(field);
             }
 
-            // A consensus fold already rewrote the load to a FieldReference.
-            // Do not also synthesize the normal per-edge value Phi.
-            if (foldedWholePhiByConsensus)
-                continue;
-
-            var pointerSize = method.AppContext.Binary.PointerSizeBytes;
-            var fieldSizeMatches = commonFieldType != null
+            var iteratorPointerSize = method.AppContext.Binary.PointerSizeBytes;
+            var iteratorFieldSizeMatches = commonFieldType != null
                 && (commonFieldType.IsValueType
-                    ? TypeSizes.UnboxedSize(commonFieldType, pointerSize) == accessSize
-                    : pointerSize == accessSize);
-            var destinationTypeMatches = commonFieldType != null
+                    ? TypeSizes.UnboxedSize(commonFieldType, iteratorPointerSize) == accessSize
+                    : iteratorPointerSize == accessSize);
+            var iteratorDestinationTypeMatches = commonFieldType != null
                 && (destination.Type == null || IsSameType(destination.Type, commonFieldType));
 
             if (!safe || commonReceiver == null || commonFieldType == null
                 || selectedFields.Count != selection.Block.Predecessors.Count
-                || !fieldSizeMatches || !destinationTypeMatches)
+                || !iteratorFieldSizeMatches || !iteratorDestinationTypeMatches)
                 continue;
 
             while (!usedNumbers.Add(nextNumber))
@@ -3451,6 +3318,34 @@ public static class MetadataResolver
         }
 
         return changed;
+    }
+
+    internal static bool TryResolveArmV7IteratorPhiInputAddress(
+        LocalVariable incoming,
+        Block predecessor,
+        int beforeIndex,
+        IReadOnlyDictionary<Instruction, (Block Block, int Index)> instructionLocations,
+        IReadOnlyDictionary<LocalVariable, Instruction[]> definitions,
+        TypeAnalysisContext declaringType,
+        out LocalVariable receiver,
+        out long offset)
+    {
+        if (TryResolveArmV7ThisAddressAtUse(
+                incoming, predecessor, beforeIndex,
+                instructionLocations, definitions, declaringType,
+                new HashSet<(LocalVariable Local, Block Block, int BeforeIndex)>(),
+                0, out receiver, out offset)
+            && receiver != null)
+            return true;
+
+        // CFG simplification can leave a stale loop-carried Phi whose stack-slot
+        // back-edge is no longer reachable from the surviving predecessor list.
+        // In that case, accept only a complete whole-definition consensus: every
+        // concrete path must resolve to the same this-relative offset, and repeated
+        // Move/Add definitions must pass the strict structural-equivalence check.
+        return TryResolveArmV7ThisAddressFromUniqueDefinitions(
+                incoming, definitions, declaringType, out receiver, out offset)
+            && receiver != null;
     }
 
     private static Dictionary<LocalVariable, Instruction[]> BuildFieldAddressDefinitionMap(
