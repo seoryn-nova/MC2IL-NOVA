@@ -230,7 +230,7 @@ internal static class ArmV7BoxHelperRecovery
         }
     }
 
-    private static TypeAnalysisContext? ResolveBoxedType(MethodAnalysisContext method, IOperand typeOperand)
+    internal static TypeAnalysisContext? ResolveBoxedType(MethodAnalysisContext method, IOperand typeOperand)
         => ResolveBoxedType(
             method, typeOperand, new HashSet<LocalVariable>(), 0);
 
