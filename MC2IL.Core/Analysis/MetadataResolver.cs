@@ -2053,6 +2053,26 @@ public static class MetadataResolver
 
             var keyFunctionAddresses = method.AppContext.GetOrCreateKeyFunctionAddresses();
 
+            // Unity 2018.4 / FF 1.62.2 ships the local, non-exported Class::Init helper.
+            // Match the exact pinned-binary fingerprint before rewriting its raw register
+            // spill list; the generic key-function map cannot discover this helper when
+            // il2cpp_runtime_class_init itself is stripped.
+            if (MetadataInitGuardRemover.IsVerifiedArmV7ClassInitHelperTarget(
+                    method.AppContext, target))
+            {
+                if (TrimArmV7ClassInitThunkCall(callInstruction))
+                {
+                    callInstruction.SetOperand(0, new StringLiteral("il2cpp_runtime_class_init_actual"));
+                }
+                else
+                {
+                    method.AddWarning(
+                        $"ARMV7_CLASS_INIT_HELPER_ARGUMENT_LAYOUT_UNRESOLVED Method={method.FullName} "
+                        + $"Target=0x{target:X8}; Call={callInstruction}");
+                }
+                continue;
+            }
+
             if (method.FullName == "COW.RoomCreateRuleDataManager::GetCSShopWeaponList" && target == 0x78F71C)
             {
                 try

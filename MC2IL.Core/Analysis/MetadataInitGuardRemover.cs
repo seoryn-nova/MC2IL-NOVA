@@ -999,6 +999,25 @@ public static class MetadataInitGuardRemover
         return MatchesArmV7ClassInitHelperFingerprint(raw);
     }
 
+    internal static bool IsVerifiedArmV7ClassInitHelperTarget(
+        ApplicationAnalysisContext appContext, ulong target)
+    {
+        if (target != ArmV7ClassInitHelperAddress
+            || !appContext.Binary.is32Bit
+            || appContext.MetadataVersion != 24.1f)
+            return false;
+
+        var binary = appContext.Binary;
+        if (!binary.TryMapVirtualAddressToRaw(target, out var rawOffset)
+            || rawOffset < 0
+            || rawOffset > binary.RawLength - ArmV7ClassInitHelperLength)
+            return false;
+
+        var raw = binary.GetRawBinaryContent().Slice(
+            (int)rawOffset, ArmV7ClassInitHelperLength);
+        return MatchesArmV7ClassInitHelperFingerprint(raw);
+    }
+
     internal static bool MatchesArmV7ClassInitHelperFingerprint(ReadOnlySpan<byte> raw)
     {
         if (raw.Length != ArmV7ClassInitHelperLength)
