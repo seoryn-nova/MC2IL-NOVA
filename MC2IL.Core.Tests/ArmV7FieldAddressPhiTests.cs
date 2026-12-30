@@ -117,7 +117,7 @@ public class ArmV7FieldAddressPhiTests
 
     [TestCase(52, true)]
     [TestCase(56, false)]
-    public void FoldsStaleIteratorPhiFieldLoadOnlyWhenAllNativeAddressesAgree(
+    public void FoldsLoopBackPhiFieldLoadAfterEdgeFailureOnlyWhenGlobalConsensusAgrees(
         int alternateOffset, bool expected)
     {
         var types = _appContext.SystemTypes;
@@ -163,25 +163,38 @@ public class ArmV7FieldAddressPhiTests
 
         var graph = new ISILControlFlowGraph(new List<Instruction>());
         var firstPredecessor = new Block { ID = graph.Blocks.Count };
-        var secondPredecessor = new Block { ID = graph.Blocks.Count + 1 };
-        var merge = new Block { ID = graph.Blocks.Count + 2 };
-        graph.Blocks.AddRange([firstPredecessor, secondPredecessor, merge]);
+        var loopPredecessor = new Block { ID = graph.Blocks.Count + 1 };
+        var alternatePredecessor = new Block { ID = graph.Blocks.Count + 2 };
+        var merge = new Block { ID = graph.Blocks.Count + 3 };
+        var orphanLoopDefinition = new Block { ID = graph.Blocks.Count + 4 };
+        graph.Blocks.AddRange([
+            firstPredecessor, loopPredecessor, alternatePredecessor,
+            merge, orphanLoopDefinition
+        ]);
 
         graph.EntryBlock.Successors.Add(firstPredecessor);
         firstPredecessor.Predecessors.Add(graph.EntryBlock);
-        graph.EntryBlock.Successors.Add(secondPredecessor);
-        secondPredecessor.Predecessors.Add(graph.EntryBlock);
-        firstPredecessor.Successors.Add(merge);
-        secondPredecessor.Successors.Add(merge);
-        merge.Predecessors.AddRange([firstPredecessor, secondPredecessor]);
+        graph.EntryBlock.Successors.Add(alternatePredecessor);
+        alternatePredecessor.Predecessors.Add(graph.EntryBlock);
+
+        foreach (var predecessor in new[] {
+            firstPredecessor, loopPredecessor, alternatePredecessor
+        })
+        {
+            predecessor.Successors.Add(merge);
+            merge.Predecessors.Add(predecessor);
+        }
+
         merge.Successors.Add(graph.ExitBlock);
         graph.ExitBlock.Predecessors.Add(merge);
 
         firstPredecessor.Instructions.Add(firstAdd);
-        secondPredecessor.Instructions.Add(alternateAdd);
+        alternatePredecessor.Instructions.Add(alternateAdd);
         merge.Instructions.Add(selectedPhi);
-        merge.Instructions.Add(loopCopy);
         merge.Instructions.Add(load);
+        // This stack-slot Move remains in SSA definitions, but no longer reaches
+        // the simplified CFG loop predecessor that still appears in the Phi.
+        orphanLoopDefinition.Instructions.Add(loopCopy);
 
         method.ControlFlowGraph = graph;
         method.Locals.AddRange([
