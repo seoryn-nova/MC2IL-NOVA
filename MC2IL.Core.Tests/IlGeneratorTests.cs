@@ -782,6 +782,10 @@ public class IlGeneratorTests
             TypeAttributes.Public | TypeAttributes.Class);
         module.TopLevelTypes.Add(resourceIdDefinition);
         module.TopLevelTypes.Add(callerTypeDefinition);
+        var int32Definition = new TypeDefinition(
+            "System", "Int32", TypeAttributes.Public | TypeAttributes.Sealed);
+        module.TopLevelTypes.Add(int32Definition);
+        systemTypes.SystemInt32Type.PutExtraData("AsmResolverType", int32Definition);
         resourceId.PutExtraData("AsmResolverType", resourceIdDefinition);
 
         var caller = new InjectedMethodAnalysisContext(
@@ -843,6 +847,10 @@ public class IlGeneratorTests
             TypeAttributes.Public | TypeAttributes.Class);
         module.TopLevelTypes.Add(resourceIdDefinition);
         module.TopLevelTypes.Add(callerTypeDefinition);
+        var int32Definition = new TypeDefinition(
+            "System", "Int32", TypeAttributes.Public | TypeAttributes.Sealed);
+        module.TopLevelTypes.Add(int32Definition);
+        systemTypes.SystemInt32Type.PutExtraData("AsmResolverType", int32Definition);
         resourceId.PutExtraData("AsmResolverType", resourceIdDefinition);
 
         var target = new InjectedMethodAnalysisContext(
