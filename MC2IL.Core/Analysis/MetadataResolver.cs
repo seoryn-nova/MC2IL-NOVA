@@ -2730,12 +2730,10 @@ public static class MetadataResolver
                 }
 
                 var predecessor = selection.Block.Predecessors[input - 1];
-                if (!TryResolveArmV7ThisAddressAtUse(
+                if (!TryResolveArmV7IteratorPhiInputAddress(
                         incoming, predecessor, predecessor.Instructions.Count,
                         instructionLocations, definitions, method.DeclaringType!,
-                        new HashSet<(LocalVariable Local, Block Block, int BeforeIndex)>(),
-                        0, out var receiver, out var addressOffset)
-                    || receiver == null)
+                        out var receiver, out var addressOffset))
                 {
                     if (method.ShouldTraceFfnovaSemantic)
                     {
@@ -2840,6 +2838,34 @@ public static class MetadataResolver
         }
 
         return changed;
+    }
+
+    internal static bool TryResolveArmV7IteratorPhiInputAddress(
+        LocalVariable incoming,
+        Block predecessor,
+        int beforeIndex,
+        IReadOnlyDictionary<Instruction, (Block Block, int Index)> instructionLocations,
+        IReadOnlyDictionary<LocalVariable, Instruction[]> definitions,
+        TypeAnalysisContext declaringType,
+        out LocalVariable receiver,
+        out long offset)
+    {
+        if (TryResolveArmV7ThisAddressAtUse(
+                incoming, predecessor, beforeIndex,
+                instructionLocations, definitions, declaringType,
+                new HashSet<(LocalVariable Local, Block Block, int BeforeIndex)>(),
+                0, out receiver, out offset)
+            && receiver != null)
+            return true;
+
+        // CFG simplification can leave a stale loop-carried Phi whose stack-slot
+        // back-edge is no longer reachable from the surviving predecessor list.
+        // In that case, accept only a complete whole-definition consensus: every
+        // concrete path must resolve to the same this-relative offset, and repeated
+        // Move/Add definitions must pass the strict structural-equivalence check.
+        return TryResolveArmV7ThisAddressFromUniqueDefinitions(
+                incoming, definitions, declaringType, out receiver, out offset)
+            && receiver != null;
     }
 
     private static Dictionary<LocalVariable, Instruction[]> BuildFieldAddressDefinitionMap(
@@ -3185,10 +3211,20 @@ public static class MetadataResolver
         var uniqueDefinitions = new Dictionary<LocalVariable, Instruction>();
         foreach (var pair in definitions)
         {
-            if (pair.Value.Length != 1)
+            if (pair.Value.Length == 0)
                 continue;
 
-            uniqueDefinitions.Add(pair.Key, pair.Value[0]);
+            // Stack-slot normalization can leave several native definitions for one
+            // SSA local even when every definition computes the exact same address.
+            // Keep that local in the consensus graph only when all definitions are
+            // structurally identical Move/Add copies. Different offsets, sources,
+            // Phi nodes, loads, or calls remain ambiguous and are rejected.
+            var firstDefinition = pair.Value[0];
+            if (pair.Value.Skip(1).Any(definition =>
+                    !AreEquivalentArmV7AddressDefinitions(firstDefinition, definition)))
+                continue;
+
+            uniqueDefinitions.Add(pair.Key, firstDefinition);
         }
 
         return TryResolveArmV7ThisAddress(
@@ -3298,68 +3334,79 @@ public static class MetadataResolver
 
         if (definition.OpCode == OpCode.Phi)
         {
-            // Phi operands are ordered exactly like the predecessor list:
-            // operand 0 is the destination and operand i+1 is the value
-            // arriving from predecessor i. Resolve each value at the end
-            // of its own predecessor, not at the Phi block, so stack slots
-            // reused by different branches retain their true per-edge value.
+            // Phi operands are ordered like predecessor edges while the CFG still
+            // retains the original layout. Resolve each value at its own edge first.
             if (definition.Operands.Count < 2)
                 return false;
 
-            // Some ARMv7 iterator PHIs are retained after CFG simplification has
-            // removed predecessor blocks. Their operand list is then longer than
-            // the current predecessor list, so positional edge resolution is no
-            // longer valid. In that case, accept the PHI only if every unique SSA
-            // definition converges to the exact same this-relative field address.
-            // This is deliberately stricter than choosing one surviving edge:
-            // ambiguous, duplicated or conflicting definitions still reject.
-            if (definition.Operands.Count != definitionBlock.Predecessors.Count + 1)
+            // CFG simplification can leave stale loop-carried Phi inputs whose
+            // stack-slot copies are no longer represented by the predecessor edge
+            // that originally defined them. Try exact edge resolution first; if a
+            // path is incomplete or cyclic under the simplified CFG, fall back only
+            // to a whole-definition consensus. That fallback accepts the Phi only
+            // when every concrete definition resolves to the same this-relative
+            // address and all repeated definitions are structurally equivalent.
+            if (definition.Operands.Count == definitionBlock.Predecessors.Count + 1)
             {
-                if (definition.Destination is not LocalVariable phiDestination
-                    || !TryResolveArmV7ThisAddressFromUniqueDefinitions(
-                        phiDestination, definitions, declaringType,
-                        out var phiReceiver, out var phiOffset)
-                    || phiReceiver == null)
-                    return false;
+                LocalVariable? mergedReceiver = null;
+                long? mergedOffset = null;
+                var edgeResolutionFailed = false;
 
-                receiver = phiReceiver;
-                offset = phiOffset;
-                return true;
+                for (var operandIndex = 1; operandIndex < definition.Operands.Count; operandIndex++)
+                {
+                    if (definition.Operands[operandIndex] is not LocalVariable incoming)
+                    {
+                        edgeResolutionFailed = true;
+                        break;
+                    }
+
+                    var predecessor = definitionBlock.Predecessors[operandIndex - 1];
+                    if (!TryResolveArmV7ThisAddressAtUse(
+                            incoming, predecessor, predecessor.Instructions.Count,
+                            instructionLocations, definitions, declaringType, visiting,
+                            depth + 1, out var incomingReceiver, out var incomingOffset))
+                    {
+                        edgeResolutionFailed = true;
+                        break;
+                    }
+
+                    // Loop-carried self references are neutral only when a separate
+                    // concrete path proves the same address.
+                    if (incomingReceiver == null)
+                        continue;
+
+                    if (mergedReceiver != null
+                        && (!ReferenceEquals(mergedReceiver, incomingReceiver)
+                            || mergedOffset != incomingOffset))
+                    {
+                        edgeResolutionFailed = true;
+                        break;
+                    }
+
+                    mergedReceiver ??= incomingReceiver;
+                    mergedOffset ??= incomingOffset;
+                }
+
+                if (!edgeResolutionFailed && mergedReceiver != null && mergedOffset != null)
+                {
+                    receiver = mergedReceiver;
+                    offset = mergedOffset.Value;
+                    return true;
+                }
             }
 
-            LocalVariable? mergedReceiver = null;
-            long? mergedOffset = null;
-            for (var operandIndex = 1; operandIndex < definition.Operands.Count; operandIndex++)
-            {
-                if (definition.Operands[operandIndex] is not LocalVariable incoming)
-                    return false;
-
-                var predecessor = definitionBlock.Predecessors[operandIndex - 1];
-                if (!TryResolveArmV7ThisAddressAtUse(
-                        incoming, predecessor, predecessor.Instructions.Count,
-                        instructionLocations, definitions, declaringType, visiting,
-                        depth + 1, out var incomingReceiver, out var incomingOffset))
-                    return false;
-
-                // Loop-carried self references are neutral. A concrete incoming
-                // path must still establish a unique iterator receiver and offset.
-                if (incomingReceiver == null)
-                    continue;
-
-                if (mergedReceiver != null
-                    && (!ReferenceEquals(mergedReceiver, incomingReceiver)
-                        || mergedOffset != incomingOffset))
-                    return false;
-
-                mergedReceiver ??= incomingReceiver;
-                mergedOffset ??= incomingOffset;
-            }
-
-            if (mergedReceiver == null || mergedOffset == null)
+            // Do not choose a surviving Phi edge or trust an arbitrary copy.
+            // This resolver follows all Phi inputs and accepts only complete
+            // address consensus across unique/equivalent Move/Add definitions.
+            if (definition.Destination is not LocalVariable phiDestination
+                || !TryResolveArmV7ThisAddressFromUniqueDefinitions(
+                    phiDestination, definitions, declaringType,
+                    out var consensusReceiver, out var consensusOffset)
+                || consensusReceiver == null)
                 return false;
 
-            receiver = mergedReceiver;
-            offset = mergedOffset.Value;
+            receiver = consensusReceiver;
+            offset = consensusOffset;
             return true;
         }
 
