@@ -6521,80 +6521,72 @@ public static class MetadataResolver
         bool allowVerifiedArmV7ClassInitHelperTrailingArguments = false,
         Action<string>? trace = null)
     {
-        return AreAllConsumersRemovableCopies(sourceLocal, new HashSet<LocalVariable>());
+        // Walk the complete Move/Phi consumer graph iteratively. Phi nodes may
+        // form loop-carried SCCs (for example multiple versions of stack_-44).
+        // Re-visiting a node is not an observable use: accept the SCC only after
+        // every outgoing consumer edge has been checked and no non-copy consumer
+        // was found anywhere in the reachable component.
+        var visited = new HashSet<LocalVariable>();
+        var pending = new Queue<LocalVariable>();
+        pending.Enqueue(sourceLocal);
 
-        bool AreAllConsumersRemovableCopies(LocalVariable local, HashSet<LocalVariable> visiting)
+        while (pending.Count != 0)
         {
-            if (!visiting.Add(local))
-                return false;
+            var local = pending.Dequeue();
+            if (!visited.Add(local))
+                continue;
 
-            try
+            foreach (var consumer in instructions)
             {
-                foreach (var consumer in instructions)
+                if (ReferenceEquals(consumer, sourceInstruction))
+                    continue;
+
+                if (allowVerifiedArmV7ClassInitHelperTrailingArguments
+                    && IsUnusedVerifiedArmV7ClassInitHelperTrailingArgument(consumer, local))
                 {
-                    if (consumer == sourceInstruction)
-                        continue;
-
-                    var unusedClassInitTrailingArgument =
-                        allowVerifiedArmV7ClassInitHelperTrailingArguments
-                        && IsUnusedVerifiedArmV7ClassInitHelperTrailingArgument(consumer, local);
-                    if (unusedClassInitTrailingArgument)
-                    {
-                        trace?.Invoke($"CONSUMER_IGNORED_VERIFIED_CLASS_INIT_TRAILING local={local}; consumer={consumer}");
-                        continue;
-                    }
-
-                    if (!DeadCodeEliminator.UsedLocals(consumer).Any(used => ReferenceEquals(used, local)))
-                        continue;
-
-                    if (consumer is
-                        {
-                            OpCode: OpCode.Move,
-                            Operands: [LocalVariable destination, LocalVariable source]
-                        }
-                        && ReferenceEquals(source, local))
-                    {
-                        trace?.Invoke($"CONSUMER_COPY local={local}; destination={destination}; instruction={consumer}");
-                        if (!AreAllConsumersRemovableCopies(destination, visiting))
-                        {
-                            trace?.Invoke($"CONSUMER_COPY_CHAIN_LIVE local={local}; destination={destination}");
-                            return false;
-                        }
-                        continue;
-                    }
-
-                    if (consumer is
-                        {
-                            OpCode: OpCode.Phi,
-                            Operands: [LocalVariable phiDestination, ..]
-                        }
-                        && consumer.Operands.Skip(1).Any(input => ReferenceEquals(input, local)))
-                    {
-                        trace?.Invoke($"CONSUMER_PHI local={local}; destination={phiDestination}; instruction={consumer}");
-                        // A Phi is a pure merge. If its destination flows only
-                        // through removable Move/Phi copies, this particular input
-                        // lane is dead too. Any observable consumer is rejected by
-                        // the recursive scan of the destination.
-                        if (!AreAllConsumersRemovableCopies(phiDestination, visiting))
-                        {
-                            trace?.Invoke($"CONSUMER_PHI_CHAIN_LIVE local={local}; destination={phiDestination}");
-                            return false;
-                        }
-                        continue;
-                    }
-
-                    trace?.Invoke($"CONSUMER_OBSERVABLE local={local}; consumer={consumer}");
-                    return false;
+                    trace?.Invoke(
+                        $"CONSUMER_IGNORED_VERIFIED_CLASS_INIT_TRAILING local={local}; consumer={consumer}");
+                    continue;
                 }
 
-                trace?.Invoke($"CONSUMER_CHAIN_DEAD local={local}");
-                return true;
-            }
-            finally
-            {
-                visiting.Remove(local);
+                if (!DeadCodeEliminator.UsedLocals(consumer)
+                    .Any(used => ReferenceEquals(used, local)))
+                    continue;
+
+                if (consumer is
+                    {
+                        OpCode: OpCode.Move,
+                        Operands: [LocalVariable destination, LocalVariable source]
+                    }
+                    && ReferenceEquals(source, local))
+                {
+                    trace?.Invoke(
+                        $"CONSUMER_COPY local={local}; destination={destination}; instruction={consumer}");
+                    pending.Enqueue(destination);
+                    continue;
+                }
+
+                if (consumer is
+                    {
+                        OpCode: OpCode.Phi,
+                        Operands: [LocalVariable phiDestination, ..]
+                    }
+                    && consumer.Operands.Skip(1).Any(input => ReferenceEquals(input, local)))
+                {
+                    trace?.Invoke(
+                        $"CONSUMER_PHI local={local}; destination={phiDestination}; instruction={consumer}");
+                    pending.Enqueue(phiDestination);
+                    continue;
+                }
+
+                trace?.Invoke($"CONSUMER_OBSERVABLE local={local}; consumer={consumer}");
+                return false;
             }
         }
+
+        trace?.Invoke(
+            $"CONSUMER_COMPONENT_DEAD root={sourceLocal}; visited=[{string.Join(",", visited)}]");
+        return true;
     }
 
     internal static bool IsNonNullGuardEdge(
