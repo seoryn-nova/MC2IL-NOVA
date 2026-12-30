@@ -234,7 +234,6 @@ public class ArmV7FieldAddressPhiTests
         }
     }
 
-    [Test]
     [TestCase(52, true)]
     [TestCase(56, false)]
     public void ResolvesStaleAddressPhiThroughMoveOnlyLoopAliasesWhenRedefinitionsAgree(
@@ -394,6 +393,7 @@ public class ArmV7FieldAddressPhiTests
     }
 
 
+    [Test]
     public void ResolvesIteratorPhiOfDifferentSameTypedFieldAddressesToManagedValuePhi()
     {
         MC2ILApi.ResetInternalState();
