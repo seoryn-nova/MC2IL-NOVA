@@ -1247,42 +1247,27 @@ public static class MetadataResolver
                     && method.Parameters[0].ParameterType.FullName == "System.Type";
                 var isFfnovaLoadGameProcessMoveNext = method.UnderlyingPointer == 0x01F64B20
                     && method.FullName == "GCommon.GameEngine+<LoadGameProcess>c__Iterator3::MoveNext";
+                var pendingTypeAddressDefinitions = instructions
+                    .Where(candidate => ReferenceEquals(candidate.Destination, local))
+                    .ToArray();
+                var pendingTypeAddressIsProven = pendingTypeAddressDefinitions.Length > 0
+                    && pendingTypeAddressDefinitions.All(candidate =>
+                        candidate is { OpCode: OpCode.Add, Operands: [LocalVariable destination,
+                            LocalVariable candidateReceiver, Immediate addressOffset] }
+                        && ReferenceEquals(destination, local)
+                        && candidateReceiver.IsThis
+                        && candidateReceiver.Type?.FullName == method.DeclaringType!.FullName
+                        && addressOffset.Value == 0x18);
                 if (traceFfnova && isFfnovaLoadAndRunType && instruction.Index == 310)
-                {
-                    var addressCandidates = instructions.Where(candidate => candidate.Index == 86).ToArray();
-                    var fieldAtOffset = FindUniqueInstanceFieldAtOffset(method.DeclaringType!, 0x18);
                     TraceFfnovaFieldResolution(method,
                         $"PENDING_TYPE_FOLD_PROBE use={instruction}; base={local.Name}; "
-                        + $"opWidth={instruction.OperandWidth?.ToString() ?? "<null>"}; "
-                        + $"access={instruction.MemoryAccessSize?.ToString() ?? "<null>"}; "
-                        + $"candidateCount={addressCandidates.Length}; "
-                        + $"candidate={(addressCandidates.FirstOrDefault()?.ToString() ?? "<none>")}; "
-                        + $"candidateOperandCount={(addressCandidates.FirstOrDefault()?.Operands.Count.ToString() ?? "<none>")}; "
-                        + $"field={fieldAtOffset?.DeclaringType.FullName + "::" + fieldAtOffset?.Name ?? "<none>"}@0x{fieldAtOffset?.Offset:X}; "
-                        + $"fieldType={fieldAtOffset?.FieldType.FullName ?? "<none>"}");
-                    foreach (var candidate in addressCandidates)
-                    {
-                        if (candidate.Operands.Count >= 3
-                            && candidate.Operands[0] is LocalVariable candidateDestination
-                            && candidate.Operands[1] is LocalVariable candidateReceiver)
-                        {
-                            TraceFfnovaFieldResolution(method,
-                                $"PENDING_TYPE_FOLD_CANDIDATE dest={candidateDestination.Name}; "
-                                + $"destMatch={ReferenceEquals(candidateDestination, local)}; "
-                                + $"receiver={candidateReceiver.Name}; isThis={candidateReceiver.IsThis}; "
-                                + $"receiverType={candidateReceiver.Type?.FullName ?? "<null>"}; "
-                                + $"sameType={ReferenceEquals(candidateReceiver.Type, method.DeclaringType)}; "
-                                + $"immediate={(candidate.Operands[2] is Immediate immediate ? immediate.Value.ToString() : candidate.Operands[2].GetType().Name)}");
-                        }
-                    }
-                }
-
-                // In this same original method, the SceneChange branch materializes
-                // the address of m_PendingGameType with ADD this, #0x18 (ISIL 86)
-                // and loads the managed reference through that address (ISIL 310).
-                // The general reaching-definition resolver loses this path across
-                // the split control-flow arms; fold only this exact address/load pair
-                // back to the metadata-backed instance field.
+                        + $"definitions={pendingTypeAddressDefinitions.Length}; "
+                        + $"allThisPlus18={pendingTypeAddressIsProven}; "
+                        + $"defs={string.Join(" || ", pendingTypeAddressDefinitions.Select(candidate => candidate.ToString()))}; "
+                        + $"receiverFacts={string.Join(" || ", pendingTypeAddressDefinitions.Select(candidate => string.Join(",", candidate.Operands.OfType<LocalVariable>().Skip(1).Select(receiver => $"{receiver.Name}:isThis={receiver.IsThis}:type={receiver.Type?.FullName ?? "<null>"}"))))}");
+                // The SceneChange branch materializes the same stack local from
+                // this + 0x18 in mutually exclusive paths, then loads it at ISIL 310.
+                // Fold only if every definition of that local proves the same field address.
                 if (isFfnovaLoadAndRunType
                     && method.AppContext.InstructionSet is ArmV7InstructionSet
                     && method.AppContext.MetadataVersion == 24.1f
@@ -1290,19 +1275,13 @@ public static class MetadataResolver
                     && instruction.Index == 310
                     && instruction.MemoryAccessSize == 4
                     && instruction.OperandWidth == 32
+                    && pendingTypeAddressIsProven
                     && instruction is { OpCode: OpCode.Move, Operands: [LocalVariable _, MemoryOperand
-                        { Base: LocalVariable pendingTypeAddress, Index: null, Scale: 0, Addend: 0 }] }
+                        { Index: null, Scale: 0, Addend: 0 }] }
                     && FindUniqueInstanceFieldAtOffset(method.DeclaringType!, 0x18) is
-                        { Name: "m_PendingGameType", IsStatic: false, FieldType.FullName: "System.Type" } pendingTypeValueField
-                    && instructions.Any(candidate => candidate.Index == 86
-                        && candidate is { OpCode: OpCode.Add, Operands: [LocalVariable addressResult,
-                            LocalVariable thisReceiver, Immediate fieldAddressOffset] }
-                        && ReferenceEquals(addressResult, pendingTypeAddress)
-                        && thisReceiver.IsThis
-                        && ReferenceEquals(thisReceiver.Type, method.DeclaringType)
-                        && fieldAddressOffset.Value == 0x18))
+                        { Name: "m_PendingGameType", IsStatic: false, FieldType.FullName: "System.Type" } pendingTypeValueField)
                 {
-                    var addressDefinition = instructions.Single(candidate => candidate.Index == 86);
+                    var addressDefinition = pendingTypeAddressDefinitions[0];
                     var fieldOwner = (LocalVariable)addressDefinition.Operands[1];
                     memory.Base = fieldOwner;
                     memory.Addend = 0x18;
