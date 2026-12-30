@@ -31,6 +31,44 @@ public class TypeAnalysisContextTests
     }
 
     [Test]
+    public void DistinctGenericParameterContextsMatchOnlyForTheSameOwnerAndSlot()
+    {
+        var appContext = TestGameLoader.LoadSimple2022Game();
+        var componentType = appContext.GetAssemblyByName("UnityEngine.CoreModule")!
+            .GetTypeByFullName("UnityEngine.Component")!;
+        var stringType = appContext.SystemTypes.SystemStringType;
+
+        var sourceType = new GenericParameterTypeAnalysisContext(
+            "T", 0, Il2CppTypeEnum.IL2CPP_TYPE_MVAR,
+            GenericParameterAttributes.None, componentType);
+        sourceType.ConstraintTypes.Add(componentType);
+        var equivalentTargetType = new GenericParameterTypeAnalysisContext(
+            "T", 0, Il2CppTypeEnum.IL2CPP_TYPE_MVAR,
+            GenericParameterAttributes.None, componentType);
+        equivalentTargetType.ConstraintTypes.Add(componentType);
+        var differentOwnerType = new GenericParameterTypeAnalysisContext(
+            "T", 0, Il2CppTypeEnum.IL2CPP_TYPE_MVAR,
+            GenericParameterAttributes.None, stringType);
+        differentOwnerType.ConstraintTypes.Add(componentType);
+
+        Assert.That(MetadataResolver.IsSameType(sourceType, equivalentTargetType), Is.True);
+        Assert.That(MetadataResolver.IsSameType(sourceType, differentOwnerType), Is.False);
+
+        var source = new LocalVariable("source", new Register(null, "r0"), sourceType);
+        var destination = new LocalVariable("castResult", new Register(null, "r1"));
+        var sameParameterCast = new Instruction(
+            1, OpCode.IsInstance, destination, source, equivalentTargetType);
+        Assert.That(MetadataResolver.TryRewriteIdentityIsInstance(sameParameterCast), Is.True);
+        Assert.That(sameParameterCast.OpCode, Is.EqualTo(OpCode.Move));
+
+        var otherDestination = new LocalVariable("otherResult", new Register(null, "r2"));
+        var differentOwnerCast = new Instruction(
+            2, OpCode.IsInstance, otherDestination, source, differentOwnerType);
+        Assert.That(MetadataResolver.TryRewriteIdentityIsInstance(differentOwnerCast), Is.False);
+        Assert.That(differentOwnerCast.OpCode, Is.EqualTo(OpCode.IsInstance));
+    }
+
+    [Test]
     public void InterfacesHaveNoBaseType()
     {
         var appContext = TestGameLoader.LoadSimple2019Game();
