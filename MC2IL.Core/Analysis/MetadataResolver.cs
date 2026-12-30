@@ -1271,7 +1271,7 @@ public static class MetadataResolver
                     && instructions.Any(candidate => candidate.Index == 85
                         && candidate is { OpCode: OpCode.Move, Operands: [LocalVariable fieldValue, MemoryOperand
                             { Index: null, Scale: 0, Addend: 0x18 }] }
-                        && fieldValue.Register.Name.StartsWith("r6", StringComparison.Ordinal))
+                        && fieldValue.Register.Name.StartsWith("r6", StringComparison.Ordinal)))
                 {
                     if (receiver.Type == null
                         || receiver.Type is RuntimeClassTypeAnalysisContext
