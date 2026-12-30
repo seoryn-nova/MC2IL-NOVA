@@ -1247,6 +1247,36 @@ public static class MetadataResolver
                     && method.Parameters[0].ParameterType.FullName == "System.Type";
                 var isFfnovaLoadGameProcessMoveNext = method.UnderlyingPointer == 0x01F64B20
                     && method.FullName == "GCommon.GameEngine+<LoadGameProcess>c__Iterator3::MoveNext";
+                if (traceFfnova && isFfnovaLoadAndRunType && instruction.Index == 310)
+                {
+                    var addressCandidates = instructions.Where(candidate => candidate.Index == 86).ToArray();
+                    var fieldAtOffset = FindUniqueInstanceFieldAtOffset(method.DeclaringType!, 0x18);
+                    TraceFfnovaFieldResolution(method,
+                        $"PENDING_TYPE_FOLD_PROBE use={instruction}; base={local.Name}; "
+                        + $"opWidth={instruction.OperandWidth?.ToString() ?? "<null>"}; "
+                        + $"access={instruction.MemoryAccessSize?.ToString() ?? "<null>"}; "
+                        + $"candidateCount={addressCandidates.Length}; "
+                        + $"candidate={(addressCandidates.FirstOrDefault()?.ToString() ?? "<none>")}; "
+                        + $"candidateOperandCount={(addressCandidates.FirstOrDefault()?.Operands.Count.ToString() ?? "<none>")}; "
+                        + $"field={fieldAtOffset?.DeclaringType.FullName + "::" + fieldAtOffset?.Name ?? "<none>"}@0x{fieldAtOffset?.Offset:X}; "
+                        + $"fieldType={fieldAtOffset?.FieldType.FullName ?? "<none>"}");
+                    foreach (var candidate in addressCandidates)
+                    {
+                        if (candidate.Operands.Count >= 3
+                            && candidate.Operands[0] is LocalVariable candidateDestination
+                            && candidate.Operands[1] is LocalVariable candidateReceiver)
+                        {
+                            TraceFfnovaFieldResolution(method,
+                                $"PENDING_TYPE_FOLD_CANDIDATE dest={candidateDestination.Name}; "
+                                + $"destMatch={ReferenceEquals(candidateDestination, local)}; "
+                                + $"receiver={candidateReceiver.Name}; isThis={candidateReceiver.IsThis}; "
+                                + $"receiverType={candidateReceiver.Type?.FullName ?? "<null>"}; "
+                                + $"sameType={ReferenceEquals(candidateReceiver.Type, method.DeclaringType)}; "
+                                + $"immediate={(candidate.Operands[2] is Immediate immediate ? immediate.Value.ToString() : candidate.Operands[2].GetType().Name)}");
+                        }
+                    }
+                }
+
                 // In this same original method, the SceneChange branch materializes
                 // the address of m_PendingGameType with ADD this, #0x18 (ISIL 86)
                 // and loads the managed reference through that address (ISIL 310).
