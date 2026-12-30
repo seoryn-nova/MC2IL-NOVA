@@ -5144,6 +5144,13 @@ public static class MetadataResolver
                 continue;
             }
 
+            // When a vtable base is loaded directly from a managed object's header,
+            // recover its static upper-bound type on demand. This is deliberately limited
+            // to pointer-sized offset-zero loads from already typed managed references.
+            if (target.Base is LocalVariable objectHeaderClass
+                && objectHeaderClass.Type is not RuntimeClassTypeAnalysisContext)
+                TryPromoteObjectHeaderClass(objectHeaderClass, target);
+
             if (target.Base is not LocalVariable { Type: RuntimeClassTypeAnalysisContext { RepresentedType: { } receiverType } } klassLocal)
             {
                 TraceVTable($"INDIRECT_SKIP no-runtime-class; targetBase={target.Base}; baseContext={(target.Base as LocalVariable)?.Type?.GetType().Name ?? "<none>"}");
@@ -5473,6 +5480,38 @@ public static class MetadataResolver
                 : [];
             block.AddInstruction(new Instruction(-1, OpCode.Return, returnOperands));
             block.CalculateBlockType();
+        }
+
+        bool TryPromoteObjectHeaderClass(LocalVariable classLocal, MemoryOperand vtableTarget)
+        {
+            if (method.AppContext.InstructionSet is not ArmV7InstructionSet
+                || method.AppContext.MetadataVersion != 24.1f
+                || !method.AppContext.Binary.is32Bit
+                || vtableTarget.Index != null || vtableTarget.Scale != 0
+                || vtableTarget.Addend < vtableOffset
+                || (vtableTarget.Addend - vtableOffset) % invokeDataSize != 0
+                || !loads.TryGetValue(classLocal, out var headerLoad)
+                || headerLoad is not { Base: LocalVariable receiver, Addend: 0, Index: null, Scale: 0 }
+                || !definitions.TryGetValue(classLocal, out var headerRead)
+                || !IsArmV7ManagedObjectHeaderRead(headerRead, pointerSize)
+                || receiver.Type is not { } receiverType
+                || !IlGenerator.IsManagedReference(receiverType)
+                || method.DeclaringType?.DeclaringAssembly is not { } assembly)
+                return false;
+
+            if (classLocal.Type is { } existing
+                && existing is not (PointerTypeAnalysisContext or RuntimeClassTypeAnalysisContext)
+                && existing.FullName is not ("System.IntPtr" or "System.UIntPtr"))
+                return false;
+
+            classLocal.Type = new RuntimeClassTypeAnalysisContext(
+                receiverType, assembly, isVirtualDispatchOnly: true);
+            changed = true;
+            TraceVTable(
+                $"OBJECT_HEADER_VTABLE_INFERRED classPointer={classLocal.Name}; "
+                + $"receiver={receiver.Name}; receiverType={receiverType.FullName}; "
+                + $"targetOffset=0x{vtableTarget.Addend:X}");
+            return true;
         }
 
         MemoryOperand? SlotLoad(IOperand operand) => operand switch
