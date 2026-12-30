@@ -229,6 +229,77 @@ public class MetadataResolverStaticFieldIndexTests
         Assert.That(folded.Scale, Is.EqualTo(2));
     }
     [Test]
+    public void ResolvesArmV7PcRelativeIndexedGotAddressFromConstantRegister()
+    {
+        var offset = new LocalVariable("gotOffset", new Register(0, "r0"));
+        var definitions = new Dictionary<LocalVariable, Instruction>
+        {
+            [offset] = new Instruction(1, OpCode.Move, offset, new Immediate(0x020C7838))
+        };
+        var memory = new MemoryOperand(
+            indexRegister: offset,
+            addend: 0x01F84C6C,
+            scale: 1);
+
+        var success = MetadataResolver.TryResolveArmV7PcRelativeAddress(
+            memory, definitions, out var effectiveAddress);
+
+        Assert.That(success, Is.True);
+        Assert.That(effectiveAddress, Is.EqualTo(0x0404C4A4));
+    }
+
+    [Test]
+    public void ResolvesArmV7PcRelativeIndexedAddressThroughConstantCopies()
+    {
+        var seed = new LocalVariable("gotOffsetSeed", new Register(0, "r0"));
+        var copied = new LocalVariable("gotOffsetCopy", new Register(1, "r1"));
+        var definitions = new Dictionary<LocalVariable, Instruction>
+        {
+            [seed] = new Instruction(1, OpCode.Move, seed, new Immediate(0x020C7838)),
+            [copied] = new Instruction(2, OpCode.Move, copied, seed)
+        };
+        var memory = new MemoryOperand(
+            indexRegister: copied,
+            addend: 0x01F84C6C,
+            scale: 0);
+
+        Assert.That(MetadataResolver.TryResolveArmV7PcRelativeAddress(
+            memory, definitions, out var effectiveAddress), Is.True);
+        Assert.That(effectiveAddress, Is.EqualTo(0x0404C4A4));
+    }
+
+    [Test]
+    public void RejectsDynamicShiftedNegativeAndOverflowingPcRelativeAddresses()
+    {
+        var dynamic = new LocalVariable("dynamicOffset", new Register(0, "r0"));
+        var constant = new LocalVariable("constantOffset", new Register(1, "r1"));
+        var definitions = new Dictionary<LocalVariable, Instruction>
+        {
+            [constant] = new Instruction(1, OpCode.Move, constant, new Immediate(0x20))
+        };
+
+        Assert.That(MetadataResolver.TryResolveArmV7PcRelativeAddress(
+            new MemoryOperand(indexRegister: dynamic, addend: 0x1000, scale: 1),
+            definitions, out _), Is.False);
+        Assert.That(MetadataResolver.TryResolveArmV7PcRelativeAddress(
+            new MemoryOperand(indexRegister: constant, addend: 0x1000, scale: 2),
+            definitions, out _), Is.False);
+
+        var negative = new LocalVariable("negativeOffset", new Register(2, "r2"));
+        definitions[negative] = new Instruction(2, OpCode.Move, negative, new Immediate(-4));
+        Assert.That(MetadataResolver.TryResolveArmV7PcRelativeAddress(
+            new MemoryOperand(indexRegister: negative, addend: 0x1000, scale: 1),
+            definitions, out _), Is.False);
+
+        var large = new LocalVariable("largeOffset", new Register(3, "r3"));
+        definitions[large] = new Instruction(3, OpCode.Move, large,
+            new Immediate((long)uint.MaxValue));
+        Assert.That(MetadataResolver.TryResolveArmV7PcRelativeAddress(
+            new MemoryOperand(indexRegister: large, addend: 0x1000, scale: 1),
+            definitions, out _), Is.False);
+    }
+
+    [Test]
     public void ComparesIndependentSzArrayContextsByElementType()
     {
         var stringType = _appContext.SystemTypes.SystemStringType;
