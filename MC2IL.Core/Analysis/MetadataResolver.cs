@@ -4872,16 +4872,19 @@ public static class MetadataResolver
             var block = homeBlocks[call];
             var first = block.Instructions.IndexOf(klassRead);
             var last = block.Instructions.IndexOf(call);
-            var checkedReceiver = klassRead.Operands[1] is MemoryOperand { Base: LocalVariable receiver }
-                && HasDirectNonNullEdge(block, receiver);
+            var classReceiver = klassRead.Operands[1] is MemoryOperand
+                { Base: LocalVariable receiver }
+                ? receiver
+                : null;
+            var checkedReceiver = classReceiver != null
+                && HasDirectNonNullEdge(block, classReceiver);
 
             if (first < 0 || first >= last)
             {
-                var splitBlockVerified = klassRead.Operands[1] is MemoryOperand
-                    { Base: LocalVariable splitReceiver }
-                    && ReferenceEquals(splitReceiver, receiver)
+                var splitBlockVerified = checkedReceiver
+                    && classReceiver != null
                     && IsVerifiedArmV7SplitBlockDispatchRead(
-                        method.ControlFlowGraph!, klassRead, call, splitReceiver, definitions);
+                        method.ControlFlowGraph!, klassRead, call, classReceiver, definitions);
 
                 TraceVTable($"COLLECT_SPLIT_BLOCK block={block.ID}; klassBlock="
                     + $"{(homeBlocks.TryGetValue(klassRead, out var classBlock) ? classBlock.ID : -1)}; "
