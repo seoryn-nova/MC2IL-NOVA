@@ -1833,18 +1833,12 @@ public static class MetadataResolver
         TypeAnalysisContext? addressType,
         TypeAnalysisContext parameterElementType)
     {
-        if (addressType == null)
-            return false;
-
-        if (addressType is ByRefTypeAnalysisContext { ElementType: { } localElementType })
-            return IsSameType(parameterElementType, localElementType);
-
-        // ARMv7 pointer arithmetic often loses the managed ByRef wrapper after conv.i4/conv.u4.
-        // Accept only the ABI's 32-bit pointer carriers; the call's declared ByRef<T>, a
-        // reaching-definition proof from this+constant, a unique metadata field, exact field
-        // type, and field-size validation are still mandatory before rewriting the argument.
-        return addressType.FullName is
-            "System.IntPtr" or "System.UIntPtr" or "System.Int32" or "System.UInt32";
+        // Keep the pre-existing exact ByRef<T> proof. A raw 32-bit integer or an
+        // untyped register is not enough to rewrite an iterator's storage into a managed
+        // ref/out field address: that speculative rewrite previously erased the inferred
+        // UnityEngine.Object& / Boolean& types from LoadPreloadResource.MoveNext.
+        return addressType is ByRefTypeAnalysisContext { ElementType: { } localElementType }
+            && IsSameType(parameterElementType, localElementType);
     }
 
     private static FieldAnalysisContext? FindUniqueInstanceFieldAtOffset(TypeAnalysisContext owner, int offset)
