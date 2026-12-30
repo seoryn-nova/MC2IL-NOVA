@@ -162,6 +162,64 @@ public class ArmV7ClassInitGuardLiftingTests
     }
 
     [Test]
+    public void CollapsesOuterGuardWhenFinishedOnlyAndFastPathTrampolinesConverge()
+    {
+        var guard = new Block { ID = 1 };
+        var finishedOnly = new Block { ID = 2 };
+        var fastPath = new Block { ID = 3 };
+        var ready = new Block { ID = 4 };
+        var classPointer = new LocalVariable(
+            "classPointer", new Register(0, "r0"), _appContext.SystemTypes.SystemObjectType);
+
+        guard.Successors.AddRange([finishedOnly, fastPath]);
+        finishedOnly.Predecessors.Add(guard);
+        finishedOnly.Successors.Add(ready);
+        fastPath.Predecessors.Add(guard);
+        fastPath.Successors.Add(ready);
+        finishedOnly.Instructions.Add(new Instruction(10, OpCode.Nop, []));
+        finishedOnly.Instructions.Add(new Instruction(11, OpCode.Jump, [ready]));
+        fastPath.Instructions.Add(new Instruction(12, OpCode.Nop, []));
+        fastPath.Instructions.Add(new Instruction(13, OpCode.Jump, [ready]));
+
+        var accepted = MetadataInitGuardRemover.IsVerifiedArmV7FinishedOnlyContinuation(
+            guard, finishedOnly, fastPath, classPointer, classPointer,
+            new System.Collections.Generic.Dictionary<LocalVariable, Instruction>());
+
+        Assert.That(accepted, Is.True,
+            "The finished-only branch and the direct fast path may converge through a single exact NOP/JUMP trampoline.");
+    }
+
+    [Test]
+    public void RejectsFastPathConvergenceWhenEitherTrampolineHasExtraWorkOrDifferentTarget()
+    {
+        var guard = new Block { ID = 1 };
+        var finishedOnly = new Block { ID = 2 };
+        var fastPath = new Block { ID = 3 };
+        var ready = new Block { ID = 4 };
+        var differentReady = new Block { ID = 5 };
+        var classPointer = new LocalVariable(
+            "classPointer", new Register(0, "r0"), _appContext.SystemTypes.SystemObjectType);
+        var definitions = new System.Collections.Generic.Dictionary<LocalVariable, Instruction>();
+
+        guard.Successors.AddRange([finishedOnly, fastPath]);
+        finishedOnly.Predecessors.Add(guard);
+        finishedOnly.Successors.Add(ready);
+        fastPath.Predecessors.Add(guard);
+        fastPath.Successors.Add(ready);
+        finishedOnly.Instructions.Add(new Instruction(10, OpCode.Jump, [ready]));
+        fastPath.Instructions.Add(new Instruction(11, OpCode.Jump, [ready]));
+
+        fastPath.Instructions.Insert(0, new Instruction(12, OpCode.CallVoid, []));
+        Assert.That(MetadataInitGuardRemover.IsVerifiedArmV7FinishedOnlyContinuation(
+            guard, finishedOnly, fastPath, classPointer, classPointer, definitions), Is.False);
+        fastPath.Instructions.RemoveAt(0);
+
+        finishedOnly.Successors[0] = differentReady;
+        Assert.That(MetadataInitGuardRemover.IsVerifiedArmV7FinishedOnlyContinuation(
+            guard, finishedOnly, fastPath, classPointer, classPointer, definitions), Is.False);
+    }
+
+    [Test]
     public void RejectsFinishedOnlyContinuationForDifferentClassOrDifferentMerge()
     {
         var guard = new Block { ID = 1 };
