@@ -1239,13 +1239,21 @@ public static class MetadataResolver
                     && IlGenerator.IsManagedReference(staticReceiverType)
                     && method.DeclaringType is { } callerType)
                 {
-                    classPointer.Type = new RuntimeClassTypeAnalysisContext(
-                        staticReceiverType, callerType.DeclaringAssembly, isVirtualDispatchOnly: true);
-                    if (method.ShouldTraceFfnovaSemantic)
-                        Console.WriteLine(
-                            $"[FFNOVA_OBJECT_HEADER_VTABLE_TYPE] method={method.FullName}; "
-                            + $"classPointer={classPointer.Name}; staticReceiver={staticReceiverType.FullName}; "
-                            + $"native=0x{method.UnderlyingPointer:X8}");
+                    if (classPointer.Type is not RuntimeClassTypeAnalysisContext currentRuntimeClass
+                        || !currentRuntimeClass.IsVirtualDispatchOnly
+                        || !ReferenceEquals(currentRuntimeClass.RepresentedType, staticReceiverType))
+                    {
+                        classPointer.Type = new RuntimeClassTypeAnalysisContext(
+                            staticReceiverType, callerType.DeclaringAssembly, isVirtualDispatchOnly: true);
+                        // ResolveTypesAndFields runs virtual dispatch before field offsets.
+                        // Mark this type change so its fixpoint performs another dispatch pass.
+                        changed = true;
+                        if (method.ShouldTraceFfnovaSemantic)
+                            Console.WriteLine(
+                                $"[FFNOVA_OBJECT_HEADER_VTABLE_TYPE] method={method.FullName}; "
+                                + $"classPointer={classPointer.Name}; staticReceiver={staticReceiverType.FullName}; "
+                                + $"native=0x{method.UnderlyingPointer:X8}");
+                    }
                     continue;
                 }
 
