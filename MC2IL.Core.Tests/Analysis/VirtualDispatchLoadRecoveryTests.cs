@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using System.Reflection;
 using MC2IL.Core.Analysis;
 using MC2IL.Core.Graphs;
 using MC2IL.Core.ISIL;
@@ -202,6 +203,48 @@ public class VirtualDispatchLoadRecoveryTests
 
         Assert.That(MetadataResolver.IsVerifiedArmV7NonNullGuardCoverage(
             graph, classRead, call, receiver, definitions), Is.False);
+    }
+
+    [Test]
+    public void AllowsOnlyNonStaticFieldStoresToTheSameManagedReceiver()
+    {
+        var context = TestGameLoader.LoadSimple2022Game();
+        var ownerType = context.SystemTypes.SystemObjectType;
+        var boolType = context.SystemTypes.SystemBooleanType;
+        var receiver = new LocalVariable("receiver", new Register(null, "r0"), ownerType);
+        var alias = Local("receiverAlias");
+        var other = new LocalVariable("other", new Register(null, "r1"), ownerType);
+        var field = new FieldAnalysisContext(null, ownerType)
+        {
+            OverrideAttributes = FieldAttributes.Public,
+            OverrideFieldType = boolType
+        };
+        var store = new Instruction(1, OpCode.Move,
+            new FieldReference(field, alias, 0x1C), Imm(1));
+        var headerStore = new Instruction(2, OpCode.Move,
+            new FieldReference(field, receiver, 0), Imm(1));
+        var foreignStore = new Instruction(3, OpCode.Move,
+            new FieldReference(field, other, 0x1C), Imm(1));
+        var staticField = new FieldAnalysisContext(null, ownerType)
+        {
+            OverrideAttributes = FieldAttributes.Public | FieldAttributes.Static,
+            OverrideFieldType = boolType
+        };
+        var staticStore = new Instruction(4, OpCode.Move,
+            new FieldReference(staticField, receiver, 0x1C), Imm(1));
+        var definitions = new Dictionary<LocalVariable, Instruction>
+        {
+            [alias] = new Instruction(0, OpCode.Move, alias, receiver)
+        };
+
+        Assert.That(MetadataResolver.IsArmV7SameReceiverFieldStore(
+            store, receiver, 4, definitions), Is.True);
+        Assert.That(MetadataResolver.IsArmV7SameReceiverFieldStore(
+            headerStore, receiver, 4, definitions), Is.False);
+        Assert.That(MetadataResolver.IsArmV7SameReceiverFieldStore(
+            foreignStore, receiver, 4, definitions), Is.False);
+        Assert.That(MetadataResolver.IsArmV7SameReceiverFieldStore(
+            staticStore, receiver, 4, definitions), Is.False);
     }
 
     [Test]
