@@ -1352,6 +1352,48 @@ public static class MetadataResolver
                                 $"PENDING_TYPE_CFG_INSTRUCTION block=B{block.ID}; index={block.Instructions.IndexOf(blockInstruction)}; "
                                 + $"instruction={blockInstruction}");
                     }
+                    var pendingUseBlock = phiLocations.TryGetValue(instruction, out var pendingUseLocation)
+                        ? pendingUseLocation.Block : null;
+                    var earlyReturnBlock = method.ControlFlowGraph!.Blocks.FirstOrDefault(candidate => candidate.ID == 62);
+                    if (earlyReturnBlock != null && pendingUseBlock != null)
+                    {
+                        var pendingQueue = new Queue<Block>();
+                        var pendingPrevious = new Dictionary<Block, Block?>();
+                        pendingQueue.Enqueue(earlyReturnBlock);
+                        pendingPrevious[earlyReturnBlock] = null;
+                        while (pendingQueue.Count > 0 && pendingPrevious.Count < 96)
+                        {
+                            var currentBlock = pendingQueue.Dequeue();
+                            foreach (var successor in currentBlock.Successors)
+                            {
+                                if (pendingPrevious.ContainsKey(successor))
+                                    continue;
+                                pendingPrevious[successor] = currentBlock;
+                                pendingQueue.Enqueue(successor);
+                            }
+                        }
+
+                        var targetReachableFromEarlyReturn = pendingPrevious.ContainsKey(pendingUseBlock);
+                        var path = new List<int>();
+                        if (targetReachableFromEarlyReturn)
+                        {
+                            for (Block? current = pendingUseBlock; current != null; current = pendingPrevious[current])
+                                path.Add(current.ID);
+                            path.Reverse();
+                        }
+                        TraceFfnovaFieldResolution(method,
+                            $"PENDING_TYPE_EARLY_RETURN_REACHABILITY start=B{earlyReturnBlock.ID}; "
+                            + $"target=B{pendingUseBlock.ID}; reachable={targetReachableFromEarlyReturn}; "
+                            + $"visited={pendingPrevious.Count}; path={(path.Count == 0 ? "<none>" : string.Join("->", path))}");
+                        foreach (var block in pendingPrevious.Keys.OrderBy(candidate => candidate.ID))
+                        {
+                            TraceFfnovaFieldResolution(method,
+                                $"PENDING_TYPE_EARLY_RETURN_BLOCK id=B{block.ID}; "
+                                + $"predecessors=[{string.Join(",", block.Predecessors.Select(p => p.ID))}]; "
+                                + $"successors=[{string.Join(",", block.Successors.Select(p => p.ID))}]; "
+                                + $"last={block.Instructions.LastOrDefault()}");
+                        }
+                    }
                 }
                 // The SceneChange branch materializes the same stack local from
                 // this + 0x18 in mutually exclusive paths, then loads it at ISIL 310.
