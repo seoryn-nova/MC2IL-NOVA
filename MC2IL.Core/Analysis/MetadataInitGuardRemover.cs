@@ -470,12 +470,11 @@ public static class MetadataInitGuardRemover
         // retains its exact +0x70 read and dead local copies until the final
         // DCE sweep. Excising it must repair the READY block's phi, while the
         // outer guard must continue through the original fast-path block.
-        if (directFastPath.Predecessors is not [var fastPathPredecessor]
-            || !ReferenceEquals(fastPathPredecessor, outerGuard)
+        if (!directFastPath.Predecessors.Contains(outerGuard)
             || directFastPath.Successors is not [var readyTarget]
             || finishedOnlyCheck.Successors is not [var finishedTarget]
             || !ReferenceEquals(finishedTarget, readyTarget)
-            || !IsArmV7NopJumpBlock(directFastPath, readyTarget)
+            || !IsArmV7UnconditionalJumpTo(directFastPath, readyTarget)
             || !IsArmV7FinishedOnlyJumpBlock(
                 finishedOnlyCheck, readyTarget, classPointer,
                 cctorFinishedOffset, definitions, requireFinishedRead: true))
@@ -486,15 +485,10 @@ public static class MetadataInitGuardRemover
         return true;
     }
 
-    private static bool IsArmV7NopJumpBlock(Block block, Block target)
-    {
-        var meaningful = block.Instructions
-            .Where(instruction => instruction.OpCode != OpCode.Nop)
-            .ToArray();
-
-        return meaningful is [{ OpCode: OpCode.Jump, Operands: [Block jumpTarget] }]
+    private static bool IsArmV7UnconditionalJumpTo(Block block, Block target)
+        => block.Instructions.LastOrDefault() is
+            { OpCode: OpCode.Jump, Operands: [Block jumpTarget] }
             && ReferenceEquals(jumpTarget, target);
-    }
 
     private static bool IsArmV7FinishedOnlyJumpBlock(
         Block block,
