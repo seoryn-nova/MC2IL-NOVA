@@ -3735,11 +3735,8 @@ public static class MetadataResolver
                     return true;
                 }
 
-                if (!uniqueDefinitions.TryGetValue(current, out var localDefinitions)
-                    || localDefinitions.Length != 1)
+                if (!uniqueDefinitions.TryGetValue(current, out var definition))
                     return false;
-
-                var definition = localDefinitions[0];
                 if (definition is { OpCode: OpCode.Move, Operands: [_, LocalVariable source] })
                     return TryResolve(source, depth + 1, allowMovePhiLoop: true,
                         out resolvedReceiver, out resolvedOffset);
