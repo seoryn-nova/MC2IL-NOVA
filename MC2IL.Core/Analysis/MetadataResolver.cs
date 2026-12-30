@@ -3856,26 +3856,15 @@ public static class MetadataResolver
         if (ReferenceEquals(a, b))
             return true;
 
-        // Wrapped types can be materialized independently while resolving native
-        // metadata and post-SSA destinations. Compare their exact wrapper kind and
-        // element type structurally; an SZ array, ranked array, pointer and ByRef
-        // must never be conflated with one another.
+        // Split(char[]) and several metadata-backed array returns can produce
+        // independent SZ-array contexts for the same vector type. This is the
+        // narrow wrapper equivalence needed for those managed return values.
+        // Keep ranked arrays, pointers and ByRef wrappers identity-based: those
+        // wrappers also encode address/passing semantics and must not be merged
+        // solely because their element types happen to match.
         if (a is SzArrayTypeAnalysisContext leftSzArray
             && b is SzArrayTypeAnalysisContext rightSzArray)
             return IsSameType(leftSzArray.ElementType, rightSzArray.ElementType);
-
-        if (a is ArrayTypeAnalysisContext leftArray
-            && b is ArrayTypeAnalysisContext rightArray)
-            return leftArray.Rank == rightArray.Rank
-                && IsSameType(leftArray.ElementType, rightArray.ElementType);
-
-        if (a is PointerTypeAnalysisContext leftPointer
-            && b is PointerTypeAnalysisContext rightPointer)
-            return IsSameType(leftPointer.ElementType, rightPointer.ElementType);
-
-        if (a is ByRefTypeAnalysisContext leftByRef
-            && b is ByRefTypeAnalysisContext rightByRef)
-            return IsSameType(leftByRef.ElementType, rightByRef.ElementType);
 
         if (a is not GenericInstanceTypeAnalysisContext leftInstance
             || b is not GenericInstanceTypeAnalysisContext rightInstance
