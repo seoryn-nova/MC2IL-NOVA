@@ -1265,6 +1265,38 @@ public static class MetadataResolver
                         + $"allThisPlus18={pendingTypeAddressIsProven}; "
                         + $"defs={string.Join(" || ", pendingTypeAddressDefinitions.Select(candidate => candidate.ToString()))}; "
                         + $"receiverFacts={string.Join(" || ", pendingTypeAddressDefinitions.Select(candidate => string.Join(",", candidate.Operands.OfType<LocalVariable>().Skip(1).Select(receiver => $"{receiver.Name}:isThis={receiver.IsThis}:type={receiver.Type?.FullName ?? "<null>"}"))))}");
+                if (traceFfnova && isFfnovaLoadAndRunType && instruction.Index == 310)
+                {
+                    var tracedLocals = new HashSet<LocalVariable>();
+                    void TracePendingTypeDefinitions(LocalVariable current, int depth)
+                    {
+                        if (depth > 5 || !tracedLocals.Add(current))
+                            return;
+                        var definitions = instructions
+                            .Where(candidate => ReferenceEquals(candidate.Destination, current))
+                            .ToArray();
+                        TraceFfnovaFieldResolution(method,
+                            $"PENDING_TYPE_DEF_TREE depth={depth}; local={current.Name}; "
+                            + $"register={current.Register}; type={current.Type?.FullName ?? "<null>"}; "
+                            + $"isThis={current.IsThis}; count={definitions.Length}");
+                        foreach (var definition in definitions)
+                        {
+                            TraceFfnovaFieldResolution(method,
+                                $"PENDING_TYPE_DEF_TREE_INSTRUCTION depth={depth}; local={current.Name}; "
+                                + $"index={definition.Index}; opcode={definition.OpCode}; "
+                                + $"operandWidth={definition.OperandWidth?.ToString() ?? "<null>"}; "
+                                + $"access={definition.MemoryAccessSize?.ToString() ?? "<null>"}; "
+                                + $"instruction={definition}");
+                            foreach (var source in definition.Sources.OfType<LocalVariable>())
+                                TracePendingTypeDefinitions(source, depth + 1);
+                            foreach (var source in definition.Operands.OfType<MemoryOperand>()
+                                         .SelectMany(operand => new[] { operand.Base, operand.Index })
+                                         .OfType<LocalVariable>())
+                                TracePendingTypeDefinitions(source, depth + 1);
+                        }
+                    }
+                    TracePendingTypeDefinitions(local, 0);
+                }
                 // The SceneChange branch materializes the same stack local from
                 // this + 0x18 in mutually exclusive paths, then loads it at ISIL 310.
                 // Fold only if every definition of that local proves the same field address.
