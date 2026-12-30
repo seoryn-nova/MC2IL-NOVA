@@ -276,17 +276,20 @@ public class ArmV7ClassInitGuardLiftingTests
         var definitions = new System.Collections.Generic.Dictionary<LocalVariable, Instruction>();
         Assert.That(
             MetadataInitGuardRemover.IsVerifiedArmV7FinishedOnlyContinuation(
-                guard, finishedOnly, merge, classPointer, unrelatedClass, definitions),
+                guard, finishedOnly, merge, classPointer, unrelatedClass, definitions,
+                cctorFinishedOffset: 0x70, out _, out _),
             Is.False);
         Assert.That(
             MetadataInitGuardRemover.IsVerifiedArmV7FinishedOnlyContinuation(
-                guard, finishedOnly, otherMerge, classPointer, classPointer, definitions),
+                guard, finishedOnly, otherMerge, classPointer, classPointer, definitions,
+                cctorFinishedOffset: 0x70, out _, out _),
             Is.False);
 
         finishedOnly.Successors.Add(otherMerge);
         Assert.That(
             MetadataInitGuardRemover.IsVerifiedArmV7FinishedOnlyContinuation(
-                guard, finishedOnly, merge, classPointer, classPointer, definitions),
+                guard, finishedOnly, merge, classPointer, classPointer, definitions,
+                cctorFinishedOffset: 0x70, out _, out _),
             Is.False);
     }
 
