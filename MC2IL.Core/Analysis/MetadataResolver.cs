@@ -4675,7 +4675,8 @@ public static class MetadataResolver
         var vtableOffset = GetVTableOffset(method.AppContext);
         var invokeDataSize = 2L * pointerSize;
         var changed = false;
-        var traceVTable = method.FullName == "COW.COWGameEntry::RefreshConfigData";
+        var traceVTable = method.FullName == "COW.COWGameEntry::RefreshConfigData"
+            || method.FullName == "GCommon.GameEngine+<LoadGameProcess>c__Iterator3::MoveNext";
         var traceVTableCount = 0;
         void TraceVTable(string message)
         {
