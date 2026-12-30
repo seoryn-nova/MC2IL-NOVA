@@ -6080,7 +6080,10 @@ public static class MetadataResolver
             || method.FullName == "GCommon.GameEngine::LoadAndRun"
             || method.FullName == "GCommon.GameEngine+<LoadGameProcess>c__Iterator3::MoveNext"
             || method.FullName == "GCommon.UIBaseController::Awake"
-            || method.FullName == "GCommon.UIBaseController::UIOpen";
+            || method.FullName == "GCommon.UIBaseController::UIOpen"
+            || method.FullName == "GCommon.UIBaseController::CreateView"
+            || (method.DeclaringType?.FullName == "GCommon.ConfigDataManager"
+                && (method.Name == "ParseCSV" || method.Name == "LoadCsvText"));
         var traceVTableCount = 0;
         void TraceVTable(string message)
         {
@@ -6726,10 +6729,15 @@ public static class MetadataResolver
                 || method.DeclaringType?.DeclaringAssembly is not { } assembly)
                 return false;
 
-            if (classLocal.Type is { } existing
-                && existing is not (PointerTypeAnalysisContext or RuntimeClassTypeAnalysisContext)
-                && existing.FullName is not ("System.IntPtr" or "System.UIntPtr" or "System.Int32" or "System.UInt32"))
-                return false;
+            if (classLocal.Type is { } existing)
+            {
+                var isIl2CppClassWrapper = existing is GenericInstanceTypeAnalysisContext genericClass
+                    && genericClass.GenericType.Name == "Il2CppClass";
+                if (existing is not (PointerTypeAnalysisContext or RuntimeClassTypeAnalysisContext)
+                    && !isIl2CppClassWrapper
+                    && existing.FullName is not ("System.IntPtr" or "System.UIntPtr" or "System.Int32" or "System.UInt32"))
+                    return false;
+            }
 
             classLocal.Type = new RuntimeClassTypeAnalysisContext(
                 receiverType, assembly, isVirtualDispatchOnly: true);
@@ -7327,9 +7335,46 @@ public static class MetadataResolver
         }
     }
 
+    internal static TypeAnalysisContext? GetVTableLookupType(TypeAnalysisContext type)
+        => GetVTableLookupType(type, []);
+
+    private static TypeAnalysisContext? GetVTableLookupType(
+        TypeAnalysisContext type,
+        HashSet<GenericParameterTypeAnalysisContext> visiting)
+    {
+        if (type is not GenericParameterTypeAnalysisContext parameter)
+            return type;
+
+        if (!IlGenerator.IsManagedReference(parameter) || !visiting.Add(parameter))
+            return null;
+
+        try
+        {
+            var classConstraints = parameter.ConstraintTypes
+                .Where(constraint => !constraint.IsInterface
+                    && !constraint.IsValueType
+                    && constraint.FullName is not ("System.ValueType" or "System.Enum"))
+                .ToArray();
+
+            if (classConstraints.Length != 1)
+                return null;
+
+            return GetVTableLookupType(classConstraints[0], visiting);
+        }
+        finally
+        {
+            visiting.Remove(parameter);
+        }
+    }
+
     private static MethodAnalysisContext? ResolveVTableSlot(ApplicationAnalysisContext appContext, TypeAnalysisContext type, int slot)
     {
-        var definition = (type as GenericInstanceTypeAnalysisContext)?.GenericType.Definition ?? type.Definition;
+        var lookupType = GetVTableLookupType(type);
+        if (lookupType == null)
+            return null;
+
+        var definition = (lookupType as GenericInstanceTypeAnalysisContext)?.GenericType.Definition
+            ?? lookupType.Definition;
 
         if (definition == null || slot >= definition.VtableCount)
             return null;
@@ -7337,8 +7382,9 @@ public static class MetadataResolver
         if (appContext.ResolveContextForMethod(definition.VTable[slot]) is { } implementation)
             return implementation;
 
-        // an abstract method has no implementation, try to resolve it
-        for (var declarer = type; declarer != null; declarer = declarer.BaseType)
+        // An abstract method has no implementation, try to resolve it on the
+        // proven class constraint. The final IL call remains virtual.
+        for (var declarer = lookupType; declarer != null; declarer = declarer.BaseType)
         {
             if (declarer.Methods.FirstOrDefault(m => m.Definition?.slot == slot) is { } declaration)
                 return declaration;

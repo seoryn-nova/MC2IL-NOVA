@@ -1458,12 +1458,58 @@ public static class IlGenerator
         return true;
     }
 
-    internal static bool IsManagedReference(TypeAnalysisContext type) =>
-        !type.IsValueType && type is not (GenericParameterTypeAnalysisContext or ByRefTypeAnalysisContext
-            or PointerTypeAnalysisContext or RuntimeClassTypeAnalysisContext
+    internal static bool IsManagedReference(TypeAnalysisContext type)
+    {
+        if (type is GenericParameterTypeAnalysisContext genericParameter)
+            return IsReferenceConstrainedGenericParameter(genericParameter, []);
+
+        return !type.IsValueType && type is not (
+            ByRefTypeAnalysisContext or PointerTypeAnalysisContext or RuntimeClassTypeAnalysisContext
             or RuntimeMethodInfoAnalysisContext or RuntimeFieldInfoAnalysisContext
             or RgctxTableTypeAnalysisContext or MethodRgctxTableTypeAnalysisContext
             or StaticFieldStorageTypeAnalysisContext);
+    }
+
+    private static bool IsReferenceConstrainedGenericParameter(
+        GenericParameterTypeAnalysisContext parameter,
+        HashSet<GenericParameterTypeAnalysisContext> visiting)
+    {
+        if (!visiting.Add(parameter))
+            return false;
+
+        try
+        {
+            if (parameter.Attributes.HasFlag(GenericParameterAttributes.ReferenceTypeConstraint))
+                return true;
+
+            if (parameter.Attributes.HasFlag(GenericParameterAttributes.NotNullableValueTypeConstraint))
+                return false;
+
+            // Interface-only constraints do not prove a reference type: structs can
+            // implement interfaces. Follow one unambiguous class constraint, including
+            // a generic parameter constrained by another generic parameter.
+            var classConstraints = parameter.ConstraintTypes
+                .Where(constraint => !constraint.IsInterface
+                    && !constraint.IsValueType
+                    && constraint.FullName is not ("System.ValueType" or "System.Enum"))
+                .ToArray();
+
+            if (classConstraints.Length != 1)
+                return false;
+
+            return classConstraints[0] switch
+            {
+                GenericParameterTypeAnalysisContext nested =>
+                    IsReferenceConstrainedGenericParameter(nested, visiting),
+                { IsInterface: false, IsValueType: false } => true,
+                _ => false
+            };
+        }
+        finally
+        {
+            visiting.Remove(parameter);
+        }
+    }
 
     private static bool HasOnlyPureLoadsBefore(List<CilInstruction> instructions, int index)
     {
