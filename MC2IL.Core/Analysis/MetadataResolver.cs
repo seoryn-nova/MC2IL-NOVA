@@ -3129,11 +3129,14 @@ public static class MetadataResolver
             ? string.Join(" || ", found.Select(definition =>
                 $"{definition} [width={definition.OperandWidth?.ToString() ?? "<null>"}; access={definition.MemoryAccessSize?.ToString() ?? "<null>"}]"))
             : "<none>";
+        var predecessorDetails = string.Join(" || ", block.Predecessors.Select(predecessor =>
+            $"B{predecessor.ID}[succ={string.Join(",", predecessor.Successors.Select(successor => successor.ID))}]"
+            + $"{{{string.Join(" || ", predecessor.Instructions.Select(instruction => instruction.ToString()))}}}"));
         Console.Error.WriteLine(
             $"[FFNOVA_PRELOAD_ADDRESS_RESOLUTION_TRACE] local={local.Name}; register={local.Register.Name}; "
             + $"type={local.Type?.FullName ?? "<null>"}; block=B{block.ID}; before={beforeIndex}; reason={reason}; "
             + $"pred=[{string.Join(",", block.Predecessors.Select(predecessor => predecessor.ID))}]; "
-            + $"allDefinitions={allDefinitions}");
+            + $"predecessorDetails={predecessorDetails}; allDefinitions={allDefinitions}");
     }
 
     private static bool TryFindReachingDefinitions(
