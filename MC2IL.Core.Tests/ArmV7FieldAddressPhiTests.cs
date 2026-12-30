@@ -115,6 +115,63 @@ public class ArmV7FieldAddressPhiTests
         return (owner, method, receiver, load, merge);
     }
 
+    [TestCase(52, true)]
+    [TestCase(56, false)]
+    public void ResolvesStaleAddressPhiThroughMoveOnlyLoopAliasesWhenRedefinitionsAgree(
+        int secondDefinitionOffset, bool expected)
+    {
+        var types = _appContext.SystemTypes;
+        var owner = new InjectedTypeAnalysisContext(
+            _assembly, "GCommon", "<LoadPreloadResource>c__Iterator2",
+            types.SystemObjectType, TypeAttributes.Public | TypeAttributes.Class);
+        var receiver = new LocalVariable("this", new Register(0, "r0"), owner)
+        {
+            IsThis = true
+        };
+        var repeatedAddress = new LocalVariable("repeatedAddress", new Register(1, "r1"));
+        var selectedAddress = new LocalVariable("selectedAddress", new Register(2, "r2"));
+        var loopStackAlias = new LocalVariable("loopStackAlias", new Register(3, "stack_-2C"));
+
+        var firstDefinition = new Instruction(
+            0, OpCode.Add, repeatedAddress, receiver, new Immediate(52))
+        {
+            OperandWidth = 32
+        };
+        var secondDefinition = new Instruction(
+            1, OpCode.Add, repeatedAddress, receiver, new Immediate(secondDefinitionOffset))
+        {
+            OperandWidth = 32
+        };
+        var stalePhi = new Instruction(
+            -1, OpCode.Phi, selectedAddress, repeatedAddress, loopStackAlias);
+        var loopCopy = new Instruction(
+            2, OpCode.Move, loopStackAlias, selectedAddress);
+
+        // This models a stale ARMv7 Phi whose loop-back input was copied through
+        // an outgoing stack slot. Equivalent repeated Add definitions are safe;
+        // conflicting address arithmetic must remain unresolved.
+        var definitions = new Dictionary<LocalVariable, Instruction[]>
+        {
+            [repeatedAddress] = [firstDefinition, secondDefinition],
+            [selectedAddress] = [stalePhi],
+            [loopStackAlias] = [loopCopy]
+        };
+
+        var resolved = MetadataResolver.TryResolveArmV7ThisAddressFromUniqueDefinitions(
+            selectedAddress, definitions, owner, out var resolvedReceiver, out var offset);
+
+        Assert.That(resolved, Is.EqualTo(expected));
+        if (expected)
+        {
+            Assert.That(resolvedReceiver, Is.SameAs(receiver));
+            Assert.That(offset, Is.EqualTo(52));
+        }
+        else
+        {
+            Assert.That(resolvedReceiver, Is.Null);
+        }
+    }
+
     [Test]
     public void ResolvesIteratorPhiOfDifferentSameTypedFieldAddressesToManagedValuePhi()
     {
