@@ -5163,10 +5163,8 @@ public static class MetadataResolver
         var firstArg = call.OpCode == OpCode.CallVoid ? 1 : 2;
         RuntimeMethodInfoAnalysisContext? callerFallback = null;
 
-        // A call can keep the caller MethodInfo live beside the callee MethodInfo, and
-        // may also carry unrelated MethodInfo values in stack-spilled temporaries.
-        // Do not choose merely the last typed value. A callee candidate is accepted only
-        // when it occupies the exact hidden MethodInfo slot computed from its signature.
+        // Only the MethodInfo in the signature-derived ABI slot can identify the target.
+        // Other typed MethodInfo values may be stale values left in unrelated registers.
         for (var i = call.Operands.Count - 1; i >= firstArg; i--)
         {
             if (ResolveMethodInfo(call.Operands[i], definitions, []) is not { } candidate)
@@ -5179,22 +5177,6 @@ public static class MetadataResolver
             }
 
             var representedMethod = candidate.RepresentedMethod;
-            if (!IsMethodInfoCompatibleWithCallResult(call, representedMethod))
-            {
-                if (caller.FullName == "COW.RoomCreateRuleDataManager::LoadRoomCreateCSShop")
-                {
-                    var actualReturn = call.Operands.Count > 1
-                        ? (call.Operands[1] as LocalVariable)?.Type?.FullName ?? "<unknown>"
-                        : "<missing>";
-                    Console.Error.WriteLine(
-                        $"[FFNOVA_METHODINFO_REJECTED_RETURN] caller={caller.FullName}; call={call}; " +
-                        $"operandIndex={i}; candidate={representedMethod.FullNameWithSignature}; " +
-                        $"candidateReturn={representedMethod.ReturnType?.FullName ?? "<void>"}; " +
-                        $"actualReturn={actualReturn}");
-                }
-                continue;
-            }
-
             var hiddenIndex = -1;
             var returnsViaHiddenBuffer =
                 representedMethod.AppContext.InstructionSet.CallingConventionResolver?
@@ -5219,15 +5201,60 @@ public static class MetadataResolver
                 continue;
 
             var hiddenMethodInfo = ResolveMethodInfo(call.Operands[hiddenIndex], definitions, []);
-            if (IsCalleeMethodInfoCandidate(
+            if (!IsCalleeMethodInfoCandidate(
                     candidate, caller, i, hiddenIndex, hiddenMethodInfo))
-                return candidate;
+                continue;
+
+            // Check the ABI-proven hidden MethodInfo slot before applying any return-type
+            // constraint. A concrete generic getter can carry the authoritative closed T
+            // even when an earlier shared-body address guess polluted the destination local.
+            if (!IsMethodInfoCompatibleWithCallResult(call, representedMethod)
+                && !TryRefineConcreteGenericCallResultType(call, representedMethod))
+            {
+                if (caller.FullName == "COW.RoomCreateRuleDataManager::LoadRoomCreateCSShop")
+                {
+                    var actualReturn = call.Operands.Count > 1
+                        ? (call.Operands[1] as LocalVariable)?.Type?.FullName ?? "<unknown>"
+                        : "<missing>";
+                    Console.Error.WriteLine(
+                        $"[FFNOVA_METHODINFO_REJECTED_RETURN] caller={caller.FullName}; call={call}; " +
+                        $"operandIndex={i}; candidate={representedMethod.FullNameWithSignature}; " +
+                        $"candidateReturn={representedMethod.ReturnType?.FullName ?? "<void>"}; " +
+                        $"actualReturn={actualReturn}");
+                }
+                continue;
+            }
+
+            return candidate;
         }
 
         // A caller MethodInfo is retained only as a fallback for recursive/self calls.
         // The outer resolver still rejects it as a new target, so it cannot relabel
         // an unrelated shared native body.
         return callerFallback;
+    }
+
+    internal static bool TryRefineConcreteGenericCallResultType(
+        Instruction call, MethodAnalysisContext candidate)
+    {
+        if (call.OpCode != OpCode.Call
+            || call.Operands.Count <= 1
+            || call.Operands[1] is not LocalVariable result
+            || candidate is not ConcreteGenericMethodAnalysisContext concrete
+            || concrete.BaseMethodContext.ReturnType is not GenericParameterTypeAnalysisContext
+            || concrete.BaseMethodContext.GenericParameters.Count != 0
+            || concrete.TypeGenericParameters.Count == 0
+            || concrete.MethodGenericParameters.Count != 0
+            || concrete.ReturnType is GenericParameterTypeAnalysisContext
+                or ByRefTypeAnalysisContext or PointerTypeAnalysisContext
+            || concrete.ReturnType.IsValueType)
+            return false;
+
+        // Limit this to a closed reference-type T returned by a non-generic method
+        // on a generic declaring type (e.g. SingletonModule<T>.get_instance).
+        // The exact hidden MethodInfo slot has already been proven by the caller.
+        result.Type = concrete.ReturnType;
+        return true;
     }
 
     internal static bool IsMethodInfoCompatibleWithCallResult(

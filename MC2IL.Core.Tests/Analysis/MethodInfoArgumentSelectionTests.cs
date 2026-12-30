@@ -161,6 +161,46 @@ public class MethodInfoArgumentSelectionTests
     }
 
     [Test]
+    public void RefinesBooleanResultFromClosedGenericReferenceReturnMethodInfo()
+    {
+        var genericMethod = _context.Assemblies
+            .SelectMany(assembly => assembly.Types)
+            .SelectMany(type => type.Methods)
+            .First(method => method.DeclaringType?.GenericParameters.Count > 0
+                && method.GenericParameters.Count == 0
+                && method.DefaultReturnType is GenericParameterTypeAnalysisContext);
+
+        var concrete = new ConcreteGenericMethodAnalysisContext(
+            genericMethod,
+            genericMethod.DeclaringType!.GenericParameters
+                .Select(_ => _context.SystemTypes.SystemObjectType),
+            Array.Empty<TypeAnalysisContext>());
+        var wrongResult = new LocalVariable(
+            "wrongResult", new Register(null, "r0"),
+            _context.SystemTypes.SystemBooleanType);
+        var call = new Instruction(24, OpCode.Call, concrete, wrongResult);
+
+        Assert.That(MetadataResolver.IsMethodInfoCompatibleWithCallResult(call, concrete), Is.False);
+        Assert.That(MetadataResolver.TryRefineConcreteGenericCallResultType(call, concrete), Is.True);
+        Assert.That(wrongResult.Type, Is.SameAs(concrete.ReturnType));
+        Assert.That(wrongResult.Type, Is.Not.SameAs(_context.SystemTypes.SystemBooleanType));
+    }
+
+    [Test]
+    public void DoesNotRefineNonGenericReturnTypeMismatch()
+    {
+        var booleanMethod = _assembly.Types
+            .SelectMany(type => type.Methods)
+            .First(method => method.ReturnType?.FullName == "System.Boolean");
+        var actualResult = new LocalVariable(
+            "actualResult", new Register(null, "r0"), _context.SystemTypes.SystemObjectType);
+        var call = new Instruction(25, OpCode.Call, booleanMethod, actualResult);
+
+        Assert.That(MetadataResolver.TryRefineConcreteGenericCallResultType(call, booleanMethod), Is.False);
+        Assert.That(actualResult.Type, Is.SameAs(_context.SystemTypes.SystemObjectType));
+    }
+
+    [Test]
     public void RejectsVoidMethodForValueReturningCallButAllowsDiscardedReturn()
     {
         var voidMethod = _assembly.Types
