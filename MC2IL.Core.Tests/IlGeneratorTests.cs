@@ -760,6 +760,135 @@ public class IlGeneratorTests
     }
 
     [Test]
+    public void AddressOfArrayValueTypeElementLoadsTheElementValue()
+    {
+        var app = MC2ILApi.CurrentAppContext!;
+        var systemTypes = app.SystemTypes;
+        var valueTypeBase = app.AllTypes.Single(type => type.FullName == "System.ValueType");
+        var resourceId = new InjectedTypeAnalysisContext(
+            systemTypes.SystemObjectType.DeclaringAssembly,
+            "Tests", "ResourceID", valueTypeBase,
+            ReflectionTypeAttributes.Public | ReflectionTypeAttributes.Sealed);
+        var resourceIdArray = resourceId.MakeSzArrayType();
+
+        var module = new ModuleDefinition("ArrayValueTypeByValue.dll",
+            new AssemblyReference("mscorlib", new Version(4, 0, 0, 0)));
+        var resourceIdDefinition = new TypeDefinition(
+            "Tests", "ResourceID",
+            TypeAttributes.Public | TypeAttributes.Sealed | TypeAttributes.SequentialLayout,
+            module.CorLibTypeFactory.CorLibScope.CreateTypeReference("System", "ValueType"));
+        var callerTypeDefinition = new TypeDefinition(
+            "Tests", "ArrayValueTypeReader",
+            TypeAttributes.Public | TypeAttributes.Class);
+        module.TopLevelTypes.Add(resourceIdDefinition);
+        module.TopLevelTypes.Add(callerTypeDefinition);
+        resourceId.PutExtraData("AsmResolverType", resourceIdDefinition);
+
+        var caller = new InjectedMethodAnalysisContext(
+            systemTypes.SystemObjectType, "ReadArrayElement", resourceId,
+            ReflectionMethodAttributes.Public | ReflectionMethodAttributes.Static, []);
+        var array = new LocalVariable("items", new Register(null, "r0"), resourceIdArray);
+        var index = new LocalVariable("index", new Register(null, "r1"), systemTypes.SystemInt32Type);
+        var result = new LocalVariable("result", new Register(null, "r2"), resourceId);
+        caller.ControlFlowGraph = new ISILControlFlowGraph([
+            new Instruction(0, OpCode.Move, result, new AddressOf(new ArrayAccess(array, index)))
+                { OperandWidth = 32 },
+            new Instruction(1, OpCode.Return, result)
+        ]);
+        caller.Locals = [array, index, result];
+        caller.ParameterLocals = [];
+        caller.AnalysisWarnings = [];
+
+        var callerDefinition = new MethodDefinition(
+            "ReadArrayElement",
+            MethodAttributes.Public | MethodAttributes.Static,
+            MethodSignature.CreateStatic(resourceIdDefinition.ToTypeSignature()));
+        callerTypeDefinition.Methods.Add(callerDefinition);
+
+        IlGenerator.GenerateIl(caller, callerDefinition);
+
+        var il = callerDefinition.CilMethodBody!.Instructions;
+        Assert.That(il.Any(instruction => instruction.OpCode == CilOpCodes.Ldelema), Is.True,
+            "the array slot address is needed to read a value-type element");
+        Assert.That(il.Any(instruction => instruction.OpCode == CilOpCodes.Ldobj
+            && ReferenceEquals(instruction.Operand, resourceIdDefinition)), Is.True,
+            "a by-value ResourceID must be materialized from the element address");
+        Assert.That(il.Any(instruction => instruction.OpCode == CilOpCodes.Conv_U4), Is.False,
+            "the element value must not be narrowed back to an integer pointer");
+        Assert.That(callerDefinition.CilMethodBody.ComputeMaxStack(), Is.GreaterThanOrEqualTo(1));
+    }
+
+    [Test]
+    public void AddressOfArrayValueTypeElementRemainsAnAddressForByRefParameter()
+    {
+        var app = MC2ILApi.CurrentAppContext!;
+        var systemTypes = app.SystemTypes;
+        var valueTypeBase = app.AllTypes.Single(type => type.FullName == "System.ValueType");
+        var resourceId = new InjectedTypeAnalysisContext(
+            systemTypes.SystemObjectType.DeclaringAssembly,
+            "Tests", "ResourceIDByRef",
+            valueTypeBase,
+            ReflectionTypeAttributes.Public | ReflectionTypeAttributes.Sealed);
+        var resourceIdArray = resourceId.MakeSzArrayType();
+        var resourceIdByRef = resourceId.MakeByReferenceType();
+
+        var module = new ModuleDefinition("ArrayValueTypeByRef.dll",
+            new AssemblyReference("mscorlib", new Version(4, 0, 0, 0)));
+        var resourceIdDefinition = new TypeDefinition(
+            "Tests", "ResourceIDByRef",
+            TypeAttributes.Public | TypeAttributes.Sealed | TypeAttributes.SequentialLayout,
+            module.CorLibTypeFactory.CorLibScope.CreateTypeReference("System", "ValueType"));
+        var callerTypeDefinition = new TypeDefinition(
+            "Tests", "ArrayValueTypeByRefCaller",
+            TypeAttributes.Public | TypeAttributes.Class);
+        module.TopLevelTypes.Add(resourceIdDefinition);
+        module.TopLevelTypes.Add(callerTypeDefinition);
+        resourceId.PutExtraData("AsmResolverType", resourceIdDefinition);
+
+        var target = new InjectedMethodAnalysisContext(
+            systemTypes.SystemObjectType, "ConsumeByRef", systemTypes.SystemVoidType,
+            ReflectionMethodAttributes.Public | ReflectionMethodAttributes.Static,
+            [resourceIdByRef]);
+        var targetDefinition = new MethodDefinition(
+            "ConsumeByRef",
+            MethodAttributes.Public | MethodAttributes.Static,
+            MethodSignature.CreateStatic(module.CorLibTypeFactory.Void,
+                [new ByReferenceTypeSignature(resourceIdDefinition.ToTypeSignature())]));
+        callerTypeDefinition.Methods.Add(targetDefinition);
+        target.PutExtraData("AsmResolverMethod", targetDefinition);
+
+        var caller = new InjectedMethodAnalysisContext(
+            systemTypes.SystemObjectType, "CallByRef", systemTypes.SystemVoidType,
+            ReflectionMethodAttributes.Public | ReflectionMethodAttributes.Static, []);
+        var array = new LocalVariable("items", new Register(null, "r0"), resourceIdArray);
+        var index = new LocalVariable("index", new Register(null, "r1"), systemTypes.SystemInt32Type);
+        caller.ControlFlowGraph = new ISILControlFlowGraph([
+            new Instruction(0, OpCode.CallVoid, target, new AddressOf(new ArrayAccess(array, index))),
+            new Instruction(1, OpCode.Return)
+        ]);
+        caller.Locals = [array, index];
+        caller.ParameterLocals = [];
+        caller.AnalysisWarnings = [];
+
+        var callerDefinition = new MethodDefinition(
+            "CallByRef",
+            MethodAttributes.Public | MethodAttributes.Static,
+            MethodSignature.CreateStatic(module.CorLibTypeFactory.Void));
+        callerTypeDefinition.Methods.Add(callerDefinition);
+
+        IlGenerator.GenerateIl(caller, callerDefinition);
+
+        var il = callerDefinition.CilMethodBody!.Instructions;
+        Assert.That(il.Any(instruction => instruction.OpCode == CilOpCodes.Ldelema), Is.True,
+            "a ref ResourceID argument must receive the element address");
+        Assert.That(il.Any(instruction => instruction.OpCode == CilOpCodes.Ldobj), Is.False,
+            "a ref ResourceID argument must not be dereferenced before the call");
+        Assert.That(il.Any(instruction => instruction.OpCode == CilOpCodes.Call
+            && ReferenceEquals(instruction.Operand, targetDefinition)), Is.True);
+        Assert.That(callerDefinition.CilMethodBody.ComputeMaxStack(), Is.GreaterThanOrEqualTo(1));
+    }
+
+    [Test]
     public void ArmV7IteratorFieldAddressesSurviveStackSlotMoveAliases()
     {
         var app = MC2ILApi.CurrentAppContext!;
