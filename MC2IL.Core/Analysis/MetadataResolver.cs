@@ -6075,7 +6075,9 @@ public static class MetadataResolver
                     || checkedReceiver && candidate.OpCode == OpCode.PackFloatAggregate
                         && candidate.Operands.Skip(2).All(operand => operand is LocalVariable or FloatLiteral or DoubleLiteral)
                     || checkedReceiver && candidate is { OpCode: OpCode.Move, Operands: [LocalVariable,
-                        FieldReference { Field.IsStatic: false, Field.FieldType: not CustomModifierTypeAnalysisContext }] })
+                        FieldReference { Field.IsStatic: false, Field.FieldType: not CustomModifierTypeAnalysisContext }] }
+                    || checkedReceiver && classReceiver != null
+                        && IsArmV7SameReceiverFieldStore(candidate, classReceiver, pointerSize, definitions))
                     continue;
 
                 // A resolved call can leave its vtable method-pointer and MethodInfo loads
@@ -6298,6 +6300,44 @@ public static class MetadataResolver
         };
     }
 
+    internal static bool IsArmV7SameReceiverFieldStore(
+        Instruction candidate,
+        LocalVariable receiver,
+        int pointerSize,
+        IReadOnlyDictionary<LocalVariable, Instruction> definitions)
+    {
+        if (pointerSize <= 0
+            || candidate is not
+                {
+                    OpCode: OpCode.Move,
+                    Operands: [FieldReference
+                        {
+                            Field.IsStatic: false,
+                            Field.FieldType: not CustomModifierTypeAnalysisContext,
+                            Offset: var fieldOffset,
+                            Local: var fieldReceiver
+                        }, _]
+                }
+            || fieldOffset < pointerSize)
+            return false;
+
+        static LocalVariable FollowCopies(
+            LocalVariable value,
+            IReadOnlyDictionary<LocalVariable, Instruction> definitions)
+        {
+            var seen = new HashSet<LocalVariable>();
+            while (seen.Add(value)
+                && definitions.TryGetValue(value, out var definition)
+                && definition is { OpCode: OpCode.Move, Operands: [_, LocalVariable source] })
+                value = source;
+            return value;
+        }
+
+        return ReferenceEquals(
+            FollowCopies(fieldReceiver, definitions),
+            FollowCopies(receiver, definitions));
+    }
+
     internal static bool IsArmV7VTableEntryLoad(
         Instruction candidate,
         LocalVariable? klassLocal,
@@ -6493,33 +6533,39 @@ public static class MetadataResolver
         // every path from the method entry to it crosses a branch edge that
         // explicitly proves this same receiver non-null. A guard on just one
         // predecessor is not enough for a merge with additional incoming paths.
-        var covered = cfg.Blocks.ToDictionary(block => block, _ => true);
-        covered[cfg.EntryBlock] = false;
-        bool changed;
-        do
+        // Check all reachable paths explicitly instead of relying on block-order
+        // convergence. A visited (block, guarded) pair bounds loops while preserving
+        // the distinction between a guarded and an unguarded route into the read.
+        var pending = new Queue<(Block Block, bool Guarded)>();
+        var visited = new HashSet<(Block Block, bool Guarded)>();
+        pending.Enqueue((cfg.EntryBlock, false));
+        var reachedClassBlock = false;
+        while (pending.Count > 0)
         {
-            changed = false;
-            foreach (var block in cfg.Blocks)
+            var state = pending.Dequeue();
+            if (!visited.Add(state))
+                continue;
+
+            if (ReferenceEquals(state.Block, classBlock))
             {
-                if (ReferenceEquals(block, cfg.EntryBlock))
-                    continue;
-
-                var incomingCovered = block.Predecessors.Count > 0
-                    && block.Predecessors.All(predecessor =>
-                        IsVerifiedNonNullGuardEdge(predecessor, block, receiver, definitions)
-                        || !ReferenceEquals(stableReceiver, receiver)
-                            && IsVerifiedNonNullGuardEdge(predecessor, block, stableReceiver, definitions)
-                        || covered[predecessor]);
-
-                if (covered[block] == incomingCovered)
-                    continue;
-
-                covered[block] = incomingCovered;
-                changed = true;
+                reachedClassBlock = true;
+                if (!state.Guarded)
+                    return false;
+                continue;
             }
-        } while (changed);
 
-        return covered[classBlock];
+            foreach (var successor in state.Block.Successors)
+            {
+                var edgeGuarded = IsVerifiedNonNullGuardEdge(
+                    state.Block, successor, receiver, definitions)
+                    || !ReferenceEquals(stableReceiver, receiver)
+                        && IsVerifiedNonNullGuardEdge(
+                            state.Block, successor, stableReceiver, definitions);
+                pending.Enqueue((successor, state.Guarded || edgeGuarded));
+            }
+        }
+
+        return reachedClassBlock;
     }
 
     private static bool IsVerifiedNonNullGuardEdge(
