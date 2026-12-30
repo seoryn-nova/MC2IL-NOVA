@@ -232,6 +232,14 @@ public class VirtualDispatchLoadRecoveryTests
         };
         var staticStore = new Instruction(4, OpCode.Move,
             new FieldReference(staticField, receiver, 0x1C), Imm(1));
+        var memoryStore = new Instruction(5, OpCode.Move,
+            new MemoryOperand(alias, null, 0x1C), Imm(1)) { MemoryAccessSize = 1 };
+        var memoryHeaderStore = new Instruction(6, OpCode.Move,
+            new MemoryOperand(receiver, null, 0), Imm(1)) { MemoryAccessSize = 1 };
+        var memoryForeignStore = new Instruction(7, OpCode.Move,
+            new MemoryOperand(other, null, 0x1C), Imm(1)) { MemoryAccessSize = 1 };
+        var indexedStore = new Instruction(8, OpCode.Move,
+            new MemoryOperand(receiver, Local("index"), 0x1C, 4), Imm(1)) { MemoryAccessSize = 4 };
         var definitions = new Dictionary<LocalVariable, Instruction>
         {
             [alias] = new Instruction(0, OpCode.Move, alias, receiver)
@@ -245,6 +253,14 @@ public class VirtualDispatchLoadRecoveryTests
             foreignStore, receiver, 4, definitions), Is.False);
         Assert.That(MetadataResolver.IsArmV7SameReceiverFieldStore(
             staticStore, receiver, 4, definitions), Is.False);
+        Assert.That(MetadataResolver.IsArmV7SameReceiverFieldStore(
+            memoryStore, receiver, 4, definitions), Is.True);
+        Assert.That(MetadataResolver.IsArmV7SameReceiverFieldStore(
+            memoryHeaderStore, receiver, 4, definitions), Is.False);
+        Assert.That(MetadataResolver.IsArmV7SameReceiverFieldStore(
+            memoryForeignStore, receiver, 4, definitions), Is.False);
+        Assert.That(MetadataResolver.IsArmV7SameReceiverFieldStore(
+            indexedStore, receiver, 4, definitions), Is.False);
     }
 
     [Test]
