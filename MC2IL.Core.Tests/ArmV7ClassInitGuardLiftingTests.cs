@@ -155,8 +155,11 @@ public class ArmV7ClassInitGuardLiftingTests
 
         var accepted = MetadataInitGuardRemover.IsVerifiedArmV7FinishedOnlyContinuation(
             guard, finishedOnly, merge, classPointer, classPointer,
-            new System.Collections.Generic.Dictionary<LocalVariable, Instruction>());
+            new System.Collections.Generic.Dictionary<LocalVariable, Instruction>(),
+            cctorFinishedOffset: 0x70, out var excisionMerge, out var continuation);
 
+        Assert.That(excisionMerge, Is.SameAs(merge));
+        Assert.That(continuation, Is.Null);
         Assert.That(accepted, Is.True,
             "A previously validated cctor_finished slow path can leave a one-way block to the outer guard's exact merge.");
     }
@@ -180,13 +183,26 @@ public class ArmV7ClassInitGuardLiftingTests
         finishedOnly.Instructions.Add(new Instruction(11, OpCode.Jump, [ready]));
         fastPath.Instructions.Add(new Instruction(12, OpCode.Nop, []));
         fastPath.Instructions.Add(new Instruction(13, OpCode.Jump, [ready]));
+        var finishedFlag = Local("finishedFlag");
+        var copiedValue = Local("copiedValue");
+        var compare = Local("compare");
+        finishedOnly.Instructions.Add(new Instruction(14, OpCode.Move, finishedFlag,
+            new MemoryOperand(classPointer, null, 0x70)) { MemoryAccessSize = 4 });
+        finishedOnly.Instructions.Add(new Instruction(15, OpCode.Move, copiedValue, finishedFlag));
+        finishedOnly.Instructions.Add(new Instruction(16, OpCode.CheckNotEqual, compare, copiedValue, new Immediate(0)));
+        finishedOnly.Instructions.Add(new Instruction(17, OpCode.Jump, [ready]));
 
         var accepted = MetadataInitGuardRemover.IsVerifiedArmV7FinishedOnlyContinuation(
             guard, finishedOnly, fastPath, classPointer, classPointer,
-            new System.Collections.Generic.Dictionary<LocalVariable, Instruction>());
+            new System.Collections.Generic.Dictionary<LocalVariable, Instruction>(),
+            cctorFinishedOffset: 0x70, out var excisionMerge, out var continuation);
 
         Assert.That(accepted, Is.True,
-            "The finished-only branch and the direct fast path may converge through a single exact NOP/JUMP trampoline.");
+            "The finished-only block may keep one exact Il2CppClass+0x70 read and dead local computations before converging.");
+        Assert.That(excisionMerge, Is.SameAs(ready),
+            "Phi inputs must be repaired in the actual common ready block.");
+        Assert.That(continuation, Is.SameAs(fastPath),
+            "The guard must retain the original fast-path trampoline.");
     }
 
     [Test]
@@ -211,12 +227,33 @@ public class ArmV7ClassInitGuardLiftingTests
 
         fastPath.Instructions.Insert(0, new Instruction(12, OpCode.CallVoid, []));
         Assert.That(MetadataInitGuardRemover.IsVerifiedArmV7FinishedOnlyContinuation(
-            guard, finishedOnly, fastPath, classPointer, classPointer, definitions), Is.False);
+            guard, finishedOnly, fastPath, classPointer, classPointer, definitions,
+            cctorFinishedOffset: 0x70, out _, out _), Is.False);
         fastPath.Instructions.RemoveAt(0);
+
+        // A read from an unrelated Il2CppClass must not be treated as the
+        // finished flag that justified removing the original guard.
+        var unrelatedClass = Local("unrelatedClass");
+        finishedOnly.Instructions.Insert(0, new Instruction(13, OpCode.Move, Local("wrongFlag"),
+            new MemoryOperand(unrelatedClass, null, 0x70)) { MemoryAccessSize = 4 });
+        finishedOnly.Successors[0] = ready;
+        Assert.That(MetadataInitGuardRemover.IsVerifiedArmV7FinishedOnlyContinuation(
+            guard, finishedOnly, fastPath, classPointer, classPointer, definitions,
+            cctorFinishedOffset: 0x70, out _, out _), Is.False);
+        finishedOnly.Instructions.RemoveAt(0);
+
+        // A second, unrelated memory read is outside the verified slow-path shape.
+        finishedOnly.Instructions.Insert(0, new Instruction(14, OpCode.Move, Local("otherFlag"),
+            new MemoryOperand(classPointer, null, 0x74)) { MemoryAccessSize = 4 });
+        Assert.That(MetadataInitGuardRemover.IsVerifiedArmV7FinishedOnlyContinuation(
+            guard, finishedOnly, fastPath, classPointer, classPointer, definitions,
+            cctorFinishedOffset: 0x70, out _, out _), Is.False);
+        finishedOnly.Instructions.RemoveAt(0);
 
         finishedOnly.Successors[0] = differentReady;
         Assert.That(MetadataInitGuardRemover.IsVerifiedArmV7FinishedOnlyContinuation(
-            guard, finishedOnly, fastPath, classPointer, classPointer, definitions), Is.False);
+            guard, finishedOnly, fastPath, classPointer, classPointer, definitions,
+            cctorFinishedOffset: 0x70, out _, out _), Is.False);
     }
 
     [Test]
