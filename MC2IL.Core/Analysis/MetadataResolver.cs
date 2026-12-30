@@ -3121,7 +3121,8 @@ public static class MetadataResolver
                 Environment.GetEnvironmentVariable("MC2IL_FFNOVA_SEMANTIC_TRACE"),
                 "1", StringComparison.Ordinal)
             || !declaringType.FullName.Contains("<LoadPreloadResource>c__Iterator2", StringComparison.Ordinal)
-            || !(local.Register.Name.StartsWith("r6_", StringComparison.Ordinal)
+            || !(string.Equals(local.Register.Name, "r6", StringComparison.Ordinal)
+                || local.Register.Name.StartsWith("r6_", StringComparison.Ordinal)
                 || local.Register.Name.StartsWith("stack_-2C", StringComparison.Ordinal)))
             return;
 
