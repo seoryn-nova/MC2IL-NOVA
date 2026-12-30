@@ -1217,19 +1217,22 @@ public static class MetadataResolver
                     TraceFfnovaFieldResolution(method,
                         $"BASE local={local.Name}; type={local.Type?.FullName ?? "<unknown>"}; typeContext={local.Type?.GetType().Name ?? "<null>"}");
 
-                // In Free Fire 1.62.2 LoadAndRun(Type), IL2CPP reads the first
-                // pointer-sized word of managed objects to obtain their actual
-                // Il2CppClass*. The following vtable method/MethodInfo pair is
-                // resolved against the receiver's static type only. The concrete
-                // runtime type can vary, so the resulting managed call must remain
-                // virtual and preserve the actual override.
+                // In Free Fire 1.62.2 LoadAndRun(Type) and
+                // LoadGameProcess::MoveNext, IL2CPP reads the first pointer-sized
+                // word of a managed receiver to obtain its actual Il2CppClass*.
+                // Resolve the following vtable method/MethodInfo pair against the
+                // receiver's static type only; concrete runtime subtypes can vary,
+                // so the managed call must preserve virtual dispatch.
+                var isFfnovaLoadAndRunType = method.UnderlyingPointer == 0x01F639E8
+                    && method.FullName == "GCommon.GameEngine::LoadAndRun"
+                    && method.Parameters.Count == 4
+                    && method.Parameters[0].ParameterType.FullName == "System.Type";
+                var isFfnovaLoadGameProcessMoveNext = method.UnderlyingPointer == 0x01F64B20
+                    && method.FullName == "GCommon.GameEngine+<LoadGameProcess>c__Iterator3::MoveNext";
                 if (method.AppContext.InstructionSet is ArmV7InstructionSet
                     && method.AppContext.Binary.is32Bit
                     && method.AppContext.MetadataVersion == 24.1f
-                    && method.UnderlyingPointer == 0x01F639E8
-                    && method.FullName == "GCommon.GameEngine::LoadAndRun"
-                    && method.Parameters.Count == 4
-                    && method.Parameters[0].ParameterType.FullName == "System.Type"
+                    && (isFfnovaLoadAndRunType || isFfnovaLoadGameProcessMoveNext)
                     && IsArmV7ManagedObjectHeaderRead(instruction, method.AppContext.Binary.PointerSizeBytes)
                     && instruction.Destination is LocalVariable classPointer
                     && local.Type is { } staticReceiverType
