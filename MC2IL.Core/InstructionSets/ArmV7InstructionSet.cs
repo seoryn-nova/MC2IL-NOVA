@@ -456,8 +456,36 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
                         guardedUntilIndex = groupEnd;
                         Branch(native[groupEnd].Address, Not(Condition(condition)));
                     }
+                    var traceCleanAssetsState = method.FullName
+                        == "GCommon.GameEngine+<CleanAssets>c__Iterator0::MoveNext"
+                        && instruction.Address is >= 0x1F6457C and <= 0x1F645A4;
+                    var emittedStart = _result.Count;
+                    var r0Before = _constants.TryGetValue("r0", out var r0BeforeBits)
+                        ? $"0x{r0BeforeBits:X8}"
+                        : "<unknown>";
                     LiftInstruction(instruction);
+                    var emittedThisInstruction = traceCleanAssetsState
+                        ? string.Join(" | ", _result.Skip(emittedStart).Select(item => item.ToString()))
+                        : string.Empty;
+                    var r0AfterLift = _constants.TryGetValue("r0", out var r0AfterBits)
+                        ? $"0x{r0AfterBits:X8}"
+                        : "<unknown>";
                     if (predicated) _constants.Clear();
+                    if (traceCleanAssetsState)
+                    {
+                        var operandDetails = string.Join(", ", instruction.Details.Operands.Select(operand =>
+                            $"{operand.Type}:{operand}"));
+                        var r0AfterGroup = _constants.TryGetValue("r0", out var r0AfterGroupBits)
+                            ? $"0x{r0AfterGroupBits:X8}"
+                            : "<unknown>";
+                        Console.Error.WriteLine(
+                            $"[FFNOVA_CLEANASSETS_LIFTER_TRACE] method={method.FullName}; "
+                            + $"address=0x{instruction.Address:X}; id={instruction.Id}; mnemonic={instruction.Mnemonic}; "
+                            + $"condition={instruction.Details.ConditionCode}; updateFlags={instruction.Details.UpdateFlags}; "
+                            + $"predicated={predicated}; guardedUntil={guardedUntilIndex}; operands=[{operandDetails}]; "
+                            + $"emitted=[{emittedThisInstruction}]; r0Before={r0Before}; "
+                            + $"r0AfterLift={r0AfterLift}; r0AfterGroup={r0AfterGroup}");
+                    }
                 }
                 if (_result.Count == start) Add(OpCode.Nop);
                 if (!_labels.ContainsKey(instruction.Address)) _labels.Add(instruction.Address, _result[start]);
