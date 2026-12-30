@@ -192,6 +192,13 @@ public class ArmV7FieldAddressPhiTests
         alternatePredecessor.Instructions.Add(alternateAdd);
         merge.Instructions.Add(selectedPhi);
         merge.Instructions.Add(load);
+        // The native loop emits this exact this+0x34 address again on its latch.
+        // Equivalent repeated Add definitions must remain usable in consensus.
+        orphanLoopDefinition.Instructions.Add(new Instruction(
+            4, OpCode.Add, firstAddress, receiver, new Immediate(52))
+        {
+            OperandWidth = 32
+        });
         // This stack-slot Move remains in SSA definitions, but no longer reaches
         // the simplified CFG loop predecessor that still appears in the Phi.
         orphanLoopDefinition.Instructions.Add(loopCopy);
