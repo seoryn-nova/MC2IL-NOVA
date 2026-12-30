@@ -259,6 +259,8 @@ public static class IlGenerator
             }
         }
 
+        RemoveUnusedArmV7CctorFinishedHalfwordReads(context, graph, instructionMap);
+
         if (!disableCilOptimizations)
         {
             // Keep simple temporaries out of logging calls, conditions, and returns. Run this after
@@ -1597,6 +1599,46 @@ public static class IlGenerator
         }
 
         return true;
+    }
+
+    private static void RemoveUnusedArmV7CctorFinishedHalfwordReads(
+        MethodAnalysisContext context,
+        ISILControlFlowGraph graph,
+        Dictionary<Instruction, List<CilInstruction>> instructionMap)
+    {
+        // Unity 2018.4 / metadata 24.1 ARMv7 reads the has_cctor flag as a
+        // halfword beginning at Il2CppClass+0xBE (mask 0x0200). A native
+        // load whose result has no ISIL consumers is a dead metadata read,
+        // not a required class-init operation: Class::Init is represented
+        // by its separately verified helper call and guard recovery.
+        if (context.AppContext.InstructionSet is not ArmV7InstructionSet
+            || context.AppContext.MetadataVersion != 24.1f
+            || !context.AppContext.Binary.is32Bit)
+            return;
+
+        foreach (var instruction in graph.Instructions)
+        {
+            if (instruction is not
+                {
+                    OpCode: OpCode.Move,
+                    MemoryAccessSize: 2,
+                    Operands:
+                    [
+                        LocalVariable destination,
+                        MemoryOperand
+                        {
+                            Base: LocalVariable { Type: RuntimeClassTypeAnalysisContext },
+                            Index: null,
+                            Scale: 0,
+                            Addend: 0xBE
+                        }
+                    ]
+                }
+                || CountLocalUses(graph, destination) != 0)
+                continue;
+
+            SuppressGeneratedInstructions(instruction, instructionMap);
+        }
     }
 
     private static void SuppressGeneratedInstructions(Instruction instruction,
