@@ -3959,11 +3959,12 @@ public static class MetadataResolver
         receiver = null!;
         offset = 0;
         usedEntryRegister = false;
+        var sawEntryRegister = false;
         var visiting = new HashSet<LocalVariable>();
 
-        if (!TryResolve(address, 0, out var resolvedReceiver, out var resolvedOffset)
-            || resolvedReceiver == null
-            || !usedEntryRegister)
+        var resolvedSuccessfully = TryResolve(address, 0, out var resolvedReceiver, out var resolvedOffset);
+        usedEntryRegister = sawEntryRegister;
+        if (!resolvedSuccessfully || resolvedReceiver == null || !sawEntryRegister)
             return false;
 
         receiver = resolvedReceiver;
@@ -3999,7 +4000,7 @@ public static class MetadataResolver
                     && current.Register.Version == -1
                     && !definitions.ContainsKey(current))
                 {
-                    usedEntryRegister = true;
+                    sawEntryRegister = true;
                     return true;
                 }
 
