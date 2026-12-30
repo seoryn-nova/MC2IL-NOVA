@@ -13,6 +13,11 @@ public class ArmV7ImmediateComparisonPhiTests
     private static readonly ApplicationAnalysisContext Context = TestGameLoader.LoadSimple2022Game();
     private static readonly SystemTypesContext Types = Context.SystemTypes;
 
+    private static LocalVariable Local(string name)
+        => new(name, new Register(null, name));
+
+    private static Immediate Imm(long value) => new(value);
+
     private static Instruction Compare(OpCode op, LocalVariable value, long constant)
         => new(100, op, new LocalVariable("flag", new Register(null, "flag")), value,
             new Immediate(constant)) { OperandWidth = 32 };
