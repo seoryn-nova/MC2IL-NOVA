@@ -6452,10 +6452,10 @@ public static class MetadataResolver
             if (definition is
                 {
                     OpCode: OpCode.Move,
-                    Operands: [_, LocalVariable source]
+                    Operands: [_, LocalVariable copiedLocal]
                 }
-                && definitions.TryGetValue(source, out var copyDefinition)
-                && visiting.Add(source))
+                && definitions.TryGetValue(copiedLocal, out var copyDefinition)
+                && visiting.Add(copiedLocal))
             {
                 try
                 {
@@ -6463,7 +6463,7 @@ public static class MetadataResolver
                 }
                 finally
                 {
-                    visiting.Remove(source);
+                    visiting.Remove(copiedLocal);
                 }
             }
 
