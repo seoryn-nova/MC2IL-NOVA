@@ -81,6 +81,36 @@ public class VirtualDispatchLoadRecoveryTests
     }
 
     [Test]
+    public void TreatsVTableLoadAsDeadWhenItOnlyFeedsUnusedMoveCopies()
+    {
+        var klass = Local("klass");
+        var methodPointer = Local("methodPointer");
+        var stackCopy = new LocalVariable("stackCopy", new Register(null, "stack_4"));
+        var finalCopy = Local("finalCopy");
+        var source = new Instruction(10, OpCode.Move, methodPointer, new MemoryOperand(klass, null, 0x1A0));
+        var copy1 = new Instruction(11, OpCode.Move, stackCopy, methodPointer);
+        var copy2 = new Instruction(12, OpCode.Move, finalCopy, stackCopy);
+        var ret = new Instruction(13, OpCode.Return);
+
+        Assert.That(MetadataResolver.HasOnlyRemovableMoveConsumers(
+            [source, copy1, copy2, ret], source, methodPointer), Is.True);
+    }
+
+    [Test]
+    public void KeepsVTableLoadWhenMoveCopyReachesAnObservableCall()
+    {
+        var klass = Local("klass");
+        var methodPointer = Local("methodPointer");
+        var stackCopy = new LocalVariable("stackCopy", new Register(null, "stack_4"));
+        var source = new Instruction(10, OpCode.Move, methodPointer, new MemoryOperand(klass, null, 0x1A0));
+        var copy = new Instruction(11, OpCode.Move, stackCopy, methodPointer);
+        var call = new Instruction(12, OpCode.CallVoid, Imm(0x1000), stackCopy);
+
+        Assert.That(MetadataResolver.HasOnlyRemovableMoveConsumers(
+            [source, copy, call], source, methodPointer), Is.False);
+    }
+
+    [Test]
     public void RecognizesOnlyPointerSizedManagedObjectHeaderReads()
     {
         var context = TestGameLoader.LoadSimple2022Game();

@@ -6107,8 +6107,7 @@ public static class MetadataResolver
             if (entryOffset < 0 || fieldOffset != 0 && fieldOffset != pointerSize)
                 return false;
 
-            return !instructions.Any(instruction => instruction != candidate
-                && DeadCodeEliminator.UsedLocals(instruction).Any(local => local == value));
+            return HasOnlyRemovableMoveConsumers(instructions, candidate, value);
         }
 
         bool IsVerifiedArmV7DominatedNonNullDispatchRead(
@@ -6131,6 +6130,13 @@ public static class MetadataResolver
             var stableReceiver = FollowCopies(receiver) as LocalVariable;
             if (receiver.IsThis || stableReceiver?.IsThis == true)
                 return true;
+
+            if (HasDominatingManagedFieldDereference(receiver, stableReceiver, classBlock, classIndex, dominators))
+            {
+                TraceVTable($"NONNULL_DOMINATED_BY_FIELD_DEREFERENCE class=B{classBlock.ID}; "
+                    + $"receiver={receiver}; an earlier instance-field load already null-checked it");
+                return true;
+            }
 
             foreach (var guard in method.ControlFlowGraph!.Blocks)
             {
@@ -6155,6 +6161,44 @@ public static class MetadataResolver
                             + $"class=B{classBlock.ID}; call=B{callBlock.ID}; receiver={receiver}");
                         return true;
                     }
+                }
+            }
+
+            return false;
+        }
+
+        bool HasDominatingManagedFieldDereference(
+            LocalVariable receiver,
+            LocalVariable? stableReceiver,
+            Block useBlock,
+            int useIndex,
+            DominatorInfo dominators)
+        {
+            var receiverValue = FollowCopies(receiver) as LocalVariable ?? receiver;
+            var stableValue = stableReceiver ?? receiverValue;
+
+            foreach (var candidateBlock in method.ControlFlowGraph!.Blocks)
+            {
+                if (!dominators.Dominates(candidateBlock, useBlock))
+                    continue;
+
+                for (var i = 0; i < candidateBlock.Instructions.Count; i++)
+                {
+                    if (candidateBlock == useBlock && i >= useIndex)
+                        break;
+
+                    if (candidateBlock.Instructions[i] is not
+                        {
+                            OpCode: OpCode.Move,
+                            Operands: [LocalVariable, FieldReference
+                                { Field.IsStatic: false, Local: var fieldReceiver }]
+                        })
+                        continue;
+
+                    var fieldReceiverValue = FollowCopies(fieldReceiver) as LocalVariable ?? fieldReceiver;
+                    if (ReferenceEquals(fieldReceiverValue, receiverValue)
+                        || ReferenceEquals(fieldReceiverValue, stableValue))
+                        return true;
                 }
             }
 
@@ -6253,6 +6297,45 @@ public static class MetadataResolver
             LocalVariable local when loads.TryGetValue(local, out var load) => load,
             _ => null
         };
+    }
+
+    internal static bool HasOnlyRemovableMoveConsumers(
+        IReadOnlyList<Instruction> instructions,
+        Instruction sourceInstruction,
+        LocalVariable sourceLocal)
+    {
+        return AreAllConsumersRemovableCopies(sourceLocal, new HashSet<LocalVariable>());
+
+        bool AreAllConsumersRemovableCopies(LocalVariable local, HashSet<LocalVariable> visiting)
+        {
+            if (!visiting.Add(local))
+                return false;
+
+            try
+            {
+                foreach (var consumer in instructions)
+                {
+                    if (consumer == sourceInstruction
+                        || !DeadCodeEliminator.UsedLocals(consumer).Any(used => ReferenceEquals(used, local)))
+                        continue;
+
+                    if (consumer is not
+                        {
+                            OpCode: OpCode.Move,
+                            Operands: [LocalVariable destination, LocalVariable source]
+                        }
+                        || !ReferenceEquals(source, local)
+                        || !AreAllConsumersRemovableCopies(destination, visiting))
+                        return false;
+                }
+
+                return true;
+            }
+            finally
+            {
+                visiting.Remove(local);
+            }
+        }
     }
 
     internal static bool IsNonNullGuardEdge(
