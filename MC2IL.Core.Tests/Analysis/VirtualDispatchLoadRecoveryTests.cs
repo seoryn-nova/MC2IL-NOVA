@@ -403,6 +403,42 @@ public class VirtualDispatchLoadRecoveryTests
     }
 
     [Test]
+    public void TreatsVTableLoadAsDeadWhenCopiesFlowOnlyThroughUnusedPhi()
+    {
+        var klass = Local("klass");
+        var methodPointer = Local("methodPointer");
+        var stackCopy = new LocalVariable("stackCopy", new Register(null, "stack_4"));
+        var other = Local("other");
+        var merged = Local("merged");
+        var source = new Instruction(10, OpCode.Move, methodPointer,
+            new MemoryOperand(klass, null, 0x1A4)) { MemoryAccessSize = 4 };
+        var copy = new Instruction(11, OpCode.Move, stackCopy, methodPointer);
+        var phi = new Instruction(12, OpCode.Phi, merged, stackCopy, other);
+        var ret = new Instruction(13, OpCode.Return);
+
+        Assert.That(MetadataResolver.HasOnlyRemovableMoveConsumers(
+            [source, copy, phi, ret], source, methodPointer), Is.True);
+    }
+
+    [Test]
+    public void KeepsVTableLoadWhenPhiValueReachesAnObservableCall()
+    {
+        var klass = Local("klass");
+        var methodPointer = Local("methodPointer");
+        var stackCopy = new LocalVariable("stackCopy", new Register(null, "stack_4"));
+        var other = Local("other");
+        var merged = Local("merged");
+        var source = new Instruction(10, OpCode.Move, methodPointer,
+            new MemoryOperand(klass, null, 0x1A4)) { MemoryAccessSize = 4 };
+        var copy = new Instruction(11, OpCode.Move, stackCopy, methodPointer);
+        var phi = new Instruction(12, OpCode.Phi, merged, stackCopy, other);
+        var call = new Instruction(13, OpCode.CallVoid, Imm(0x1000), merged);
+
+        Assert.That(MetadataResolver.HasOnlyRemovableMoveConsumers(
+            [source, copy, phi, call], source, methodPointer), Is.False);
+    }
+
+    [Test]
     public void KeepsVTableLoadWhenMoveCopyReachesAnObservableCall()
     {
         var klass = Local("klass");
