@@ -5098,8 +5098,7 @@ public static class MetadataResolver
             return false;
 
         var readIndex = classBlock.Instructions.IndexOf(classRead);
-        var branchIndex = classBlock.Instructions.Count - 1;
-        if (readIndex < 0 || readIndex >= branchIndex
+        if (readIndex < 0 || readIndex >= classBlock.Instructions.Count - 1
             || !IsNonNullGuardEdge(comparison, receiver, predicateTrueEdge: ReferenceEquals(taken, classBlock)))
             return false;
 
