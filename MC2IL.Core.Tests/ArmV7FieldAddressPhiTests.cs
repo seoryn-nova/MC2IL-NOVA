@@ -115,6 +115,108 @@ public class ArmV7FieldAddressPhiTests
         return (owner, method, receiver, load, merge);
     }
 
+    [TestCase(52, true)]
+    [TestCase(56, false)]
+    public void FoldsStaleIteratorPhiFieldLoadOnlyWhenAllNativeAddressesAgree(
+        int alternateOffset, bool expected)
+    {
+        var types = _appContext.SystemTypes;
+        var owner = new InjectedTypeAnalysisContext(
+            _assembly, "GCommon", "<LoadPreloadResource>c__Iterator2",
+            types.SystemObjectType, TypeAttributes.Public | TypeAttributes.Class);
+        var arrayField = owner.InjectFieldContext(
+            "$locvar2", types.SystemStringType, FieldAttributes.Public);
+        arrayField.Offset = 52;
+
+        var method = new InjectedMethodAnalysisContext(
+            owner, "MoveNext", types.SystemBooleanType,
+            MethodAttributes.Public, ReadOnlySpan<TypeAnalysisContext>.Empty);
+        var receiver = new LocalVariable("this", new Register(0, "r0"), owner)
+        {
+            IsThis = true
+        };
+        var firstAddress = new LocalVariable("firstAddress", new Register(1, "r1"));
+        var alternateAddress = new LocalVariable("alternateAddress", new Register(2, "r2"));
+        var selectedAddress = new LocalVariable("selectedAddress", new Register(3, "r3"));
+        var loopStackAlias = new LocalVariable("loopStackAlias", new Register(4, "stack_-2C"));
+        var loaded = new LocalVariable("loaded", new Register(5, "r5"), types.SystemStringType);
+
+        var firstAdd = new Instruction(
+            0, OpCode.Add, firstAddress, receiver, new Immediate(52))
+        {
+            OperandWidth = 32
+        };
+        var alternateAdd = new Instruction(
+            1, OpCode.Add, alternateAddress, receiver, new Immediate(alternateOffset))
+        {
+            OperandWidth = 32
+        };
+        var selectedPhi = new Instruction(
+            -1, OpCode.Phi, selectedAddress, firstAddress, loopStackAlias, alternateAddress);
+        var loopCopy = new Instruction(2, OpCode.Move, loopStackAlias, selectedAddress);
+        var load = new Instruction(3, OpCode.Move, loaded,
+            new MemoryOperand(selectedAddress, null, 0, 0))
+        {
+            MemoryAccessSize = _appContext.Binary.PointerSizeBytes,
+            OperandWidth = 32
+        };
+
+        var graph = new ISILControlFlowGraph(new List<Instruction>());
+        var firstPredecessor = new Block { ID = graph.Blocks.Count };
+        var secondPredecessor = new Block { ID = graph.Blocks.Count + 1 };
+        var merge = new Block { ID = graph.Blocks.Count + 2 };
+        graph.Blocks.AddRange([firstPredecessor, secondPredecessor, merge]);
+
+        graph.EntryBlock.Successors.Add(firstPredecessor);
+        firstPredecessor.Predecessors.Add(graph.EntryBlock);
+        graph.EntryBlock.Successors.Add(secondPredecessor);
+        secondPredecessor.Predecessors.Add(graph.EntryBlock);
+        firstPredecessor.Successors.Add(merge);
+        secondPredecessor.Successors.Add(merge);
+        merge.Predecessors.AddRange([firstPredecessor, secondPredecessor]);
+        merge.Successors.Add(graph.ExitBlock);
+        graph.ExitBlock.Predecessors.Add(merge);
+
+        firstPredecessor.Instructions.Add(firstAdd);
+        secondPredecessor.Instructions.Add(alternateAdd);
+        merge.Instructions.Add(selectedPhi);
+        merge.Instructions.Add(loopCopy);
+        merge.Instructions.Add(load);
+
+        method.ControlFlowGraph = graph;
+        method.Locals.AddRange([
+            receiver, firstAddress, alternateAddress, selectedAddress,
+            loopStackAlias, loaded
+        ]);
+
+        var instructions = graph.Instructions;
+        var definitions = instructions
+            .Where(instruction => instruction.Destination is LocalVariable)
+            .GroupBy(instruction => (LocalVariable)instruction.Destination!)
+            .ToDictionary(group => group.Key, group => group.ToArray());
+        var locations = new Dictionary<Instruction, (Block Block, int Index)>();
+        foreach (var block in graph.Blocks)
+            for (var index = 0; index < block.Instructions.Count; index++)
+                locations[block.Instructions[index]] = (block, index);
+
+        var changed = MetadataResolver.ResolveArmV7IteratorPhiFieldLoads(
+            method, instructions, definitions, locations);
+
+        Assert.That(changed, Is.EqualTo(expected));
+        if (expected)
+        {
+            Assert.That(load.Operands[1], Is.TypeOf<FieldReference>());
+            Assert.That(((FieldReference)load.Operands[1]).Field.Name, Is.EqualTo("$locvar2"));
+            Assert.That(load.MemoryAccessSize, Is.Null);
+            Assert.That(load.OperandWidth, Is.Null);
+        }
+        else
+        {
+            Assert.That(load.Operands[1], Is.TypeOf<MemoryOperand>());
+            Assert.That(load.MemoryAccessSize, Is.Not.Null);
+        }
+    }
+
     [Test]
     public void ResolvesIteratorPhiOfDifferentSameTypedFieldAddressesToManagedValuePhi()
     {
