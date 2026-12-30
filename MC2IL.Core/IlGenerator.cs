@@ -122,6 +122,11 @@ public static class IlGenerator
                 && InferUnknownIntegerArithmeticType(local, context) is { } arithmeticType)
                 local.Type = arithmeticType;
 
+        // Fold only the exact 32-bit IL2CPP SZ-array data-vector pattern after
+        // its index has been proven to be Int32. This removes the native +0x10
+        // array-data pointer and emits a managed ldelem for reference elements.
+        FoldArmV7ReferenceArrayDataPointerLoads(context, graph);
+
         // ARMv7 IL2CPP frequently scales a type-hierarchy depth by four before
         // adding it to an unknown native hierarchy pointer. Keep that scaled
         // offset an I4 local instead of falling back to System.Object. Require
@@ -3759,6 +3764,80 @@ public static class IlGenerator
         instructions.Add(CilOpCodes.Ldloca, value);
         instructions.Add(CilOpCodes.Initobj, type.ToTypeSignature().ToTypeDefOrRef());
         instructions.Add(CilOpCodes.Ldloc, value);
+    }
+
+    private static void FoldArmV7ReferenceArrayDataPointerLoads(
+        MethodAnalysisContext context, ISILControlFlowGraph graph)
+    {
+        if (context.AppContext.InstructionSet is not ArmV7InstructionSet
+            || context.AppContext.MetadataVersion != 24.1f
+            || !context.AppContext.Binary.is32Bit)
+            return;
+
+        foreach (var load in graph.Instructions.ToArray())
+        {
+            if (load is not
+                {
+                    OpCode: OpCode.Move,
+                    OperandWidth: 32,
+                    MemoryAccessSize: 4,
+                    Operands:
+                    [
+                        LocalVariable destination,
+                        MemoryOperand
+                        {
+                            Base: LocalVariable dataAddress,
+                            Index: LocalVariable index,
+                            Scale: 4,
+                            Addend: 0
+                        }
+                    ]
+                }
+                || index.Type?.FullName != "System.Int32"
+                || CountLocalUses(graph, dataAddress) != 1)
+                continue;
+
+            var addressDefinitions = graph.Instructions
+                .Where(instruction => ReferenceEquals(instruction.Destination, dataAddress))
+                .ToArray();
+            if (addressDefinitions is not
+                [
+                    {
+                        OpCode: OpCode.Add,
+                        OperandWidth: 32,
+                        Operands:
+                        [
+                            LocalVariable,
+                            LocalVariable array,
+                            Immediate { Value: 16 }
+                        ]
+                    } addressProducer
+                ]
+                || array.Type is not SzArrayTypeAnalysisContext { ElementType: { } elementType }
+                || !IsManagedReference(elementType)
+                || !MetadataResolver.IsSameType(OperandType(destination), elementType))
+                continue;
+
+            var producerBlock = graph.Blocks.FirstOrDefault(block =>
+                block.Instructions.Contains(addressProducer));
+            if (producerBlock == null)
+                continue;
+
+            // The pointer's only use is this one 4-byte reference load, and its
+            // sole producer is array + 16. Never fold struct arrays, stores,
+            // alternate offsets, unknown index scales, or aliased pointers.
+            if (graph.Instructions.Count(instruction =>
+                    instruction.Operands.Any(operand => operand is MemoryOperand
+                        { Base: LocalVariable baseAddress }
+                        && ReferenceEquals(baseAddress, dataAddress))) != 1)
+                continue;
+
+            load.SetOperand(1, new ArrayAccess(array, index));
+            load.MemoryAccessSize = null;
+            load.OperandWidth = null;
+            producerBlock.Instructions.Remove(addressProducer);
+            context.Locals.Remove(dataAddress);
+        }
     }
 
     private static TypeAnalysisContext? InferUnknownIntegerArithmeticType(
