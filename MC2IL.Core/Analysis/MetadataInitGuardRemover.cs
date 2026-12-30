@@ -289,16 +289,18 @@ public static class MetadataInitGuardRemover
             {
                 if (verifiedFinishedOnlyClassPointers.TryGetValue(finishedCheck, out var initializedClass)
                     && IsVerifiedArmV7FinishedOnlyContinuation(
-                        guard, finishedCheck, merge, klass, initializedClass, definitions))
+                        guard, finishedCheck, merge, klass, initializedClass, definitions,
+                        cctorFinishedOffset, out var excisionMerge, out var continuation))
                 {
                     HashSet<Block> finishedOnlyRegion = [finishedCheck];
-                    if (!HasEscapingValues(cfg, finishedOnlyRegion, merge))
+                    if (!HasEscapingValues(cfg, finishedOnlyRegion, excisionMerge))
                     {
                         if (traceTarget)
                             Console.WriteLine(
                                 $"[ARMV7_CCTOR_OUTER_GUARD_REMOVE_AFTER_FINISHED_ONLY] guard=B{guard.ID}; "
                                 + $"finished=B{finishedCheck.ID}; merge=B{merge.ID}; class={klass}");
-                        Excise(cfg, guard, finishedCheck, merge, finishedOnlyRegion);
+                        Excise(cfg, guard, finishedCheck, excisionMerge,
+                            finishedOnlyRegion, continuation);
                         discardedLoads.Add(flagLoad);
                         removedGuardCount++;
                         continue;
@@ -432,37 +434,56 @@ public static class MetadataInitGuardRemover
     }
 
     internal static bool IsVerifiedArmV7FinishedOnlyContinuation(
-        Block outerGuard, Block finishedOnlyCheck, Block merge,
+        Block outerGuard, Block finishedOnlyCheck, Block directFastPath,
         LocalVariable classPointer, LocalVariable initializedClass,
-        Dictionary<LocalVariable, Instruction> definitions)
+        Dictionary<LocalVariable, Instruction> definitions,
+        long cctorFinishedOffset,
+        out Block excisionMerge,
+        out Block? continuation)
     {
+        excisionMerge = null!;
+        continuation = null;
+
         if (!ReferenceEquals(
                 FollowCopies(classPointer, definitions),
                 FollowCopies(initializedClass, definitions))
             || outerGuard.Successors.Count != 2
             || !outerGuard.Successors.Contains(finishedOnlyCheck)
-            || !outerGuard.Successors.Contains(merge)
+            || !outerGuard.Successors.Contains(directFastPath)
             || finishedOnlyCheck.Predecessors is not [var predecessor]
             || !ReferenceEquals(predecessor, outerGuard))
             return false;
 
-        // Original Unity 2018.4 layout: the finished-only guard has already been
-        // reduced to a one-way jump, while the has_cctor-clear edge still passes
-        // through a dedicated NOP/JUMP fast-path block. Both blocks must converge
-        // on exactly the same ready target. Keep the direct fast-path block as the
-        // continuation when excising the outer guard; never bypass arbitrary work.
         if (finishedOnlyCheck.Successors is [var directSuccessor]
-            && ReferenceEquals(directSuccessor, merge)
-            && IsArmV7NopJumpBlock(finishedOnlyCheck, merge))
+            && ReferenceEquals(directSuccessor, directFastPath)
+            && IsArmV7FinishedOnlyJumpBlock(
+                finishedOnlyCheck, directFastPath, classPointer,
+                cctorFinishedOffset, definitions, requireFinishedRead: false))
+        {
+            excisionMerge = directFastPath;
             return true;
+        }
 
-        return merge.Predecessors is [var fastPathPredecessor]
-            && ReferenceEquals(fastPathPredecessor, outerGuard)
-            && merge.Successors is [var readyTarget]
-            && finishedOnlyCheck.Successors is [var finishedTarget]
-            && ReferenceEquals(finishedTarget, readyTarget)
-            && IsArmV7NopJumpBlock(merge, readyTarget)
-            && IsArmV7NopJumpBlock(finishedOnlyCheck, readyTarget);
+        // Unity 2018.4 / Free Fire 1.62.2 can leave two one-way blocks that
+        // converge on the same ready block: the has_cctor-clear fast path and
+        // the previously validated cctor_finished continuation. The latter
+        // retains its exact +0x70 read and dead local copies until the final
+        // DCE sweep. Excising it must repair the READY block's phi, while the
+        // outer guard must continue through the original fast-path block.
+        if (directFastPath.Predecessors is not [var fastPathPredecessor]
+            || !ReferenceEquals(fastPathPredecessor, outerGuard)
+            || directFastPath.Successors is not [var readyTarget]
+            || finishedOnlyCheck.Successors is not [var finishedTarget]
+            || !ReferenceEquals(finishedTarget, readyTarget)
+            || !IsArmV7NopJumpBlock(directFastPath, readyTarget)
+            || !IsArmV7FinishedOnlyJumpBlock(
+                finishedOnlyCheck, readyTarget, classPointer,
+                cctorFinishedOffset, definitions, requireFinishedRead: true))
+            return false;
+
+        excisionMerge = readyTarget;
+        continuation = directFastPath;
+        return true;
     }
 
     private static bool IsArmV7NopJumpBlock(Block block, Block target)
@@ -473,6 +494,49 @@ public static class MetadataInitGuardRemover
 
         return meaningful is [{ OpCode: OpCode.Jump, Operands: [Block jumpTarget] }]
             && ReferenceEquals(jumpTarget, target);
+    }
+
+    private static bool IsArmV7FinishedOnlyJumpBlock(
+        Block block,
+        Block target,
+        LocalVariable classPointer,
+        long cctorFinishedOffset,
+        Dictionary<LocalVariable, Instruction> definitions,
+        bool requireFinishedRead)
+    {
+        if (block.Instructions.LastOrDefault() is not
+                { OpCode: OpCode.Jump, Operands: [Block jumpTarget] }
+            || !ReferenceEquals(jumpTarget, target))
+            return false;
+
+        var finishedReadCount = 0;
+        for (var i = 0; i < block.Instructions.Count - 1; i++)
+        {
+            var instruction = block.Instructions[i];
+            if (instruction.OpCode == OpCode.Nop || IsSideEffectFree(instruction))
+                continue;
+
+            if (instruction is not
+                {
+                    OpCode: OpCode.Move,
+                    MemoryAccessSize: 4,
+                    Operands: [LocalVariable, MemoryOperand
+                        {
+                            Base: LocalVariable fieldClass,
+                            Index: null,
+                            Scale: 0,
+                            Addend: var fieldOffset
+                        }]
+                }
+                || fieldOffset != cctorFinishedOffset
+                || !ReferenceEquals(
+                    FollowCopies(fieldClass, definitions),
+                    FollowCopies(classPointer, definitions))
+                || ++finishedReadCount > 1)
+                return false;
+        }
+
+        return requireFinishedRead ? finishedReadCount == 1 : finishedReadCount <= 1;
     }
 
     internal static HashSet<ulong> FindArmV7ClassInitTargets(
