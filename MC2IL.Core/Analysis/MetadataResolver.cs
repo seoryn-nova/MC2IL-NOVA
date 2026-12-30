@@ -22,6 +22,8 @@ public static class MetadataResolver
     private static bool IsFfnovaFieldTraceTarget(MethodAnalysisContext method)
         => method.AppContext.Binary.is32Bit && method.FullName is
             "COW.COWGameEntry::Awake"
+            or "GCommon.GameEngine::LoadAndRun"
+            or "GCommon.GameEngine+<LoadGameProcess>c__Iterator3::MoveNext"
             or "COW.COWGameEntry::RefreshConfigData"
             or "COW.RoomCreateRuleDataManager::GetFirstMapConfig"
             or "COW.RoomCreateRuleDataManager::GetCSShopWeaponList"
@@ -1180,7 +1182,7 @@ public static class MetadataResolver
                 // deciding whether this access can be represented as a managed field.
                 if (traceFfnova)
                     TraceFfnovaFieldResolution(method,
-                        $"MEM operand={i}; instruction={instruction}; base={memory.Base?.ToString() ?? "<absolute>"}; addend=0x{memory.Addend:X}; index={memory.Index?.ToString() ?? "<none>"}; scale={memory.Scale}; accessSize={instruction.MemoryAccessSize?.ToString() ?? "<unknown>"}; operandWidth={instruction.OperandWidth?.ToString() ?? "<unknown>"}");
+                        $"MEM operand={i}; instruction={instruction}; base={memory.Base?.ToString() ?? "<absolute>"}; baseType={(memory.Base as LocalVariable)?.Type?.FullName ?? "<unknown>"}; baseContext={(memory.Base as LocalVariable)?.Type?.GetType().Name ?? "<none>"}; addend=0x{memory.Addend:X}; index={memory.Index?.ToString() ?? "<none>"}; scale={memory.Scale}; accessSize={instruction.MemoryAccessSize?.ToString() ?? "<unknown>"}; operandWidth={instruction.OperandWidth?.ToString() ?? "<unknown>"}; destinationType={(instruction.Destination as LocalVariable)?.Type?.FullName ?? "<unknown>"}; destinationContext={(instruction.Destination as LocalVariable)?.Type?.GetType().Name ?? "<none>"}");
 
                 // ARMv7 IL2CPP static fields are often addressed as
                 // [Il2CppClass::static_fields + constantRegister]. Fold that register
@@ -5213,8 +5215,13 @@ public static class MetadataResolver
             var splitBlockVerified = classReceiver != null
                 && IsVerifiedArmV7SplitBlockDispatchRead(
                     method.ControlFlowGraph!, klassRead, call, classReceiver, definitions);
-            var checkedReceiver = splitBlockVerified
+            var dominatedNonNullVerified = classReceiver != null
+                && IsVerifiedArmV7DominatedNonNullDispatchRead(klassRead, call, classReceiver);
+            var checkedReceiver = splitBlockVerified || dominatedNonNullVerified
                 || classReceiver != null && HasDirectNonNullEdge(block, classReceiver);
+            TraceVTable($"COLLECT_NONNULL classReadBlock={homeBlocks[klassRead].ID}; callBlock={block.ID}; "
+                + $"receiver={classReceiver}; split={splitBlockVerified}; dominated={dominatedNonNullVerified}; "
+                + $"checked={checkedReceiver}");
 
             if (first < 0 || first >= last)
             {
@@ -5225,7 +5232,7 @@ public static class MetadataResolver
                     + $"verified={splitBlockVerified}; preds=[{string.Join(",", block.Predecessors.Select(x => x.ID))}]; "
                     + $"klassRead={klassRead}; call={call}");
 
-                if (!splitBlockVerified)
+                if (!splitBlockVerified && !dominatedNonNullVerified)
                     return;
 
                 // The class header was loaded in the unique null-check predecessor.
@@ -5296,6 +5303,56 @@ public static class MetadataResolver
 
             return !instructions.Any(instruction => instruction != candidate
                 && DeadCodeEliminator.UsedLocals(instruction).Any(local => local == value));
+        }
+
+        bool IsVerifiedArmV7DominatedNonNullDispatchRead(
+            Instruction klassRead, Instruction call, LocalVariable receiver)
+        {
+            if (!homeBlocks.TryGetValue(klassRead, out var classBlock)
+                || !homeBlocks.TryGetValue(call, out var callBlock))
+                return false;
+
+            var classIndex = classBlock.Instructions.IndexOf(klassRead);
+            var callIndex = callBlock.Instructions.IndexOf(call);
+            if (classIndex < 0 || callIndex < 0
+                || classBlock == callBlock && classIndex >= callIndex)
+                return false;
+
+            var dominators = new DominatorInfo(method.ControlFlowGraph!);
+            if (classBlock != callBlock && !dominators.Dominates(classBlock, callBlock))
+                return false;
+
+            var stableReceiver = FollowCopies(receiver) as LocalVariable;
+            if (receiver.IsThis || stableReceiver?.IsThis == true)
+                return true;
+
+            foreach (var guard in method.ControlFlowGraph!.Blocks)
+            {
+                if (guard.Successors.Count != 2
+                    || guard.Instructions.LastOrDefault() is not
+                        { OpCode: OpCode.ConditionalJump, Operands: [Block taken, LocalVariable predicate] }
+                    || !definitions.TryGetValue(predicate, out var comparison))
+                    continue;
+
+                foreach (var successor in guard.Successors)
+                {
+                    var predicateTrueEdge = ReferenceEquals(successor, taken);
+                    if (!IsNonNullGuardEdge(comparison, receiver, predicateTrueEdge)
+                        && (stableReceiver == null
+                            || !IsNonNullGuardEdge(comparison, stableReceiver, predicateTrueEdge)))
+                        continue;
+
+                    if (dominators.Dominates(successor, classBlock)
+                        && dominators.Dominates(successor, callBlock))
+                    {
+                        TraceVTable($"NONNULL_DOMINATES guard=B{guard.ID}; nonNull=B{successor.ID}; "
+                            + $"class=B{classBlock.ID}; call=B{callBlock.ID}; receiver={receiver}");
+                        return true;
+                    }
+                }
+            }
+
+            return false;
         }
 
         bool HasDirectNonNullEdge(Block block, LocalVariable receiver)
