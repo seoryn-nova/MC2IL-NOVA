@@ -1303,8 +1303,9 @@ public static class MetadataResolver
                         }
                     }
                     else if (TryResolveArmV7LoadAndRunFieldAddress(
-                                 method, local,
-                                 uniqueFieldAccessDefinitions ??= BuildUniqueFieldAccessDefinitionMap(instructions),
+                                 method, instruction, local,
+                                 iteratorFieldAddressDefinitions ??= BuildFieldAddressDefinitionMap(instructions),
+                                 iteratorInstructionLocations ??= BuildInstructionLocationMap(method.ControlFlowGraph!),
                                  out var gameEngineReceiver, out var gameEngineOffset))
                     {
                         try
@@ -3658,8 +3659,10 @@ public static class MetadataResolver
 
     private static bool TryResolveArmV7LoadAndRunFieldAddress(
         MethodAnalysisContext method,
+        Instruction useInstruction,
         LocalVariable address,
-        IReadOnlyDictionary<LocalVariable, Instruction> definitions,
+        IReadOnlyDictionary<LocalVariable, Instruction[]> definitions,
+        IReadOnlyDictionary<Instruction, (Block Block, int Index)> instructionLocations,
         out LocalVariable receiver,
         out long offset)
     {
@@ -3669,20 +3672,29 @@ public static class MetadataResolver
         // In the original ARMv7 LoadAndRun(Type) body, the address formed from
         // this + 0x18 is dereferenced as UInt32 before it is stored in an
         // object[] for UIModelManager.SceneChange. The native field is the
-        // managed Type field m_PendingGameType. Fold it only when the actual
-        // metadata proves the unique instance field name, byte offset and type.
+        // managed Type field m_PendingGameType. Both control-flow arms assign
+        // the same this-relative address, so resolve reaching definitions at
+        // this exact load instead of requiring one global SSA definition.
         if (method.Name != "LoadAndRun"
-            || method.DeclaringType?.FullName != "GCommon.GameEngine")
-            return false;
-
-        var declaringType = method.DeclaringType;
-        if (!TryResolveArmV7ThisAddress(
-                address, definitions, declaringType, new HashSet<LocalVariable>(),
+            || method.DeclaringType?.FullName != "GCommon.GameEngine"
+            || !instructionLocations.TryGetValue(useInstruction, out var useLocation)
+            || !TryResolveArmV7ThisAddressAtUse(
+                address, useLocation.Block, useLocation.Index, instructionLocations,
+                definitions, method.DeclaringType,
+                new HashSet<(LocalVariable Local, Block Block, int BeforeIndex)>(),
                 0, out var resolvedReceiver, out var resolvedOffset)
             || resolvedReceiver == null
             || resolvedOffset is < 0 or > int.MaxValue)
+        {
+            if (method.ShouldTraceFfnovaSemantic)
+                Console.WriteLine(
+                    $"[FFNOVA_LOAD_AND_RUN_FIELD_ADDRESS_REJECTED] method={method.FullName}; "
+                    + $"address={address.Name}; use={useInstruction.Index}; "
+                    + $"definitions={(definitions.TryGetValue(address, out var found) ? found.Length : 0)}");
             return false;
+        }
 
+        var declaringType = method.DeclaringType;
         var field = FindUniqueInstanceFieldAtOffset(declaringType, (int)resolvedOffset);
         if (field is not
             {

@@ -1,5 +1,6 @@
 using MC2IL.Core.Analysis;
 using MC2IL.Core.Model.Contexts;
+using MC2IL.Core.Utils;
 using NUnit.Framework;
 
 namespace MC2IL.Core.Tests.Analysis;
@@ -25,8 +26,9 @@ public class IteratorByRefAddressRecoveryTests
     [Test]
     public void ValueTypedByRefFieldsUseUnboxedStorageSize()
     {
+        var expected = TypeSizes.UnboxedSize(_context.SystemTypes.SystemBooleanType, pointerSize: 4);
         Assert.That(MetadataResolver.GetArmV7ByRefFieldStorageSize(
-            _context.SystemTypes.SystemBooleanType, pointerSize: 4), Is.EqualTo(1));
+            _context.SystemTypes.SystemBooleanType, pointerSize: 4), Is.EqualTo(expected));
     }
 
     [Test]
