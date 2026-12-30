@@ -16,6 +16,20 @@ public class IteratorByRefAddressRecoveryTests
     }
 
     [Test]
+    public void ReferenceTypedByRefFieldsUsePointerSizeOnArmV7()
+    {
+        Assert.That(MetadataResolver.GetArmV7ByRefFieldStorageSize(
+            _context.SystemTypes.SystemStringType, pointerSize: 4), Is.EqualTo(4));
+    }
+
+    [Test]
+    public void ValueTypedByRefFieldsUseUnboxedStorageSize()
+    {
+        Assert.That(MetadataResolver.GetArmV7ByRefFieldStorageSize(
+            _context.SystemTypes.SystemBooleanType, pointerSize: 4), Is.EqualTo(1));
+    }
+
+    [Test]
     public void AcceptsExactManagedByRefElementType()
     {
         var type = new ByRefTypeAnalysisContext(_context.SystemTypes.SystemStringType);

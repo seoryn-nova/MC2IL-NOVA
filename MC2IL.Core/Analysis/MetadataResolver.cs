@@ -1127,11 +1127,9 @@ public static class MetadataResolver
                     long expectedSize;
                     try
                     {
-                        fieldSize = TypeSizes.UnboxedSize(
-                            field.FieldType, method.AppContext.Binary.PointerSizeBytes);
-                        expectedSize = parameterElementType.IsValueType
-                            ? TypeSizes.UnboxedSize(parameterElementType, method.AppContext.Binary.PointerSizeBytes)
-                            : method.AppContext.Binary.PointerSizeBytes;
+                        var pointerSize = method.AppContext.Binary.PointerSizeBytes;
+                        fieldSize = GetArmV7ByRefFieldStorageSize(field.FieldType, pointerSize);
+                        expectedSize = GetArmV7ByRefFieldStorageSize(parameterElementType, pointerSize);
                     }
                     catch (Exception exception)
                     {
@@ -1895,6 +1893,14 @@ public static class MetadataResolver
         {
             visiting.Remove(local);
         }
+    }
+
+    internal static long GetArmV7ByRefFieldStorageSize(TypeAnalysisContext type, int pointerSize)
+    {
+        // A reference-typed field stores one object reference, not the size of the
+        // referenced object's instance layout. In particular, System.String has a
+        // larger object header/body size than its 4-byte ARMv7 field slot.
+        return type.IsValueType ? TypeSizes.UnboxedSize(type, pointerSize) : pointerSize;
     }
 
     internal static bool IsCompatibleArmV7ByRefAddressCarrier(
