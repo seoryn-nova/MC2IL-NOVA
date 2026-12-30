@@ -6118,11 +6118,35 @@ public static class MetadataResolver
 
         bool IsDeadVTableEntryLoad(Instruction candidate, LocalVariable? klassLocal)
         {
-            if (!IsArmV7VTableEntryLoad(candidate, klassLocal, pointerSize, vtableOffset)
-                || candidate.Operands[0] is not LocalVariable value)
+            var vtableShape = IsArmV7VTableEntryLoad(candidate, klassLocal, pointerSize, vtableOffset);
+            if (!vtableShape || candidate.Operands[0] is not LocalVariable value)
+            {
+                if (traceVTable
+                    && klassLocal != null
+                    && candidate is { OpCode: OpCode.Move, Operands: [LocalVariable, MemoryOperand read] }
+                    && ReferenceEquals(read.Base, klassLocal)
+                    && read.Addend >= vtableOffset)
+                    TraceVTable($"DEAD_VTABLE_REJECT shape=false; read={candidate}; accessSize={candidate.MemoryAccessSize}; "
+                        + $"pointerSize={pointerSize}; vtableOffset=0x{vtableOffset:X}; baseMatch={ReferenceEquals(read.Base, klassLocal)}");
                 return false;
+            }
 
-            return HasOnlyRemovableMoveConsumers(instructions, candidate, value);
+            var onlyCopies = HasOnlyRemovableMoveConsumers(instructions, candidate, value);
+            if (traceVTable
+                && method.FullName == "GCommon.GameEngine+<LoadGameProcess>c__Iterator3::MoveNext"
+                && candidate is { OpCode: OpCode.Move, Operands: [LocalVariable, MemoryOperand read] }
+                && read.Addend >= 0x1A0 && read.Addend <= 0x1A8)
+            {
+                var consumers = string.Join(" || ", instructions
+                    .Where(instruction => instruction != candidate
+                        && DeadCodeEliminator.UsedLocals(instruction)
+                            .Any(used => ReferenceEquals(used, value)))
+                    .Select(instruction => instruction.ToString())
+                    .Take(12));
+                TraceVTable($"DEAD_VTABLE_CHECK read={candidate}; shape={vtableShape}; onlyCopies={onlyCopies}; "
+                    + $"value={value}; consumers=[{(consumers.Length == 0 ? "<none>" : consumers)}]");
+            }
+            return onlyCopies;
         }
 
         bool IsVerifiedArmV7DominatedNonNullDispatchRead(
