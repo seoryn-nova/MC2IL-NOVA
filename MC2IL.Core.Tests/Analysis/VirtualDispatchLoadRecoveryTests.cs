@@ -123,6 +123,87 @@ public class VirtualDispatchLoadRecoveryTests
             move, receiver, predicateTrueEdge: true, definitions), Is.False);
     }
 
+    private static (ISILControlFlowGraph Graph, Instruction ClassRead, Instruction Call,
+        LocalVariable Receiver, Dictionary<LocalVariable, Instruction> Definitions)
+        BuildTwoGuardedIncomingPaths(bool guardSecondPath)
+    {
+        var receiver = Local("receiver");
+        var entryCondition = Local("entryCondition");
+        var firstCondition = Local("firstCondition");
+        var secondCondition = Local("secondCondition");
+        var classPointer = Local("classPointer");
+        var methodPointer = Local("methodPointer");
+        var call = new Instruction(15, OpCode.CallVoid, Imm(0x12345678), receiver);
+        var dispatchLabel = new Instruction(12, OpCode.Nop);
+        var firstGood = new Instruction(5, OpCode.Nop);
+        var secondStart = new Instruction(7, OpCode.Nop);
+        var secondGood = new Instruction(10, OpCode.Nop);
+        var firstCompare = new Instruction(1, OpCode.CheckNotEqual, firstCondition, receiver, Imm(0));
+        var secondCompare = new Instruction(8, OpCode.CheckNotEqual, secondCondition, receiver, Imm(0));
+        var classRead = new Instruction(13, OpCode.Move, classPointer,
+            new MemoryOperand(receiver, null, 0)) { MemoryAccessSize = 4 };
+        var methodPointerRead = new Instruction(14, OpCode.Move, methodPointer,
+            new MemoryOperand(classPointer, null, 0x1C8)) { MemoryAccessSize = 4 };
+
+        var instructions = new List<Instruction>
+        {
+            new(0, OpCode.Move, entryCondition, Imm(0)),
+            new(2, OpCode.ConditionalJump, secondStart, entryCondition),
+            firstCompare,
+            new(3, OpCode.ConditionalJump, firstGood, firstCondition),
+            new(4, OpCode.Return),
+            firstGood,
+            new(6, OpCode.Jump, dispatchLabel),
+            secondStart
+        };
+
+        if (guardSecondPath)
+        {
+            instructions.Add(secondCompare);
+            instructions.Add(new Instruction(9, OpCode.ConditionalJump, secondGood, secondCondition));
+            instructions.Add(new Instruction(9, OpCode.Return));
+            instructions.Add(secondGood);
+        }
+        instructions.Add(new Instruction(11, OpCode.Jump, dispatchLabel));
+        instructions.Add(dispatchLabel);
+        instructions.Add(classRead);
+        instructions.Add(methodPointerRead);
+        instructions.Add(call);
+        instructions.Add(new Instruction(16, OpCode.Return));
+
+        var graph = new ISILControlFlowGraph(instructions);
+        var definitions = new Dictionary<LocalVariable, Instruction>
+        {
+            [entryCondition] = instructions[0],
+            [firstCondition] = firstCompare,
+            [classPointer] = classRead,
+            [methodPointer] = methodPointerRead
+        };
+        if (guardSecondPath)
+            definitions[secondCondition] = secondCompare;
+        return (graph, classRead, call, receiver, definitions);
+    }
+
+    [Test]
+    public void AcceptsMergeWhenEveryIncomingPathHasItsOwnNonNullGuard()
+    {
+        var (graph, classRead, call, receiver, definitions) = BuildTwoGuardedIncomingPaths(
+            guardSecondPath: true);
+
+        Assert.That(MetadataResolver.IsVerifiedArmV7NonNullGuardCoverage(
+            graph, classRead, call, receiver, definitions), Is.True);
+    }
+
+    [Test]
+    public void RejectsMergeWhenOneIncomingPathBypassesTheNonNullGuard()
+    {
+        var (graph, classRead, call, receiver, definitions) = BuildTwoGuardedIncomingPaths(
+            guardSecondPath: false);
+
+        Assert.That(MetadataResolver.IsVerifiedArmV7NonNullGuardCoverage(
+            graph, classRead, call, receiver, definitions), Is.False);
+    }
+
     [Test]
     public void RecognizesOnlyPointerSizedReadsFromVirtualInvokeDataPairs()
     {
