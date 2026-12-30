@@ -2060,15 +2060,12 @@ public static class MetadataResolver
             if (MetadataInitGuardRemover.IsVerifiedArmV7ClassInitHelperTarget(
                     method.AppContext, target))
             {
-                if (TrimArmV7ClassInitThunkCall(callInstruction))
-                {
-                    callInstruction.SetOperand(0, new StringLiteral("il2cpp_runtime_class_init_actual"));
-                }
-                else
+                if (!TryRewriteArmV7ClassInitCall(callInstruction, method.AppContext))
                 {
                     method.AddWarning(
-                        $"ARMV7_CLASS_INIT_HELPER_ARGUMENT_LAYOUT_UNRESOLVED Method={method.FullName} "
-                        + $"Target=0x{target:X8}; Call={callInstruction}");
+                        $"ARMV7_CLASS_INIT_MANAGED_REWRITE_UNAVAILABLE Method={method.FullName} "
+                        + $"Target=0x{target:X8}; Call={callInstruction}; "
+                        + "expected System.Runtime.CompilerServices.RuntimeHelpers.RunClassConstructor(RuntimeTypeHandle)");
                 }
                 continue;
             }
@@ -2237,7 +2234,8 @@ public static class MetadataResolver
         cfg.MergeCallBlocks();
     }
 
-    internal static bool TrimArmV7ClassInitThunkCall(Instruction call)
+    internal static bool TryRewriteArmV7ClassInitCall(
+        Instruction call, ApplicationAnalysisContext appContext)
     {
         if (call.OpCode is not (OpCode.Call or OpCode.CallVoid))
             return false;
@@ -2245,18 +2243,32 @@ public static class MetadataResolver
         var firstArgument = call.OpCode == OpCode.CallVoid ? 1 : 2;
         if (call.Operands.Count <= firstArgument
             || call.Operands[firstArgument] is not LocalVariable
-                { Type: RuntimeClassTypeAnalysisContext })
+                { Type: RuntimeClassTypeAnalysisContext runtimeClass })
             return false;
 
-        // IL2CPP runtime class initialization takes exactly one Il2CppClass*.
-        // The ARMv7 decoder appends every live core/stack register to an unresolved
-        // native call; those extra values are not arguments and must not keep unrelated
-        // pointer loads alive. The thunk is represented as void, so drop the raw r0
-        // return placeholder as well as every non-ABI operand.
-        var target = call.Operands[0];
-        var klass = call.Operands[firstArgument];
+        // The pinned native helper is IL2CPP's Class::Init: it consumes exactly one
+        // Il2CppClass* (r0) and performs the has_cctor/cctor_finished checks internally.
+        // Preserve that behavior in recovered managed IL with the standard equivalent:
+        // RuntimeHelpers.RunClassConstructor(typeof(T).TypeHandle).
+        //
+        // Passing the represented TypeAnalysisContext as the argument is intentional:
+        // IlGenerator.LoadOperand recognizes RuntimeTypeHandle parameters and emits
+        // ldtoken directly, rather than producing a diagnostic/native pointer.
+        var runtimeHelpers = appContext.GetAssemblyByName("mscorlib")
+            ?.GetTypeByFullName("System.Runtime.CompilerServices.RuntimeHelpers");
+        var candidates = runtimeHelpers?.Methods
+            .Where(candidate => candidate.Name == "RunClassConstructor"
+                && candidate.IsStatic
+                && candidate.ReturnType.FullName == "System.Void"
+                && candidate.Parameters.Count == 1
+                && candidate.Parameters[0].ParameterType.FullName == "System.RuntimeTypeHandle")
+            .ToArray();
+
+        if (candidates is not [{ } runClassConstructor])
+            return false;
+
         call.OpCode = OpCode.CallVoid;
-        call.SetOperands(target, klass);
+        call.SetOperands(runClassConstructor, runtimeClass.RepresentedType);
         return true;
     }
 
