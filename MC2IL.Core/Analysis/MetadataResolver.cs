@@ -4072,6 +4072,376 @@ public static class MetadataResolver
         }
     }
 
+    private static bool TryResolveArmV7LoadAndRunPendingTypeAddress(
+        MethodAnalysisContext method,
+        LocalVariable address,
+        Block useBlock,
+        int useIndex,
+        List<Instruction> instructions,
+        IReadOnlyDictionary<Instruction, (Block Block, int Index)> instructionLocations,
+        IReadOnlyDictionary<LocalVariable, Instruction[]> definitions,
+        out LocalVariable receiver,
+        out long offset)
+    {
+        receiver = null!;
+        offset = 0;
+        if (method.UnderlyingPointer != 0x01F639E8
+            || method.FullName != "GCommon.GameEngine::LoadAndRun"
+            || method.AppContext.InstructionSet is not ArmV7InstructionSet
+            || method.AppContext.MetadataVersion != 24.1f
+            || method.AppContext.Binary.PointerSizeBytes != 4
+            || address.Register.Name != "sl"
+            || useIndex < 0
+            || method.DeclaringType?.FullName != "GCommon.GameEngine")
+            return false;
+
+        var visiting = new HashSet<(LocalVariable Local, Block Block, int BeforeIndex)>();
+        var proofs = new List<string>();
+        if (!ResolveAtUse(address, useBlock, useIndex, 0, out var resolvedReceiver, out var resolvedOffset)
+            || resolvedReceiver == null
+            || resolvedOffset != 0x18)
+        {
+            if (method.ShouldTraceFfnovaSemantic)
+                Console.Error.WriteLine(
+                    $"[FFNOVA_LOAD_AND_RUN_PHI_ADDRESS_REJECTED] local={address.Name}; "
+                    + $"block=B{useBlock.ID}; useIndex={useIndex}; proofs={string.Join(" | ", proofs)}");
+            return false;
+        }
+
+        receiver = resolvedReceiver;
+        offset = resolvedOffset;
+        if (method.ShouldTraceFfnovaSemantic)
+            Console.Error.WriteLine(
+                $"[FFNOVA_LOAD_AND_RUN_PHI_ADDRESS_PROVEN] local={address.Name}; "
+                + $"receiver={receiver.Name}; offset=0x{offset:X}; "
+                + $"block=B{useBlock.ID}; useIndex={useIndex}; proofs={string.Join(" | ", proofs)}");
+        return true;
+
+        bool ResolveAtUse(
+            LocalVariable current,
+            Block currentUseBlock,
+            int beforeIndex,
+            int depth,
+            out LocalVariable? resolvedBase,
+            out long resolvedOffset)
+        {
+            resolvedBase = null;
+            resolvedOffset = 0;
+            if (depth >= 64)
+                return false;
+
+            if (current.IsThis
+                && ReferenceEquals(current.Type, method.DeclaringType)
+                && IlGenerator.IsManagedReference(current.Type))
+            {
+                resolvedBase = current;
+                return true;
+            }
+
+            var state = (current, currentUseBlock, beforeIndex);
+            if (!visiting.Add(state))
+                return true;
+
+            try
+            {
+                if (!TryFindReachingDefinitions(current, currentUseBlock, beforeIndex, out var reachingDefinitions))
+                    return false;
+
+                LocalVariable? mergedReceiver = null;
+                long? mergedOffset = null;
+                foreach (var definition in reachingDefinitions)
+                {
+                    if (!instructionLocations.TryGetValue(definition, out var definitionLocation))
+                        return false;
+
+                    if (definition.OpCode == OpCode.Phi)
+                    {
+                        var phiBlock = definitionLocation.Block;
+                        if (definition.Destination is not LocalVariable phiDestination
+                            || phiDestination.Register.Name != "sl"
+                            || definition.Operands.Count != phiBlock.Predecessors.Count + 1)
+                            return false;
+
+                        for (var operandIndex = 1; operandIndex < definition.Operands.Count; operandIndex++)
+                        {
+                            if (definition.Operands[operandIndex] is not LocalVariable incoming)
+                                return false;
+
+                            var predecessor = phiBlock.Predecessors[operandIndex - 1];
+                            if (IsProvenEarlyReturnPhiInput(
+                                    definition, phiBlock, predecessor, incoming, currentUseBlock))
+                            {
+                                proofs.Add(
+                                    $"skipped={incoming.Name}; phi={phiDestination.Name}; "
+                                    + $"edge=B{predecessor.ID}->B{phiBlock.ID}; "
+                                    + "EnableRunNewGameWhenLoading==false; earlyReturnCannotReachRead=true");
+                                continue;
+                            }
+
+                            if (!ResolveAtUse(
+                                    incoming, predecessor, predecessor.Instructions.Count, depth + 1,
+                                    out var incomingReceiver, out var incomingOffset))
+                                return false;
+
+                            if (incomingReceiver == null)
+                                continue;
+
+                            if (mergedReceiver != null
+                                && (!ReferenceEquals(mergedReceiver, incomingReceiver)
+                                    || mergedOffset != incomingOffset))
+                                return false;
+
+                            mergedReceiver ??= incomingReceiver;
+                            mergedOffset ??= incomingOffset;
+                        }
+                    }
+                    else if (definition is { OpCode: OpCode.Move, Operands: [_, LocalVariable source] })
+                    {
+                        if (!ResolveAtUse(
+                                source, definitionLocation.Block, definitionLocation.Index, depth + 1,
+                                out var sourceReceiver, out var sourceOffset))
+                            return false;
+
+                        if (sourceReceiver == null)
+                            continue;
+
+                        if (mergedReceiver != null
+                            && (!ReferenceEquals(mergedReceiver, sourceReceiver)
+                                || mergedOffset != sourceOffset))
+                            return false;
+
+                        mergedReceiver ??= sourceReceiver;
+                        mergedOffset ??= sourceOffset;
+                    }
+                    else if (definition is
+                             { OpCode: OpCode.Add, OperandWidth: 32,
+                                 Operands: [_, LocalVariable baseAddress, var immediateOperand] })
+                    {
+                        if (!ResolveAtUse(
+                                baseAddress, definitionLocation.Block, definitionLocation.Index, depth + 1,
+                                out var baseReceiver, out var parentOffset)
+                            || !TryResolveArmV7ImmediateOperand(immediateOperand, definitions, out var addend))
+                            return false;
+
+                        if (baseReceiver == null)
+                            continue;
+
+                        long addOffset;
+                        try
+                        {
+                            addOffset = checked(parentOffset + addend);
+                        }
+                        catch (OverflowException)
+                        {
+                            return false;
+                        }
+
+                        if (addOffset is < 0 or > int.MaxValue)
+                            return false;
+
+                        if (mergedReceiver != null
+                            && (!ReferenceEquals(mergedReceiver, baseReceiver)
+                                || mergedOffset != addOffset))
+                            return false;
+
+                        mergedReceiver ??= baseReceiver;
+                        mergedOffset ??= addOffset;
+                    }
+                    else
+                    {
+                        return false;
+                    }
+                }
+
+                if (mergedReceiver == null || mergedOffset == null)
+                    return false;
+
+                resolvedBase = mergedReceiver;
+                resolvedOffset = mergedOffset.Value;
+                return true;
+            }
+            finally
+            {
+                visiting.Remove(state);
+            }
+        }
+
+        bool IsProvenEarlyReturnPhiInput(
+            Instruction valuePhi,
+            Block phiBlock,
+            Block predecessor,
+            LocalVariable incomingValue,
+            Block readBlock)
+        {
+            if (method.UnderlyingPointer != 0x01F639E8
+                || method.FullName != "GCommon.GameEngine::LoadAndRun"
+                || valuePhi.Destination is not LocalVariable valueDestination
+                || valueDestination.Register.Name != "sl"
+                || incomingValue.Register.Name != "sl"
+                || incomingValue.Register.Version != -1
+                || definitions.ContainsKey(incomingValue)
+                || valuePhi.Operands.Count != phiBlock.Predecessors.Count + 1)
+                return false;
+
+            var predecessorIndex = phiBlock.Predecessors.IndexOf(predecessor);
+            if (predecessorIndex < 0
+                || !ReferenceEquals(valuePhi.Operands[predecessorIndex + 1], incomingValue)
+                || predecessor.Instructions.LastOrDefault() is not
+                    { OpCode: OpCode.ConditionalJump, Operands: [Block edgeTarget, LocalVariable edgeCondition] }
+                || !ReferenceEquals(edgeTarget, phiBlock)
+                || !TryGetEnableFlagZeroPredicate(edgeCondition, out var edgeEnableField, out var edgeTrueMeansZero)
+                || !edgeTrueMeansZero
+                || phiBlock.Instructions.LastOrDefault() is not
+                    { OpCode: OpCode.ConditionalJump, Operands: [Block earlyReturnTarget, LocalVariable earlyReturnCondition] }
+                || !TryFindPhiForDestination(phiBlock, earlyReturnCondition, out var conditionPhi)
+                || conditionPhi.Operands.Count != phiBlock.Predecessors.Count + 1
+                || conditionPhi.Operands[predecessorIndex + 1] is not LocalVariable conditionIncoming
+                || !TryGetEnableFlagZeroPredicate(conditionIncoming, out var conditionEnableField, out var conditionTrueMeansZero)
+                || !conditionTrueMeansZero
+                || conditionEnableField.Field.Name != "EnableRunNewGameWhenLoading"
+                || !ReferenceEquals(edgeEnableField.Field, conditionEnableField.Field)
+                || CanReachBlock(earlyReturnTarget, readBlock))
+                return false;
+
+            proofs.Add(
+                $"early-return-edge=B{predecessor.ID}->B{phiBlock.ID}->B{earlyReturnTarget.ID}; "
+                + $"field={conditionEnableField.Field.DeclaringType.FullName}::{conditionEnableField.Field.Name}; "
+                + "readBlockUnreachable=true");
+            return true;
+        }
+
+        bool TryFindPhiForDestination(Block block, LocalVariable destination, out Instruction phi)
+        {
+            var matches = block.Instructions.Where(candidate =>
+                candidate.OpCode == OpCode.Phi
+                && ReferenceEquals(candidate.Destination, destination)).ToArray();
+            if (matches.Length != 1)
+            {
+                phi = null!;
+                return false;
+            }
+
+            phi = matches[0];
+            return true;
+        }
+
+        bool TryGetEnableFlagZeroPredicate(
+            LocalVariable expression,
+            out FieldReference enableField,
+            out bool trueMeansZero)
+        {
+            return Evaluate(expression, false, new HashSet<LocalVariable>(), out enableField, out trueMeansZero);
+
+            bool Evaluate(
+                LocalVariable current,
+                bool inverted,
+                HashSet<LocalVariable> seen,
+                out FieldReference field,
+                out bool resultTrueMeansZero)
+            {
+                field = null!;
+                resultTrueMeansZero = false;
+                if (!seen.Add(current)
+                    || !TryGetUniqueDefinition(current, out var producer))
+                    return false;
+
+                if (producer is { OpCode: OpCode.Not, Operands: [_, LocalVariable notSource] })
+                    return Evaluate(notSource, !inverted, seen, out field, out resultTrueMeansZero);
+
+                if (producer is { OpCode: OpCode.Move, Operands: [_, LocalVariable moveSource] })
+                    return Evaluate(moveSource, inverted, seen, out field, out resultTrueMeansZero);
+
+                if (producer is { OpCode: OpCode.Move, Operands: [_, FieldReference fieldSource] })
+                {
+                    if (fieldSource.Field.Name != "EnableRunNewGameWhenLoading"
+                        || fieldSource.Field.FieldType.FullName != "System.Boolean")
+                        return false;
+                    field = fieldSource;
+                    resultTrueMeansZero = inverted;
+                    return true;
+                }
+
+                if (producer is not
+                    {
+                        OpCode: OpCode.CheckEqual or OpCode.CheckNotEqual,
+                        Operands: [_, var leftOperand, var rightOperand]
+                    })
+                    return false;
+
+                IOperand? fieldOperand = null;
+                if (leftOperand is Immediate { Value: 0 })
+                    fieldOperand = rightOperand;
+                else if (rightOperand is Immediate { Value: 0 })
+                    fieldOperand = leftOperand;
+                if (fieldOperand is not LocalVariable fieldValue
+                    || !TryResolveBooleanFieldValue(fieldValue, new HashSet<LocalVariable>(), out var comparisonField)
+                    || comparisonField.Field.Name != "EnableRunNewGameWhenLoading"
+                    || comparisonField.Field.FieldType.FullName != "System.Boolean")
+                    return false;
+
+                field = comparisonField;
+                resultTrueMeansZero = producer.OpCode == OpCode.CheckEqual;
+                if (inverted)
+                    resultTrueMeansZero = !resultTrueMeansZero;
+                return true;
+            }
+        }
+
+        bool TryResolveBooleanFieldValue(
+            LocalVariable value,
+            HashSet<LocalVariable> seen,
+            out FieldReference field)
+        {
+            field = null!;
+            if (!seen.Add(value) || !TryGetUniqueDefinition(value, out var producer))
+                return false;
+
+            if (producer is { OpCode: OpCode.Move, Operands: [_, FieldReference fieldSource] }
+                && fieldSource.Field.FieldType.FullName == "System.Boolean")
+            {
+                field = fieldSource;
+                return true;
+            }
+
+            if (producer is { OpCode: OpCode.Move, Operands: [_, LocalVariable source] })
+                return TryResolveBooleanFieldValue(source, seen, out field);
+
+            return false;
+        }
+
+        bool TryGetUniqueDefinition(LocalVariable local, out Instruction definition)
+        {
+            if (!definitions.TryGetValue(local, out var localDefinitions)
+                || localDefinitions.Length != 1)
+            {
+                definition = null!;
+                return false;
+            }
+
+            definition = localDefinitions[0];
+            return true;
+        }
+
+        bool CanReachBlock(Block start, Block target)
+        {
+            var visited = new HashSet<Block>();
+            var pending = new Queue<Block>();
+            pending.Enqueue(start);
+            while (pending.Count > 0)
+            {
+                var current = pending.Dequeue();
+                if (!visited.Add(current))
+                    continue;
+                if (ReferenceEquals(current, target))
+                    return true;
+                foreach (var successor in current.Successors)
+                    pending.Enqueue(successor);
+            }
+
+            return false;
+        }
+    }
+
     private static bool TryResolveArmV7LoadAndRunFieldAddress(
         MethodAnalysisContext method,
         Instruction useInstruction,
@@ -4113,7 +4483,7 @@ public static class MetadataResolver
         // identical this+0x18 values. Permit that one entry register only for
         // this exact method/load, and only when every concrete incoming arm
         // independently proves the same this-relative field address.
-        if (!addressResolved
+        if ((!addressResolved || resolvedOffset != 0x18)
             && method.UnderlyingPointer == 0x01F639E8
             && method.Parameters.Count == 4
             && method.Parameters[0].ParameterType.FullName == "System.Type"
@@ -4138,10 +4508,11 @@ public static class MetadataResolver
                 ]
             }
             && ReferenceEquals(loadBase, address)
-            && TryResolveArmV7ThisAddressWithEntryRegister(
-                address, definitions, declaringType, "sl",
-                out var entryReceiver, out var entryOffset, out var usedEntryRegister)
-            && usedEntryRegister
+            && instructionLocations.TryGetValue(useInstruction, out var pendingTypeUseLocation)
+            && TryResolveArmV7LoadAndRunPendingTypeAddress(
+                method, address, pendingTypeUseLocation.Block, pendingTypeUseLocation.Index,
+                method.ControlFlowGraph!.Instructions, instructionLocations, definitions,
+                out var entryReceiver, out var entryOffset)
             && entryReceiver.IsThis
             && entryOffset == 0x18)
         {
