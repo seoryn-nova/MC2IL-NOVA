@@ -1182,7 +1182,7 @@ public static class MetadataResolver
                 // deciding whether this access can be represented as a managed field.
                 if (traceFfnova)
                     TraceFfnovaFieldResolution(method,
-                        $"MEM operand={i}; instruction={instruction}; native={(instruction.NativeAddress is { } nativeAddress ? $"0x{nativeAddress:X8}" : "<none>")}; base={memory.Base?.ToString() ?? "<absolute>"}; baseType={(memory.Base as LocalVariable)?.Type?.FullName ?? "<unknown>"}; baseContext={(memory.Base as LocalVariable)?.Type?.GetType().Name ?? "<none>"}; addend=0x{memory.Addend:X}; index={memory.Index?.ToString() ?? "<none>"}; scale={memory.Scale}; accessSize={instruction.MemoryAccessSize?.ToString() ?? "<unknown>"}; operandWidth={instruction.OperandWidth?.ToString() ?? "<unknown>"}; destinationType={(instruction.Destination as LocalVariable)?.Type?.FullName ?? "<unknown>"}; destinationContext={(instruction.Destination as LocalVariable)?.Type?.GetType().Name ?? "<none>"}");
+                        $"MEM operand={i}; instruction={instruction}; native={(instruction.NativeAddress is { } memoryOperandNativeAddress ? $"0x{memoryOperandNativeAddress:X8}" : "<none>")}; base={memory.Base?.ToString() ?? "<absolute>"}; baseType={(memory.Base as LocalVariable)?.Type?.FullName ?? "<unknown>"}; baseContext={(memory.Base as LocalVariable)?.Type?.GetType().Name ?? "<none>"}; addend=0x{memory.Addend:X}; index={memory.Index?.ToString() ?? "<none>"}; scale={memory.Scale}; accessSize={instruction.MemoryAccessSize?.ToString() ?? "<unknown>"}; operandWidth={instruction.OperandWidth?.ToString() ?? "<unknown>"}; destinationType={(instruction.Destination as LocalVariable)?.Type?.FullName ?? "<unknown>"}; destinationContext={(instruction.Destination as LocalVariable)?.Type?.GetType().Name ?? "<none>"}");
                     if (method.FullName == "GCommon.GameEngine::LoadAndRun"
                         && method.UnderlyingPointer == 0x01F639E8
                         && memory.Addend == 0
@@ -1302,16 +1302,16 @@ public static class MetadataResolver
                     && method.AppContext.MetadataVersion == 24.1f
                     && (isFfnovaLoadAndRunType || isFfnovaLoadGameProcessMoveNext)
                     && IsArmV7ManagedObjectHeaderRead(instruction, method.AppContext.Binary.PointerSizeBytes)
-                    && instruction.Destination is LocalVariable classPointer
+                    && instruction.Destination is LocalVariable objectHeaderClassPointer
                     && local.Type is { } staticReceiverType
                     && IlGenerator.IsManagedReference(staticReceiverType)
                     && method.DeclaringType is { } callerType)
                 {
-                    if (classPointer.Type is not RuntimeClassTypeAnalysisContext currentRuntimeClass
+                    if (objectHeaderClassPointer.Type is not RuntimeClassTypeAnalysisContext currentRuntimeClass
                         || !currentRuntimeClass.IsVirtualDispatchOnly
                         || !ReferenceEquals(currentRuntimeClass.RepresentedType, staticReceiverType))
                     {
-                        classPointer.Type = new RuntimeClassTypeAnalysisContext(
+                        objectHeaderClassPointer.Type = new RuntimeClassTypeAnalysisContext(
                             staticReceiverType, callerType.DeclaringAssembly, isVirtualDispatchOnly: true);
                         // ResolveTypesAndFields runs virtual dispatch before field offsets.
                         // Mark this type change so its fixpoint performs another dispatch pass.
@@ -1319,7 +1319,7 @@ public static class MetadataResolver
                         if (method.ShouldTraceFfnovaSemantic)
                             Console.WriteLine(
                                 $"[FFNOVA_OBJECT_HEADER_VTABLE_TYPE] method={method.FullName}; "
-                                + $"classPointer={classPointer.Name}; staticReceiver={staticReceiverType.FullName}; "
+                                + $"classPointer={objectHeaderClassPointer.Name}; staticReceiver={staticReceiverType.FullName}; "
                                 + $"native=0x{method.UnderlyingPointer:X8}");
                     }
                     continue;
