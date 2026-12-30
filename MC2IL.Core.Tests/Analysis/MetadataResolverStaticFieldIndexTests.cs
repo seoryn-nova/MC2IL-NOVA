@@ -228,4 +228,51 @@ public class MetadataResolverStaticFieldIndexTests
         Assert.That(success, Is.False);
         Assert.That(folded.Scale, Is.EqualTo(2));
     }
+    [Test]
+    public void ComparesIndependentSzArrayContextsByElementType()
+    {
+        var stringType = _appContext.SystemTypes.SystemStringType;
+        var first = new SzArrayTypeAnalysisContext(stringType);
+        var second = new SzArrayTypeAnalysisContext(stringType);
+        var integers = new SzArrayTypeAnalysisContext(_appContext.SystemTypes.SystemInt32Type);
+
+        Assert.That(first, Is.Not.SameAs(second));
+        Assert.That(MetadataResolver.IsSameType(first, second), Is.True);
+        Assert.That(MetadataResolver.IsSameType(first, integers), Is.False);
+    }
+
+    [Test]
+    public void ComparesRankedArrayContextsByRankAndElementType()
+    {
+        var stringType = _appContext.SystemTypes.SystemStringType;
+        var rankOneA = new ArrayTypeAnalysisContext(stringType, 1);
+        var rankOneB = new ArrayTypeAnalysisContext(stringType, 1);
+        var rankTwo = new ArrayTypeAnalysisContext(stringType, 2);
+        var integerArray = new ArrayTypeAnalysisContext(_appContext.SystemTypes.SystemInt32Type, 1);
+
+        Assert.That(MetadataResolver.IsSameType(rankOneA, rankOneB), Is.True);
+        Assert.That(MetadataResolver.IsSameType(rankOneA, rankTwo), Is.False);
+        Assert.That(MetadataResolver.IsSameType(rankOneA, integerArray), Is.False);
+        Assert.That(MetadataResolver.IsSameType(
+            rankOneA, new SzArrayTypeAnalysisContext(stringType)), Is.False);
+    }
+
+    [Test]
+    public void PreservesPointerAndByRefWrapperIdentityDuringStructuralComparison()
+    {
+        var stringType = _appContext.SystemTypes.SystemStringType;
+        var pointerA = new PointerTypeAnalysisContext(stringType);
+        var pointerB = new PointerTypeAnalysisContext(stringType);
+        var pointerToInt = new PointerTypeAnalysisContext(_appContext.SystemTypes.SystemInt32Type);
+        var byRefA = new ByRefTypeAnalysisContext(stringType);
+        var byRefB = new ByRefTypeAnalysisContext(stringType);
+        var byRefToInt = new ByRefTypeAnalysisContext(_appContext.SystemTypes.SystemInt32Type);
+
+        Assert.That(MetadataResolver.IsSameType(pointerA, pointerB), Is.True);
+        Assert.That(MetadataResolver.IsSameType(pointerA, pointerToInt), Is.False);
+        Assert.That(MetadataResolver.IsSameType(byRefA, byRefB), Is.True);
+        Assert.That(MetadataResolver.IsSameType(byRefA, byRefToInt), Is.False);
+        Assert.That(MetadataResolver.IsSameType(pointerA, byRefA), Is.False);
+    }
+
 }
