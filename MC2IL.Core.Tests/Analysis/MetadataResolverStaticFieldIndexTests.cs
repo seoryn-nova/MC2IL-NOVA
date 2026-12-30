@@ -242,7 +242,7 @@ public class MetadataResolverStaticFieldIndexTests
     }
 
     [Test]
-    public void ComparesRankedArrayContextsByRankAndElementType()
+    public void KeepsRankedArrayContextsIdentityBased()
     {
         var stringType = _appContext.SystemTypes.SystemStringType;
         var rankOneA = new ArrayTypeAnalysisContext(stringType, 1);
@@ -250,7 +250,7 @@ public class MetadataResolverStaticFieldIndexTests
         var rankTwo = new ArrayTypeAnalysisContext(stringType, 2);
         var integerArray = new ArrayTypeAnalysisContext(_appContext.SystemTypes.SystemInt32Type, 1);
 
-        Assert.That(MetadataResolver.IsSameType(rankOneA, rankOneB), Is.True);
+        Assert.That(MetadataResolver.IsSameType(rankOneA, rankOneB), Is.False);
         Assert.That(MetadataResolver.IsSameType(rankOneA, rankTwo), Is.False);
         Assert.That(MetadataResolver.IsSameType(rankOneA, integerArray), Is.False);
         Assert.That(MetadataResolver.IsSameType(
@@ -258,7 +258,7 @@ public class MetadataResolverStaticFieldIndexTests
     }
 
     [Test]
-    public void PreservesPointerAndByRefWrapperIdentityDuringStructuralComparison()
+    public void KeepsPointerAndByRefWrapperContextsIdentityBased()
     {
         var stringType = _appContext.SystemTypes.SystemStringType;
         var pointerA = new PointerTypeAnalysisContext(stringType);
@@ -268,9 +268,9 @@ public class MetadataResolverStaticFieldIndexTests
         var byRefB = new ByRefTypeAnalysisContext(stringType);
         var byRefToInt = new ByRefTypeAnalysisContext(_appContext.SystemTypes.SystemInt32Type);
 
-        Assert.That(MetadataResolver.IsSameType(pointerA, pointerB), Is.True);
+        Assert.That(MetadataResolver.IsSameType(pointerA, pointerB), Is.False);
         Assert.That(MetadataResolver.IsSameType(pointerA, pointerToInt), Is.False);
-        Assert.That(MetadataResolver.IsSameType(byRefA, byRefB), Is.True);
+        Assert.That(MetadataResolver.IsSameType(byRefA, byRefB), Is.False);
         Assert.That(MetadataResolver.IsSameType(byRefA, byRefToInt), Is.False);
         Assert.That(MetadataResolver.IsSameType(pointerA, byRefA), Is.False);
     }
