@@ -35,7 +35,7 @@ public class ArmV7ClassInitThunkRecoveryTests
     [Test]
     public void DoesNotApplyPinnedUnity2018ClassInitFingerprintToLaterMetadata()
     {
-        Assert.That(MetadataResolver.IsVerifiedArmV7ClassInitHelperTarget(
+        Assert.That(MetadataInitGuardRemover.IsVerifiedArmV7ClassInitHelperTarget(
             _context, 0x00775150), Is.False);
     }
 
