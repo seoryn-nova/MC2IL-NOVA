@@ -691,7 +691,7 @@ public static class MetadataInitGuardRemover
             || !merge.Predecessors.Contains(guard)
             || !merge.Predecessors.Contains(finishedCheck)
             || !merge.Predecessors.Contains(slow))
-            return Reject("earlier static field/null-return proof failed");
+            return Reject("shape/class-pointer/CFG edge preconditions failed");
 
         // The class initializer is redundant only when a successful ldsfld of the
         // exact same static field already dominates this guard. The earlier null
@@ -711,7 +711,7 @@ public static class MetadataInitGuardRemover
             || !earlierField.Field.IsStatic
             || !MetadataResolver.IsSameType(earlierField.Field.DeclaringType, runtimeClass.RepresentedType)
             || !IsArmV7FalseReturnBlock(earlierNullPath))
-            return Reject("preheader ordering or side-effect proof failed");
+            return Reject("earlier static field/null-return proof failed");
 
         // Do not move the proof across a call, store, or another field read: the
         // already-completed static load must be the value checked on the edge into
@@ -726,7 +726,7 @@ public static class MetadataInitGuardRemover
                 .Any(instruction => instruction != earlierComparison
                     && instruction.OpCode != OpCode.Nop
                     && !IsSideEffectFree(instruction)))
-            return Reject("slow static field/null-throw/same-field proof failed");
+            return Reject("preheader ordering or side-effect proof failed");
 
         if (slow.Successors.Count != 2
             || !slow.Successors.Contains(merge)
@@ -742,21 +742,21 @@ public static class MetadataInitGuardRemover
                 { OpCode: OpCode.Move, Operands: [LocalVariable slowDestination, FieldReference slowField] }
             || !slowField.Field.IsStatic
             || !IsSameArmV7StaticField(earlierField.Field, slowField.Field))
-            return Reject("more than one call exists in duplicate cctor slow path");
+            return Reject("slow static field/null-throw/same-field proof failed");
 
         // The only call in this path must be the fingerprint-verified IL2CPP
         // Class::Init helper for this exact Il2CppClass*. No managed work or other
         // memory read may be discarded with it.
         var initCalls = slow.Instructions.Where(instruction => instruction.IsCall).ToArray();
         if (initCalls.Length > 1)
-            return Reject("remaining call is not the verified Class::Init helper for this class");
+            return Reject("more than one call exists in duplicate cctor slow path");
 
         Instruction? initCall = null;
         if (initCalls.Length == 1)
         {
             initCall = initCalls[0];
             if (!IsVerifiedArmV7ClassInitHelperCall(initCall, klass, definitions))
-                return Reject("call-free slow path lacks pinned helper fingerprint");
+                return Reject("remaining call is not the verified Class::Init helper for this class");
         }
         else if (!classInitHelperFingerprintVerified)
         {
@@ -764,7 +764,7 @@ public static class MetadataInitGuardRemover
             // earlier exact Class::Init pass may already have replaced this call
             // with Nop. The same-field load/null-check/phi proof below remains
             // mandatory; an unverified build may not use the call-free form.
-            return Reject("slow path contains an observable non-init operation");
+            return Reject("call-free slow path lacks pinned helper fingerprint");
         }
 
         var allowedSlowInstructions = new HashSet<Instruction>
@@ -777,7 +777,7 @@ public static class MetadataInitGuardRemover
                 !allowedSlowInstructions.Contains(instruction)
                 && instruction.OpCode != OpCode.Nop
                 && !IsSideEffectFree(instruction)))
-            return Reject("merge predecessor indices are inconsistent");
+            return Reject("slow path contains an observable non-init operation");
 
         // The merge phi must already carry exactly the first static-field value on
         // both fast edges, and the reloaded value only on the slow edge. This proves
@@ -786,13 +786,13 @@ public static class MetadataInitGuardRemover
         var guardPredecessorIndex = merge.Predecessors.IndexOf(guard);
         var finishedPredecessorIndex = merge.Predecessors.IndexOf(finishedCheck);
         if (slowPredecessorIndex < 0 || guardPredecessorIndex < 0 || finishedPredecessorIndex < 0)
-            return Reject("merge Phi operand count does not match predecessor count");
+            return Reject("merge predecessor indices are inconsistent");
 
         var matchingPhiFound = false;
         foreach (var phi in merge.Instructions.TakeWhile(instruction => instruction.OpCode == OpCode.Phi))
         {
             if (phi.Operands.Count != merge.Predecessors.Count + 1)
-                return Reject("merge Phi fast-edge value does not match earlier static field value");
+                return Reject("merge Phi operand count does not match predecessor count");
 
             var slowInput = FollowCopies(phi.Operands[slowPredecessorIndex + 1], definitions);
             if (!ReferenceEquals(slowInput, slowDestination))
@@ -802,17 +802,17 @@ public static class MetadataInitGuardRemover
             var finishedInput = FollowCopies(phi.Operands[finishedPredecessorIndex + 1], definitions);
             if (!ReferenceEquals(guardInput, earlierDestination)
                 || !ReferenceEquals(finishedInput, earlierDestination))
-                return Reject("no merge Phi carries the slow reload on the slow edge");
+                return Reject("merge Phi fast-edge value does not match earlier static field value");
 
             matchingPhiFound = true;
         }
 
         if (!matchingPhiFound)
-            return Reject("slow cctor region has escaping values");
+            return Reject("no merge Phi carries the slow reload on the slow edge");
 
         HashSet<Block> region = [finishedCheck, slow];
         if (HasEscapingValues(cfg, region, merge))
-            return Reject("unclassified proof failure");
+            return Reject("slow cctor region has escaping values");
 
         // Excise repairs the merge phi by dropping only the two slow-edge inputs.
         // The null-return edge behind the first field read remains untouched; the
@@ -831,18 +831,24 @@ public static class MetadataInitGuardRemover
         if (ReferenceEquals(left, right))
             return true;
 
-        // Field resolution can create multiple FieldAnalysisContext wrappers for
-        // one IL2CPP field (for example, separate CFG paths that infer the same
-        // GameFacade.CurrentGame reference). Compare its stable metadata identity,
-        // not wrapper object identity. Token alone is not global, so also require
-        // the declaring type, static bit, and resolved field offset to agree.
+        // Field resolution can create multiple wrappers for the same IL2CPP
+        // metadata field. The same backing record is definitive even when a
+        // static field has no instance-layout offset (FieldOffset == -1).
+        if (!left.IsStatic || !right.IsStatic
+            || !MetadataResolver.IsSameType(left.DeclaringType, right.DeclaringType))
+            return false;
+
+        if (left.BackingData != null && ReferenceEquals(left.BackingData, right.BackingData))
+            return true;
+
+        // Field tokens are unique within their declaring type/module. When one
+        // wrapper lacks a resolved offset, identity still follows from the
+        // metadata token and declaring type. Compare offsets only when both are
+        // known, to catch inconsistent layout resolution without rejecting
+        // otherwise identical static metadata records.
         return left.Token != 0
             && left.Token == right.Token
-            && MetadataResolver.IsSameType(left.DeclaringType, right.DeclaringType)
-            && left.IsStatic
-            && right.IsStatic
-            && left.Offset >= 0
-            && left.Offset == right.Offset;
+            && (left.Offset < 0 || right.Offset < 0 || left.Offset == right.Offset);
     }
 
     private static bool IsArmV7FalseReturnBlock(Block block)
