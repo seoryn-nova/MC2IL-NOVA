@@ -672,9 +672,8 @@ public static class MetadataInitGuardRemover
         proof = string.Empty;
         bool Reject(string reason)
         {
-            proof = reason;
             Console.WriteLine($"[ARMV7_DUPLICATE_CCTOR_PROOF_REJECT] {reason}");
-            return Reject("shape/class-pointer/CFG edge preconditions failed");
+            return false;
         }
         if (!classInitHelperFingerprintVerified
             || klass.Type is not RuntimeClassTypeAnalysisContext runtimeClass
