@@ -47,9 +47,15 @@ internal static class ArmV7IsInstanceHelperRecovery
 
     internal static bool TryRewrite(MethodAnalysisContext method, Instruction instruction)
     {
-        if (instruction.OpCode != OpCode.Call
-            || instruction.Operands.Count < 4
-            || instruction.Operands[0] is not StringLiteral { Value: HelperName })
+        if (instruction.OpCode != OpCode.Call || instruction.Operands.Count < 4)
+            return false;
+
+        var namedHelper = instruction.Operands[0] is StringLiteral { Value: HelperName };
+        var directArmV7Helper = instruction.Operands[0] is Immediate
+        {
+            UnsignedValue: FreeFire1622IsInstanceHelperAddress
+        };
+        if (!namedHelper && !directArmV7Helper)
             return false;
 
         var appContext = method.AppContext;
@@ -82,7 +88,13 @@ internal static class ArmV7IsInstanceHelperRecovery
                 FreeFire1622IsInstanceHelperAddress, nativeBytes))
             return false;
 
-        if (!TryRewriteCallShape(instruction, targetType))
+        // The ARMv7 decoder represents a direct BL to this private helper as
+        // an Immediate address, not as the helper-name StringLiteral used by
+        // exported/internal-call paths. Accept that form only after the exact
+        // 200-byte FF 1.62.2 fingerprint above has been verified.
+        if (directArmV7Helper
+            ? !TryRewriteVerifiedAddressCallShape(instruction, targetType)
+            : !TryRewriteCallShape(instruction, targetType))
             return false;
 
         if (method.ShouldTraceFfnovaSemantic)
@@ -93,18 +105,31 @@ internal static class ArmV7IsInstanceHelperRecovery
     }
 
     internal static bool TryRewriteCallShape(Instruction instruction, TypeAnalysisContext targetType)
+        => TryRewriteCallShape(instruction, targetType, allowVerifiedNativeAddress: false);
+
+    internal static bool TryRewriteVerifiedAddressCallShape(
+        Instruction instruction, TypeAnalysisContext targetType)
+        => TryRewriteCallShape(instruction, targetType, allowVerifiedNativeAddress: true);
+
+    private static bool TryRewriteCallShape(
+        Instruction instruction,
+        TypeAnalysisContext targetType,
+        bool allowVerifiedNativeAddress)
     {
         if (instruction is not
             {
                 OpCode: OpCode.Call,
                 Operands:
                 [
-                    StringLiteral { Value: HelperName },
+                    var target,
                     LocalVariable destination,
                     LocalVariable source,
                     ..
                 ]
             }
+            || !(target is StringLiteral { Value: HelperName }
+                || allowVerifiedNativeAddress
+                    && target is Immediate { UnsignedValue: FreeFire1622IsInstanceHelperAddress })
             || !MetadataResolver.IsDefinitelyReferenceType(targetType)
             || source.Type == null
             || source.Type.IsValueType
