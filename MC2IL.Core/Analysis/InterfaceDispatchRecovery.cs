@@ -255,16 +255,14 @@ public static class InterfaceDispatchRecovery
         if (!homeBlock.TryGetValue(slowCall, out var slowBlock)
             || !homeBlock.TryGetValue(vtableEntry, out var fastBlock)
             || slowBlock == fastBlock
-            || !CanReach(slowBlock, dispatchBlock)
-            || !CanReach(fastBlock, dispatchBlock)
-            || CanReach(slowBlock, fastBlock)
-            || CanReach(fastBlock, slowBlock))
+            || !CanReachBefore(slowBlock, dispatchBlock, fastBlock)
+            || !CanReachBefore(fastBlock, dispatchBlock, slowBlock))
             return false;
 
         return true;
     }
 
-    private static bool CanReach(Block start, Block target)
+    private static bool CanReachBefore(Block start, Block target, Block forbidden)
     {
         var visited = new HashSet<Block>();
         var pending = new Queue<Block>();
@@ -275,8 +273,13 @@ public static class InterfaceDispatchRecovery
             var current = pending.Dequeue();
             if (!visited.Add(current))
                 continue;
+            // Stop at the merge. A later loop iteration may legitimately visit
+            // the other definition block, but that is not an intervening write
+            // on the current path to this dispatch.
             if (current == target)
                 return true;
+            if (current == forbidden)
+                continue;
             foreach (var successor in current.Successors)
                 pending.Enqueue(successor);
         }
