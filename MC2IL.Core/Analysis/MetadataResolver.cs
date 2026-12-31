@@ -2882,7 +2882,7 @@ public static class MetadataResolver
             return false;
 
         call.OpCode = OpCode.CallVoid;
-        call.SetOperands(runClassConstructor, runtimeClass.RepresentedType);
+        call.SetOperands(runClassConstructor, representedType);
         return true;
     }
 
