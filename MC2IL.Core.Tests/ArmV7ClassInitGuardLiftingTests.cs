@@ -377,6 +377,8 @@ public class ArmV7ClassInitGuardLiftingTests
         Block Continuation,
         Instruction Branch,
         Instruction Phi,
+        LocalVariable FastValue,
+        LocalVariable SlowValue,
         Block ExtraPredecessor)
         BuildVerifiedInitializedFlagGuardGraph(
             long flagOffset = 0xBE,
@@ -448,7 +450,7 @@ public class ArmV7ClassInitGuardLiftingTests
         if (addExtraSlowPredecessor || wrongBranchTarget)
             graph.Blocks.Add(extraPredecessor);
 
-        return (graph, guard, slow, continuation, branch, phi, extraPredecessor);
+        return (graph, guard, slow, continuation, branch, phi, fastValue, slowValue, extraPredecessor);
     }
 
     [Test]
@@ -468,7 +470,7 @@ public class ArmV7ClassInitGuardLiftingTests
         Assert.That(test.Continuation.Predecessors, Is.EqualTo(new[] { test.Slow }));
         Assert.That(test.Phi.Operands.Count, Is.EqualTo(2));
         Assert.That(test.Phi.Operands[0], Is.SameAs(test.Phi.Destination));
-        Assert.That(test.Phi.Operands[1], Is.SameAs(test.Phi.Operands[2]));
+        Assert.That(test.Phi.Operands[1], Is.SameAs(test.SlowValue));
     }
 
     [Test]
