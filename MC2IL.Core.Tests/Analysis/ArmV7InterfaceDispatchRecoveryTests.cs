@@ -18,7 +18,7 @@ public class ArmV7InterfaceDispatchRecoveryTests
         Instruction SlowCall, Instruction FastEntry, Block DispatchBlock,
         Dictionary<Instruction, Block> HomeBlocks,
         Dictionary<LocalVariable, List<Instruction>> AllDefinitions)
-        BuildSplitPathGraph(bool mutuallyExclusive)
+        BuildSplitPathGraph(bool mutuallyExclusive, bool loopAfterDispatch = false)
     {
         var condition = Local("condition");
         var invokeData = Local("invokeData");
@@ -45,8 +45,7 @@ public class ArmV7InterfaceDispatchRecoveryTests
                 fastLabel,
                 fastEntry,
                 new(8, OpCode.Jump, dispatchLabel),
-                dispatchLabel,
-                new(10, OpCode.Nop)
+                dispatchLabel
             }
             : new List<Instruction>
             {
@@ -56,9 +55,21 @@ public class ArmV7InterfaceDispatchRecoveryTests
                 fastLabel,
                 fastEntry,
                 new(8, OpCode.Jump, dispatchLabel),
-                dispatchLabel,
-                new(10, OpCode.Nop)
+                dispatchLabel
             };
+
+        if (loopAfterDispatch)
+        {
+            // The merged dispatch may loop back to either branch on a later
+            // iteration. Those later visits must not invalidate current-iteration
+            // branch exclusivity.
+            instructions.Add(new Instruction(10, OpCode.ConditionalJump, slowLabel, condition));
+            instructions.Add(new Instruction(11, OpCode.Jump, fastLabel));
+        }
+        else
+        {
+            instructions.Add(new Instruction(10, OpCode.Nop));
+        }
 
         var graph = new ISILControlFlowGraph(instructions);
         var homeBlocks = graph.Blocks
@@ -79,6 +90,20 @@ public class ArmV7InterfaceDispatchRecoveryTests
     {
         var (_, invokeData, expectedSlowCall, expectedFastEntry, dispatchBlock,
             homeBlocks, definitions) = BuildSplitPathGraph(mutuallyExclusive: true);
+
+        Assert.That(InterfaceDispatchRecovery.TryMatchArmV7SplitPathDefinitions(
+            invokeData, definitions, homeBlocks, dispatchBlock,
+            out var slowCall, out var vtableEntry), Is.True);
+        Assert.That(slowCall, Is.SameAs(expectedSlowCall));
+        Assert.That(vtableEntry, Is.SameAs(expectedFastEntry));
+    }
+
+    [Test]
+    public void AcceptsExclusiveDefinitionsWhenTheMergeLoopsBackToEitherBranch()
+    {
+        var (_, invokeData, expectedSlowCall, expectedFastEntry, dispatchBlock,
+            homeBlocks, definitions) =
+            BuildSplitPathGraph(mutuallyExclusive: true, loopAfterDispatch: true);
 
         Assert.That(InterfaceDispatchRecovery.TryMatchArmV7SplitPathDefinitions(
             invokeData, definitions, homeBlocks, dispatchBlock,
