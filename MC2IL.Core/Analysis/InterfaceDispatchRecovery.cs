@@ -73,6 +73,7 @@ public static class InterfaceDispatchRecovery
         var cfg = method.ControlFlowGraph!;
 
         var definitions = new Dictionary<LocalVariable, Instruction>();
+        var allDefinitions = new Dictionary<LocalVariable, List<Instruction>>();
         var homeBlock = new Dictionary<Instruction, Block>();
 
         foreach (var block in cfg.Blocks)
@@ -81,7 +82,12 @@ public static class InterfaceDispatchRecovery
             {
                 homeBlock[instruction] = block;
                 if (instruction.Destination is LocalVariable destination)
+                {
                     definitions[destination] = instruction;
+                    if (!allDefinitions.TryGetValue(destination, out var destinationDefinitions))
+                        allDefinitions[destination] = destinationDefinitions = [];
+                    destinationDefinitions.Add(instruction);
+                }
             }
         }
 
@@ -94,11 +100,16 @@ public static class InterfaceDispatchRecovery
                 if (instruction.OpCode is not (OpCode.IndirectCall or OpCode.IndirectJump))
                     continue;
 
-                if (MatchDispatch(method, instruction, definitions, homeBlock) is not { } match)
+                if (MatchDispatch(method, instruction, definitions, allDefinitions, homeBlock) is not { } match)
                     continue;
 
                 RewriteDispatch(method, instruction, block, match, definitions);
-                TryExciseLookup(cfg, match, definitions, homeBlock);
+                // AArch32 IL2CPP sometimes reuses the same lifted register/local for
+                // mutually exclusive slow-helper and fast-vtable definitions instead of
+                // materializing a Phi. Keep the slow helper in that form: it is the
+                // runtime interface-mismatch exception path and cannot be excised safely.
+                if (match.InvokeDataPhi != null && match.Merge != null)
+                    TryExciseLookup(cfg, match, definitions, homeBlock);
                 changed = true;
             }
         }
@@ -111,12 +122,18 @@ public static class InterfaceDispatchRecovery
 
     private record struct Match(
         MethodAnalysisContext Resolved,
-        Instruction InvokeDataPhi,
-        Block Merge,
+        LocalVariable InvokeDataLocal,
+        Instruction? InvokeDataPhi,
+        Block? Merge,
         Instruction SlowCall,
         LocalVariable KlassLocal);
 
-    private static Match? MatchDispatch(MethodAnalysisContext method, Instruction dispatch, Dictionary<LocalVariable, Instruction> definitions, Dictionary<Instruction, Block> homeBlock)
+    private static Match? MatchDispatch(
+        MethodAnalysisContext method,
+        Instruction dispatch,
+        Dictionary<LocalVariable, Instruction> definitions,
+        IReadOnlyDictionary<LocalVariable, List<Instruction>> allDefinitions,
+        Dictionary<Instruction, Block> homeBlock)
     {
         if (dispatch.Operands.Count == 0)
             return null;
@@ -137,16 +154,36 @@ public static class InterfaceDispatchRecovery
         if (targetLoad is not { Index: null, Scale: 0, Addend: 0, Base: LocalVariable invokeData })
             return null;
 
-        if (Definition(definitions, invokeData) is not { OpCode: OpCode.Phi, Operands: [_, LocalVariable first, LocalVariable second] } phi)
-            return null;
+        Instruction? invokeDataPhi = null;
+        Block? merge = null;
+        Instruction? slowCall;
+        Instruction? vtableEntry;
 
-        var firstDefinition = Definition(definitions, first);
-        var secondDefinition = Definition(definitions, second);
+        if (Definition(definitions, invokeData) is
+            { OpCode: OpCode.Phi, Operands: [_, LocalVariable first, LocalVariable second] } phi)
+        {
+            var firstDefinition = Definition(definitions, first);
+            var secondDefinition = Definition(definitions, second);
 
-        var slowCall = firstDefinition is { OpCode: OpCode.Call }
-            ? firstDefinition
-            : secondDefinition is { OpCode: OpCode.Call } ? secondDefinition : null;
-        var vtableEntry = ReferenceEquals(slowCall, firstDefinition) ? secondDefinition : firstDefinition;
+            slowCall = firstDefinition is { OpCode: OpCode.Call }
+                ? firstDefinition
+                : secondDefinition is { OpCode: OpCode.Call } ? secondDefinition : null;
+            vtableEntry = ReferenceEquals(slowCall, firstDefinition) ? secondDefinition : firstDefinition;
+            invokeDataPhi = phi;
+            if (!homeBlock.TryGetValue(phi, out merge))
+                return null;
+        }
+        else
+        {
+            // The Free Fire 1.62.2 ARMv7 code often assigns VirtualInvokeData* to
+            // the same physical-register local in two exclusive branches: the slow
+            // GetInterfaceInvokeData helper and the inlined klass->vtable calculation.
+            // It does not always create the Phi that the AArch64 path uses.
+            if (!isArmV7 || !TryMatchArmV7SplitPathDefinitions(
+                    invokeData, allDefinitions, homeBlock, homeBlock[dispatch],
+                    out slowCall, out vtableEntry))
+                return null;
+        }
 
         // The ARMv7 slow path must be the exact Unity 2018.4 helper from the
         // original game image. Other call targets are not treated as interface lookup.
@@ -181,10 +218,69 @@ public static class InterfaceDispatchRecovery
         if (ResolveInterfaceSlot(declaringInterface, slot) is not { } resolved)
             return null;
 
-        if (!homeBlock.TryGetValue(phi, out var merge))
-            return null;
+        return new Match(resolved, invokeData, invokeDataPhi, merge, slowCall, klassLocal);
+    }
 
-        return new Match(resolved, phi, merge, slowCall, klassLocal);
+    internal static bool TryMatchArmV7SplitPathDefinitions(
+        LocalVariable invokeData,
+        IReadOnlyDictionary<LocalVariable, List<Instruction>> allDefinitions,
+        Dictionary<Instruction, Block> homeBlock,
+        Block dispatchBlock,
+        out Instruction slowCall,
+        out Instruction vtableEntry)
+    {
+        slowCall = null!;
+        vtableEntry = null!;
+
+        if (!allDefinitions.TryGetValue(invokeData, out var definitions) || definitions.Count != 2)
+            return false;
+
+        var slowCalls = definitions.Where(instruction =>
+            instruction.OpCode == OpCode.Call
+            && ReferenceEquals(instruction.Destination, invokeData)
+            && instruction.Operands.Count >= 5
+            && instruction.Operands[0] is Immediate target
+            && target.UnsignedValue == ArmV7InterfaceInvokeSlowPathAddress).ToArray();
+        var vtableEntries = definitions.Where(instruction =>
+            instruction.OpCode == OpCode.Add
+            && ReferenceEquals(instruction.Destination, invokeData)
+            && instruction.Operands is [LocalVariable, _, Immediate]).ToArray();
+
+        if (slowCalls.Length != 1 || vtableEntries.Length != 1)
+            return false;
+
+        slowCall = slowCalls[0];
+        vtableEntry = vtableEntries[0];
+        if (!homeBlock.TryGetValue(slowCall, out var slowBlock)
+            || !homeBlock.TryGetValue(vtableEntry, out var fastBlock)
+            || slowBlock == fastBlock
+            || !CanReach(slowBlock, dispatchBlock)
+            || !CanReach(fastBlock, dispatchBlock)
+            || CanReach(slowBlock, fastBlock)
+            || CanReach(fastBlock, slowBlock))
+            return false;
+
+        return true;
+    }
+
+    private static bool CanReach(Block start, Block target)
+    {
+        var visited = new HashSet<Block>();
+        var pending = new Queue<Block>();
+        pending.Enqueue(start);
+
+        while (pending.Count > 0)
+        {
+            var current = pending.Dequeue();
+            if (!visited.Add(current))
+                continue;
+            if (current == target)
+                return true;
+            foreach (var successor in current.Successors)
+                pending.Enqueue(successor);
+        }
+
+        return false;
     }
 
     private static TypeAnalysisContext? ResolveInterfaceType(
@@ -389,7 +485,7 @@ public static class InterfaceDispatchRecovery
         {
             if (dispatch.Operands[i] is not LocalVariable argument
                 || Definition(definitions, argument) is not { OpCode: OpCode.Move, Operands: [_, MemoryOperand { Index: null, Scale: 0, Base: LocalVariable loadBase } load] }
-                || !ReferenceEquals(Definition(definitions, loadBase), match.InvokeDataPhi))
+                || !ReferenceEquals(loadBase, match.InvokeDataLocal))
                 continue;
 
             if (load.Addend == methodInfoOffset && assembly != null)
