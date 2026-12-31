@@ -528,6 +528,66 @@ public class ArmV7ClassInitGuardLiftingTests
     }
 
     [Test]
+    public void RemovesDuplicateClassInitWhenEarlierNullReturnUsesArmV7RegisterRestoreEpilogue()
+    {
+        var test = BuildDominatedStaticFieldCctorGraph(useSameSlowField: true);
+        var returnValue = new LocalVariable(
+            "returnValue", new Register(0, "r0"), _appContext.SystemTypes.SystemInt32Type);
+        var restoredR4 = new LocalVariable(
+            "restoredR4", new Register(4, "r4"), _appContext.SystemTypes.SystemInt32Type);
+        var restoredSl = new LocalVariable(
+            "restoredSl", new Register(10, "sl"), _appContext.SystemTypes.SystemInt32Type);
+        var restoredFp = new LocalVariable(
+            "restoredFp", new Register(11, "fp"), _appContext.SystemTypes.SystemInt32Type);
+        var savedR4 = new LocalVariable(
+            "savedR4", new Register(-16, "stack_-10"), _appContext.SystemTypes.SystemInt32Type);
+        var savedSl = new LocalVariable(
+            "savedSl", new Register(-12, "stack_-C"), _appContext.SystemTypes.SystemInt32Type);
+        var savedFp = new LocalVariable(
+            "savedFp", new Register(-8, "stack_-8"), _appContext.SystemTypes.SystemInt32Type);
+
+        test.EarlierNull.Instructions.Clear();
+        test.EarlierNull.Instructions.Add(new Instruction(20, OpCode.Move, returnValue, new Immediate(0)));
+        test.EarlierNull.Instructions.Add(new Instruction(21, OpCode.Move, restoredR4, savedR4));
+        test.EarlierNull.Instructions.Add(new Instruction(22, OpCode.Move, restoredSl, savedSl));
+        test.EarlierNull.Instructions.Add(new Instruction(23, OpCode.Move, restoredFp, savedFp));
+        test.EarlierNull.Instructions.Add(new Instruction(24, OpCode.Return, returnValue));
+
+        MetadataInitGuardRemover.RemoveArmV7CctorGuards(
+            test.Graph, hasCctorFlagOffset: 0xBF, cctorFinishedOffset: 0x70,
+            classInitHelperFingerprintVerified: true);
+
+        Assert.That(test.Graph.Blocks, Does.Not.Contain(test.Finished));
+        Assert.That(test.Graph.Blocks, Does.Not.Contain(test.Slow));
+        Assert.That(test.Graph.Blocks, Does.Contain(test.EarlierNull),
+            "The original ARMv7 false-return path and its register restores must remain intact.");
+        Assert.That(test.EarlierNull.Instructions, Has.Count.EqualTo(5));
+        Assert.That(test.EarlierNull.Instructions[^1].OpCode, Is.EqualTo(OpCode.Return));
+        Assert.That(test.Guard.Instructions[^1].OpCode, Is.EqualTo(OpCode.Jump));
+    }
+
+    [Test]
+    public void KeepsDuplicateClassInitWhenEarlierNullReturnEpilogueContainsAnUnrelatedCall()
+    {
+        var test = BuildDominatedStaticFieldCctorGraph(useSameSlowField: true);
+        var returnValue = new LocalVariable(
+            "returnValue", new Register(0, "r0"), _appContext.SystemTypes.SystemInt32Type);
+        test.EarlierNull.Instructions.Clear();
+        test.EarlierNull.Instructions.Add(new Instruction(20, OpCode.Move, returnValue, new Immediate(0)));
+        test.EarlierNull.Instructions.Add(new Instruction(21, OpCode.CallVoid, new Immediate(0x12345678)));
+        test.EarlierNull.Instructions.Add(new Instruction(22, OpCode.Return, returnValue));
+
+        MetadataInitGuardRemover.RemoveArmV7CctorGuards(
+            test.Graph, hasCctorFlagOffset: 0xBF, cctorFinishedOffset: 0x70,
+            classInitHelperFingerprintVerified: true);
+
+        Assert.That(test.Graph.Blocks, Does.Contain(test.Finished));
+        Assert.That(test.Graph.Blocks, Does.Contain(test.Slow));
+        Assert.That(test.FlagLoad.OpCode, Is.EqualTo(OpCode.Move));
+        Assert.That(test.Guard.Instructions[^1].OpCode, Is.EqualTo(OpCode.ConditionalJump));
+    }
+
+    [Test]
     public void RemovesDuplicateClassInitPathWhenHelperWasAlreadyElidedButSameFieldProofRemains()
     {
         var test = BuildDominatedStaticFieldCctorGraph(
