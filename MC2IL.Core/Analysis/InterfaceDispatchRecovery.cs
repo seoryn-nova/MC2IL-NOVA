@@ -135,8 +135,18 @@ public static class InterfaceDispatchRecovery
         IReadOnlyDictionary<LocalVariable, List<Instruction>> allDefinitions,
         Dictionary<Instruction, Block> homeBlock)
     {
+        void Trace(string stage, string details)
+        {
+            if (method.DeclaringType?.FullName == "GCommon.ConfigDataManager"
+                && method.Name == "ParseCSV")
+                Console.WriteLine($"[FFNOVA_INTERFACE_MATCH] stage={stage}; dispatch={dispatch}; {details}");
+        }
+
         if (dispatch.Operands.Count == 0)
+        {
+            Trace("EMPTY_DISPATCH", "no operands");
             return null;
+        }
 
         var pointerSize = method.AppContext.Binary.PointerSizeBytes;
         var isArmV7 = pointerSize == 4;
@@ -152,7 +162,10 @@ public static class InterfaceDispatchRecovery
         };
 
         if (targetLoad is not { Index: null, Scale: 0, Addend: 0, Base: LocalVariable invokeData })
+        {
+            Trace("TARGET_LOAD_SHAPE", $"operand0={dispatch.Operands[0]}; definition={(dispatch.Operands[0] is LocalVariable localTarget && Definition(definitions, localTarget) is { } targetDefinition ? targetDefinition.ToString() : "<none>")}; extracted={targetLoad}");
             return null;
+        }
 
         Instruction? invokeDataPhi = null;
         Block merge;
@@ -182,27 +195,46 @@ public static class InterfaceDispatchRecovery
             if (!isArmV7 || !TryMatchArmV7SplitPathDefinitions(
                     invokeData, allDefinitions, homeBlock, homeBlock[dispatch],
                     out slowCall, out vtableEntry))
+            {
+                var candidateText = allDefinitions.TryGetValue(invokeData, out var candidates)
+                    ? string.Join(" || ", candidates.Select(candidate =>
+                        $"B{(homeBlock.TryGetValue(candidate, out var candidateBlock) ? candidateBlock.ID : -1)}:{candidate}; dest={candidate.Destination}; operands={string.Join(",", candidate.Operands)}"))
+                    : "<no-definitions>";
+                Trace("SPLIT_PATH", $"invokeData={invokeData}; dispatchBlock=B{homeBlock[dispatch].ID}; definitions={candidateText}");
                 return null;
+            }
             merge = homeBlock[dispatch];
         }
 
         // The ARMv7 slow path must be the exact Unity 2018.4 helper from the
         // original game image. Other call targets are not treated as interface lookup.
         if (slowCall is not { OpCode: OpCode.Call, Operands.Count: >= 5, Operands: [Immediate slowTarget, ..] })
+        {
+            Trace("SLOW_CALL_SHAPE", $"slowCall={slowCall}");
             return null;
+        }
         if (isArmV7 && !IsVerifiedArmV7InterfaceInvokeSlowPath(method.AppContext, slowTarget.UnsignedValue))
+        {
+            Trace("SLOW_CALL_FINGERPRINT", $"target=0x{slowTarget.UnsignedValue:X}; instruction={slowCall}");
             return null;
+        }
 
         var declaringInterface = ResolveInterfaceType(slowCall.Operands[3], definitions);
         if (declaringInterface == null
             || declaringInterface is RuntimeMethodInfoAnalysisContext
             || !(declaringInterface is GenericInstanceTypeAnalysisContext { GenericType.IsInterface: true }
                 || declaringInterface.IsInterface))
+        {
+            Trace("INTERFACE_TYPE", $"operand={slowCall.Operands[3]}; localType={(slowCall.Operands[3] as LocalVariable)?.Type?.GetType().Name}:{(slowCall.Operands[3] as LocalVariable)?.Type?.FullName}; resolved={declaringInterface?.GetType().Name}:{declaringInterface?.FullName}");
             return null;
+        }
 
         var slotValue = ResolveSlotArgument(slowCall.Operands[4], definitions);
         if (slotValue is not { } slot || slot < 0 || slot > ushort.MaxValue)
+        {
+            Trace("SLOT", $"operand={slowCall.Operands[4]}; resolved={slotValue}");
             return null;
+        }
 
         // Unity 2018.4 ARMv7 uses 8-byte VirtualInvokeData entries and a 0xC0
         // vtable base. The call-site often folds (slot * 8) into the final
@@ -214,10 +246,17 @@ public static class InterfaceDispatchRecovery
             ? MatchArmV7VTableEntryChain(definitions, vtableEntry, slot, vtableOffset, invokeDataShift, invokeDataSize)
             : MatchVTableEntryChain(definitions, vtableEntry, slot, vtableOffset);
         if (klassLocal == null)
+        {
+            Trace("VTABLE_CHAIN", $"vtableEntry={vtableEntry}; slowCall={slowCall}; slot={slot}; definitions={string.Join(" || ", definitions.Where(pair => ReferenceEquals(pair.Value, vtableEntry) || pair.Value.OpCode is OpCode.Add or OpCode.ShiftLeft or OpCode.Move).Take(20).Select(pair => $"{pair.Key}={pair.Value}"))}");
             return null;
+        }
 
         if (ResolveInterfaceSlot(declaringInterface, slot) is not { } resolved)
+        {
+            Trace("INTERFACE_SLOT", $"interface={declaringInterface.FullName}; slot={slot}; generic={declaringInterface.GetType().Name}");
             return null;
+        }
+        Trace("MATCHED", $"interface={declaringInterface.FullName}; slot={slot}; method={resolved.FullNameWithSignature}; invokeData={invokeData}; klass={klassLocal}; slowCall={slowCall}; fastEntry={vtableEntry}");
 
         return new Match(resolved, invokeData, invokeDataPhi, merge, slowCall, klassLocal);
     }
