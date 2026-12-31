@@ -25,6 +25,62 @@ public class IlGeneratorTests
     }
 
     [Test]
+    public void IsInstanceUnwrapsRuntimeClassTargetAndEmitsManagedReferenceLocal()
+    {
+        var appContext = MC2ILApi.CurrentAppContext!;
+        var systemTypes = appContext.SystemTypes;
+        var ownerContext = new InjectedTypeAnalysisContext(
+            systemTypes.SystemObjectType.DeclaringAssembly,
+            "Tests", "RuntimeClassIsInstance", systemTypes.SystemObjectType,
+            ReflectionTypeAttributes.Public);
+        var callerContext = new InjectedMethodAnalysisContext(
+            ownerContext, "EmitRuntimeClassIsInstance", systemTypes.SystemVoidType,
+            ReflectionMethodAttributes.Public | ReflectionMethodAttributes.Static, []);
+
+        var source = new LocalVariable("source", new Register(null, "r1"), systemTypes.SystemObjectType);
+        var runtimeClass = new RuntimeClassTypeAnalysisContext(
+            systemTypes.SystemStringType, systemTypes.SystemObjectType.DeclaringAssembly);
+        var result = new LocalVariable("result", new Register(null, "r0"), runtimeClass);
+        var isInstance = new Instruction(1, OpCode.IsInstance, result, source, runtimeClass);
+        callerContext.ControlFlowGraph = new ISILControlFlowGraph([
+            new Instruction(0, OpCode.Move, source, new StringLiteral("DPI: ")),
+            isInstance,
+            new Instruction(2, OpCode.Return)
+        ]);
+        callerContext.Locals = [source, result];
+        callerContext.ParameterLocals = [];
+        callerContext.AnalysisWarnings = [];
+
+        var module = new ModuleDefinition("RuntimeClassIsInstance.dll",
+            new AssemblyReference("mscorlib", new Version(4, 0, 0, 0)));
+        var ownerDefinition = new TypeDefinition("Tests", "RuntimeClassIsInstance",
+            TypeAttributes.Public | TypeAttributes.Class,
+            module.CorLibTypeFactory.Object.ToTypeDefOrRef());
+        module.TopLevelTypes.Add(ownerDefinition);
+        ownerContext.PutExtraData("AsmResolverType", ownerDefinition);
+
+        var callerDefinition = new MethodDefinition("EmitRuntimeClassIsInstance",
+            MethodAttributes.Public | MethodAttributes.Static,
+            MethodSignature.CreateStatic(module.CorLibTypeFactory.Void));
+        ownerDefinition.Methods.Add(callerDefinition);
+        callerContext.PutExtraData("AsmResolverMethod", callerDefinition);
+
+        IlGenerator.GenerateIl(callerContext, callerDefinition);
+
+        Assert.That(isInstance.Operands[2], Is.SameAs(systemTypes.SystemStringType),
+            "CIL isinst must target the represented managed type, not Il2CppClass/System.IntPtr.");
+        Assert.That(result.Type, Is.SameAs(systemTypes.SystemStringType),
+            "the isinst result local must have an object-reference signature.");
+
+        var body = callerDefinition.CilMethodBody!;
+        var isinst = body.Instructions.Single(instruction => instruction.OpCode == CilOpCodes.Isinst);
+        Assert.That(isinst.Operand?.ToString(), Does.Contain("String"));
+        Assert.That(body.LocalVariables.Any(local => local.VariableType.FullName == "System.String"), Is.True,
+            "the result local must be emitted as System.String, not native int.");
+        Assert.That(body.ComputeMaxStack(), Is.GreaterThanOrEqualTo(1));
+    }
+
+    [Test]
     public void CSharpIlGenerationPrunesDetachedBlocksBeforeEmittingNativeMemoryReads()
     {
         var appContext = MC2ILApi.CurrentAppContext!;
