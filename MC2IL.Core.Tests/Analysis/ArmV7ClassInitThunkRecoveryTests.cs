@@ -53,6 +53,112 @@ public class ArmV7ClassInitThunkRecoveryTests
     }
 
     [Test]
+    public void ElidesClassInitOnlyWhenNextObservableAccessIsStaticFieldOnSameType()
+    {
+        var owner = _context.Assemblies.SelectMany(assembly => assembly.Types)
+            .First(type => type.Fields.Any(field => field.IsStatic));
+        var field = owner.Fields.First(candidate => candidate.IsStatic);
+        var runtimeClass = new RuntimeClassTypeAnalysisContext(owner, owner.DeclaringAssembly);
+        var classPointer = new LocalVariable("klass", new Register(null, "r0"), runtimeClass);
+        var result = new LocalVariable("rawReturn", new Register(null, "r0"));
+        var staticOwner = new LocalVariable("staticOwner", new Register(null, "r2"), owner);
+        var call = new Instruction(20, OpCode.Call,
+            new Immediate(0x00775150), result, classPointer, new Immediate(0));
+        var typeToken = new Instruction(22, OpCode.Move,
+            new LocalVariable("typeToken", new Register(null, "r1")), owner);
+        var staticRead = new Instruction(23, OpCode.Move,
+            new LocalVariable("value", new Register(null, "r3")),
+            new FieldReference(field, staticOwner, field.Offset));
+        var instructions = new[]
+        {
+            call,
+            new Instruction(21, OpCode.Nop),
+            typeToken,
+            staticRead
+        };
+
+        Assert.That(MetadataResolver.TryElideArmV7ClassInitCallBeforeStaticField(
+            call, instructions), Is.True);
+        Assert.That(call.OpCode, Is.EqualTo(OpCode.Nop));
+        Assert.That(call.Operands, Is.Empty);
+    }
+
+    [Test]
+    public void DoesNotElideClassInitAcrossObservableCall()
+    {
+        var owner = _context.Assemblies.SelectMany(assembly => assembly.Types)
+            .First(type => type.Fields.Any(field => field.IsStatic));
+        var field = owner.Fields.First(candidate => candidate.IsStatic);
+        var runtimeClass = new RuntimeClassTypeAnalysisContext(owner, owner.DeclaringAssembly);
+        var classPointer = new LocalVariable("klass", new Register(null, "r0"), runtimeClass);
+        var result = new LocalVariable("rawReturn", new Register(null, "r0"));
+        var staticOwner = new LocalVariable("staticOwner", new Register(null, "r2"), owner);
+        var call = new Instruction(30, OpCode.Call,
+            new Immediate(0x00775150), result, classPointer, new Immediate(0));
+        var staticRead = new Instruction(33, OpCode.Move,
+            new LocalVariable("value", new Register(null, "r3")),
+            new FieldReference(field, staticOwner, field.Offset));
+        var instructions = new[]
+        {
+            call,
+            new Instruction(31, OpCode.Nop),
+            new Instruction(32, OpCode.CallVoid, new Immediate(0x12345678)),
+            staticRead
+        };
+
+        Assert.That(MetadataResolver.TryElideArmV7ClassInitCallBeforeStaticField(
+            call, instructions), Is.False);
+        Assert.That(call.OpCode, Is.EqualTo(OpCode.Call));
+    }
+
+    [Test]
+    public void DoesNotElideClassInitWhenRuntimeClassIsOnlyVirtualDispatchUpperBound()
+    {
+        var owner = _context.Assemblies.SelectMany(assembly => assembly.Types)
+            .First(type => type.Fields.Any(field => field.IsStatic));
+        var field = owner.Fields.First(candidate => candidate.IsStatic);
+        var runtimeClass = new RuntimeClassTypeAnalysisContext(
+            owner, owner.DeclaringAssembly, isVirtualDispatchOnly: true);
+        var classPointer = new LocalVariable("klass", new Register(null, "r0"), runtimeClass);
+        var result = new LocalVariable("rawReturn", new Register(null, "r0"));
+        var staticOwner = new LocalVariable("staticOwner", new Register(null, "r2"), owner);
+        var call = new Instruction(40, OpCode.Call,
+            new Immediate(0x00775150), result, classPointer, new Immediate(0));
+        var staticRead = new Instruction(42, OpCode.Move,
+            new LocalVariable("value", new Register(null, "r3")),
+            new FieldReference(field, staticOwner, field.Offset));
+        var instructions = new[] { call, staticRead };
+
+        Assert.That(MetadataResolver.TryElideArmV7ClassInitCallBeforeStaticField(
+            call, instructions), Is.False);
+        Assert.That(call.OpCode, Is.EqualTo(OpCode.Call));
+    }
+
+    [Test]
+    public void DoesNotElideClassInitWhenNativeResultIsObserved()
+    {
+        var owner = _context.Assemblies.SelectMany(assembly => assembly.Types)
+            .First(type => type.Fields.Any(field => field.IsStatic));
+        var field = owner.Fields.First(candidate => candidate.IsStatic);
+        var runtimeClass = new RuntimeClassTypeAnalysisContext(owner, owner.DeclaringAssembly);
+        var classPointer = new LocalVariable("klass", new Register(null, "r0"), runtimeClass);
+        var result = new LocalVariable("rawReturn", new Register(null, "r0"));
+        var staticOwner = new LocalVariable("staticOwner", new Register(null, "r2"), owner);
+        var call = new Instruction(50, OpCode.Call,
+            new Immediate(0x00775150), result, classPointer, new Immediate(0));
+        var resultUse = new Instruction(51, OpCode.Move,
+            new LocalVariable("observed", new Register(null, "r1")), result);
+        var staticRead = new Instruction(52, OpCode.Move,
+            new LocalVariable("value", new Register(null, "r3")),
+            new FieldReference(field, staticOwner, field.Offset));
+        var instructions = new[] { call, resultUse, staticRead };
+
+        Assert.That(MetadataResolver.TryElideArmV7ClassInitCallBeforeStaticField(
+            call, instructions), Is.False);
+        Assert.That(call.OpCode, Is.EqualTo(OpCode.Call));
+    }
+
+    [Test]
     public void RejectsClassInitRewriteWhenClassPointerIsNotProven()
     {
         var ordinaryObject = new LocalVariable("ordinaryObject",
