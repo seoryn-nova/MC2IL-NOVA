@@ -128,6 +128,24 @@ public static class MetadataInitGuardRemover
             metadataVersion: method.AppContext.MetadataVersion,
             classInitHelperFingerprintVerified: classInitHelperFingerprintVerified);
 
+
+    // Field/type propagation turns the same static storage loads into FieldReferences.
+    // Re-run the narrow ARMv7 cctor guard recognizer once at that point so it can prove
+    // duplicated slow-path reads against the actual managed field identity.
+    internal static bool RemoveVerifiedArmV7CctorGuardsAfterFieldResolution(MethodAnalysisContext method)
+    {
+        if (method.AppContext.MetadataVersion != 24.1f
+            || method.AppContext.InstructionSet is not ArmV7InstructionSet
+            || !method.AppContext.Binary.is32Bit
+            || !HasArmV7ClassInitHelperFingerprint(method))
+            return false;
+
+        var before = method.ControlFlowGraph!.Blocks.Count;
+        RemoveArmV7CctorGuards(method, hasCctorFlagOffset: 0xBF, cctorFinishedOffset: 0x70,
+            classInitHelperFingerprintVerified: true);
+        return method.ControlFlowGraph.Blocks.Count < before;
+    }
+
     private static void RemoveArmV7CctorGuardsCore(
         ISILControlFlowGraph cfg, long hasCctorFlagOffset, long cctorFinishedOffset,
         bool traceTarget, float metadataVersion, bool classInitHelperFingerprintVerified)
