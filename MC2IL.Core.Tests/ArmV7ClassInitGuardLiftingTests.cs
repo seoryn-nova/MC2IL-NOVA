@@ -372,6 +372,141 @@ public class ArmV7ClassInitGuardLiftingTests
 
     private (
         ISILControlFlowGraph Graph,
+        Block Guard,
+        Block Slow,
+        Block Continuation,
+        Instruction Branch,
+        Instruction Phi,
+        Block ExtraPredecessor)
+        BuildVerifiedInitializedFlagGuardGraph(
+            long flagOffset = 0xBE,
+            long mask = 1,
+            bool addSlowSideEffect = false,
+            bool addExtraSlowPredecessor = false,
+            bool wrongBranchTarget = false)
+    {
+        var graph = new ISILControlFlowGraph(new System.Collections.Generic.List<Instruction>());
+        graph.Blocks.Clear();
+
+        var guard = new Block { ID = 101 };
+        var slow = new Block { ID = 102 };
+        var continuation = new Block { ID = 103 };
+        var exit = new Block { ID = 104 };
+        var extraPredecessor = new Block { ID = 105 };
+
+        var classPointer = new LocalVariable(
+            "runtimeClass", new Register(5, "r5"), _appContext.SystemTypes.SystemObjectType);
+        var flag = Local("initializedFlag");
+        var masked = Local("maskedFlag");
+        var comparison = Local("zeroComparison");
+        var predicate = Local("branchPredicate");
+
+        guard.Instructions.Add(new Instruction(1, OpCode.Move, flag,
+            new MemoryOperand(classPointer, null, flagOffset)) { MemoryAccessSize = 1 });
+        guard.Instructions.Add(new Instruction(2, OpCode.And, masked, flag, new Immediate(mask)));
+        guard.Instructions.Add(new Instruction(3, OpCode.CheckEqual,
+            comparison, masked, new Immediate(0)));
+        guard.Instructions.Add(new Instruction(4, OpCode.Not, predicate, comparison));
+        var branchTarget = wrongBranchTarget ? extraPredecessor : continuation;
+        var branch = new Instruction(5, OpCode.ConditionalJump, branchTarget, predicate);
+        guard.Instructions.Add(branch);
+
+        var classInitCall = new Instruction(
+            6, OpCode.CallVoid,
+            RuntimeHelpersRunClassConstructorReference.Instance,
+            _appContext.SystemTypes.SystemObjectType);
+        slow.Instructions.Add(classInitCall);
+        if (addSlowSideEffect)
+            slow.Instructions.Insert(0, new Instruction(7, OpCode.CallVoid, new Immediate(0x12345678)));
+
+        var fastValue = Local("fastValue");
+        var slowValue = Local("slowValue");
+        var mergedValue = Local("mergedValue");
+        var phi = new Instruction(8, OpCode.Phi, mergedValue, fastValue, slowValue);
+        continuation.Instructions.Add(phi);
+        continuation.Instructions.Add(new Instruction(9, OpCode.Return, mergedValue));
+        
+        guard.Successors.AddRange([continuation, slow]);
+        continuation.Predecessors.Add(guard);
+        slow.Predecessors.Add(guard);
+        slow.Successors.Add(continuation);
+        continuation.Predecessors.Add(slow);
+        continuation.Successors.Add(exit);
+        exit.Predecessors.Add(continuation);
+
+        if (addExtraSlowPredecessor)
+        {
+            extraPredecessor.Successors.Add(slow);
+            slow.Predecessors.Add(extraPredecessor);
+        }
+        if (wrongBranchTarget)
+            extraPredecessor.Instructions.Add(new Instruction(10, OpCode.Return, new Immediate(0)));
+
+        graph.EntryBlock = guard;
+        graph.ExitBlock = exit;
+        graph.Blocks.AddRange([guard, slow, continuation, exit]);
+        if (addExtraSlowPredecessor || wrongBranchTarget)
+            graph.Blocks.Add(extraPredecessor);
+
+        return (graph, guard, slow, continuation, branch, phi, extraPredecessor);
+    }
+
+    [Test]
+    public void AlwaysRunsVerifiedGenericClassInitAndRepairsContinuationPhi()
+    {
+        var test = BuildVerifiedInitializedFlagGuardGraph();
+
+        var changed = MetadataResolver.TryRemoveVerifiedArmV7InitializedFlagGuard(
+            test.Graph, test.Slow.Instructions[0]);
+
+        Assert.That(changed, Is.True);
+        Assert.That(test.Branch.OpCode, Is.EqualTo(OpCode.Jump));
+        Assert.That(test.Branch.Operands, Is.EqualTo(new IOperand[] { test.Slow }));
+        Assert.That(test.Guard.Successors, Is.EqualTo(new[] { test.Slow }));
+        Assert.That(test.Slow.Predecessors, Is.EqualTo(new[] { test.Guard }));
+        Assert.That(test.Slow.Successors, Is.EqualTo(new[] { test.Continuation }));
+        Assert.That(test.Continuation.Predecessors, Is.EqualTo(new[] { test.Slow }));
+        Assert.That(test.Phi.Operands.Count, Is.EqualTo(2));
+        Assert.That(test.Phi.Operands[0], Is.SameAs(test.Phi.Destination));
+        Assert.That(test.Phi.Operands[1], Is.SameAs(test.Phi.Operands[2]));
+    }
+
+    [Test]
+    public void RejectsInitializedFlagGuardWithWrongOffsetMaskOrBranchShape()
+    {
+        foreach (var test in new[]
+        {
+            BuildVerifiedInitializedFlagGuardGraph(flagOffset: 0xBF),
+            BuildVerifiedInitializedFlagGuardGraph(mask: 2),
+            BuildVerifiedInitializedFlagGuardGraph(wrongBranchTarget: true)
+        })
+        {
+            Assert.That(MetadataResolver.TryRemoveVerifiedArmV7InitializedFlagGuard(
+                test.Graph, test.Slow.Instructions.First(instruction =>
+                    instruction.Operands.FirstOrDefault() is RuntimeHelpersRunClassConstructorReference)),
+                Is.False);
+        }
+    }
+
+    [Test]
+    public void RejectsInitializedFlagGuardWithExtraSlowPathOperationOrPredecessor()
+    {
+        foreach (var test in new[]
+        {
+            BuildVerifiedInitializedFlagGuardGraph(addSlowSideEffect: true),
+            BuildVerifiedInitializedFlagGuardGraph(addExtraSlowPredecessor: true)
+        })
+        {
+            var classInitCall = test.Slow.Instructions.First(instruction =>
+                instruction.Operands.FirstOrDefault() is RuntimeHelpersRunClassConstructorReference);
+            Assert.That(
+                MetadataResolver.TryRemoveVerifiedArmV7InitializedFlagGuard(test.Graph, classInitCall),
+                Is.False);
+        }
+    }
+
+    private (
+        ISILControlFlowGraph Graph,
         Block Preheader,
         Block EarlierNull,
         Block Guard,
