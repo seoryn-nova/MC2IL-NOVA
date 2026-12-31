@@ -127,7 +127,37 @@ public static class InterfaceDispatchRecovery
         Instruction? InvokeDataPhi,
         Block Merge,
         Instruction SlowCall,
-        LocalVariable KlassLocal);
+        LocalVariable KlassLocal,
+        int MethodInfoOffset,
+        int MethodPointerOffset);
+
+    // The original Unity 2018.4 ARMv7 VirtualInvokeData layout is
+    // { MethodInfo* method; Il2CppMethodPointer methodPtr; }.
+    // The AArch64 layout handled by the older matcher is { methodPtr; method; }.
+    // Determine the companion MethodInfo offset from the observed indirect-call load.
+    internal static bool TryResolveVirtualInvokeDataOffsets(
+        bool isArmV7, int pointerSize, long observedMethodPointerOffset,
+        out int methodInfoOffset, out int methodPointerOffset)
+    {
+        methodInfoOffset = -1;
+        methodPointerOffset = -1;
+
+        if (isArmV7 && pointerSize == 4 && observedMethodPointerOffset == 4)
+        {
+            methodPointerOffset = 4;
+            methodInfoOffset = 0;
+            return true;
+        }
+
+        if (!isArmV7 && pointerSize == 8 && observedMethodPointerOffset == 0)
+        {
+            methodPointerOffset = 0;
+            methodInfoOffset = 8;
+            return true;
+        }
+
+        return false;
+    }
 
     private static Match? MatchDispatch(
         MethodAnalysisContext method,
@@ -162,9 +192,12 @@ public static class InterfaceDispatchRecovery
             _ => default(MemoryOperand?)
         };
 
-        if (targetLoad is not { Index: null, Scale: 0, Addend: 0, Base: LocalVariable invokeData })
+        if (targetLoad is not { Index: null, Scale: 0, Base: LocalVariable invokeData } methodPointerLoad
+            || !TryResolveVirtualInvokeDataOffsets(
+                isArmV7, pointerSize, methodPointerLoad.Addend,
+                out var methodInfoOffset, out var methodPointerOffset))
         {
-            Trace("TARGET_LOAD_SHAPE", $"operand0={dispatch.Operands[0]}; definition={(dispatch.Operands[0] is LocalVariable localTarget && Definition(definitions, localTarget) is { } targetDefinition ? targetDefinition.ToString() : "<none>")}; extracted={targetLoad}");
+            Trace("TARGET_LOAD_SHAPE", $"operand0={dispatch.Operands[0]}; definition={(dispatch.Operands[0] is LocalVariable localTarget && Definition(definitions, localTarget) is { } targetDefinition ? targetDefinition.ToString() : "<none>")}; extracted={targetLoad}; pointerSize={pointerSize}; isArmV7={isArmV7}");
             return null;
         }
 
@@ -259,7 +292,9 @@ public static class InterfaceDispatchRecovery
         }
         Trace("MATCHED", $"interface={declaringInterface.FullName}; slot={slot}; method={resolved.FullNameWithSignature}; invokeData={invokeData}; klass={klassLocal}; slowCall={slowCall}; fastEntry={vtableEntry}");
 
-        return new Match(resolved, invokeData, invokeDataPhi, merge, slowCall, klassLocal);
+        return new Match(
+            resolved, invokeData, invokeDataPhi, merge, slowCall, klassLocal,
+            methodInfoOffset, methodPointerOffset);
     }
 
     internal static bool TryMatchArmV7SplitPathDefinitions(
@@ -533,11 +568,10 @@ public static class InterfaceDispatchRecovery
         dispatch.NullCheckReceiver = true;
         callingConventions?.RemapRawArguments(dispatch, resolved, method);
 
-        // name [phi+pointerSize] as the hidden MethodInfo param, like ResolveVirtualCalls.
-        // VirtualInvokeData is two pointers on both ABIs: the MethodInfo is at +4 on ARMv7
-        // and +8 on ARM64. A tail call's target register can also appear as a stale argument.
+        // The hidden MethodInfo and methodPtr fields have opposite order in the
+        // verified Unity 2018.4 ARMv7 layout versus the AArch64 layout.
+        // A tail call's target register can also appear as a stale argument.
         var assembly = resolved.DeclaringType?.DeclaringAssembly ?? method.DeclaringType?.DeclaringAssembly;
-        var methodInfoOffset = resolved.AppContext.Binary.PointerSizeBytes;
         for (var i = 1; i < dispatch.Operands.Count; i++)
         {
             if (dispatch.Operands[i] is not LocalVariable argument
@@ -545,9 +579,9 @@ public static class InterfaceDispatchRecovery
                 || !ReferenceEquals(loadBase, match.InvokeDataLocal))
                 continue;
 
-            if (load.Addend == methodInfoOffset && assembly != null)
+            if (load.Addend == match.MethodInfoOffset && assembly != null)
                 dispatch.SetOperand(i, new RuntimeMethodInfoAnalysisContext(resolved, assembly));
-            else if (load.Addend == 0)
+            else if (load.Addend == match.MethodPointerOffset)
                 dispatch.SetOperand(i, new Immediate(0));
         }
 
