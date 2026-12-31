@@ -2539,7 +2539,7 @@ public static class MetadataResolver
                 if (keyFunctionAddresses is ArmV7KeyFunctionAddresses mappedArmV7
                     && mappedArmV7.IsClassInitThunk(target))
                 {
-                    if (!TryRewriteArmV7ClassInitCall(callInstruction, method.AppContext))
+                    if (!TryRewriteArmV7ClassInitCall(callInstruction, method))
                         method.AddWarning(
                             $"ARMV7_CLASS_INIT_MANAGED_REWRITE_UNAVAILABLE Method={method.FullName} "
                             + $"Target=0x{target:X8}; Call={callInstruction}");
@@ -2563,7 +2563,7 @@ public static class MetadataResolver
             {
                 if (keyFunctionAddresses is ArmV7KeyFunctionAddresses armV7 && armV7.IsClassInitThunk(target))
                 {
-                    if (!TryRewriteArmV7ClassInitCall(callInstruction, method.AppContext))
+                    if (!TryRewriteArmV7ClassInitCall(callInstruction, method))
                         method.AddWarning(
                             $"ARMV7_CLASS_INIT_MANAGED_REWRITE_UNAVAILABLE Method={method.FullName} "
                             + $"Target=0x{target:X8}; Call={callInstruction}");
@@ -2711,7 +2711,24 @@ public static class MetadataResolver
                     method.AppContext, target.UnsignedValue))
                 continue;
 
-            if (TryRewriteArmV7ClassInitCall(instruction, method.AppContext))
+            // The generic-class wrapper returns a native success flag. It is
+            // equivalent to RunClassConstructor only when that flag is dead;
+            // never discard a live native return value.
+            if (target.UnsignedValue == 0x0075B2C8
+                && instruction.OpCode == OpCode.Call
+                && instruction.Operands.Count > 1
+                && instruction.Operands[1] is LocalVariable classInitResult
+                && method.ControlFlowGraph!.Instructions.Any(candidate => candidate != instruction
+                    && DeadCodeEliminator.UsedLocals(candidate)
+                        .Any(used => ReferenceEquals(used, classInitResult))))
+            {
+                method.AddWarning(
+                    $"ARMV7_GENERIC_CLASS_INIT_RESULT_USED Method={method.FullName} "
+                    + $"Target=0x{target.UnsignedValue:X8}; native success result is live.");
+                continue;
+            }
+
+            if (TryRewriteArmV7ClassInitCall(instruction, method))
             {
                 changed = true;
                 continue;
@@ -2816,16 +2833,31 @@ public static class MetadataResolver
     }
 
     internal static bool TryRewriteArmV7ClassInitCall(
-        Instruction call, ApplicationAnalysisContext appContext)
+        Instruction call, MethodAnalysisContext method)
     {
         if (call.OpCode is not (OpCode.Call or OpCode.CallVoid))
             return false;
 
+        var appContext = method.AppContext;
         var firstArgument = call.OpCode == OpCode.CallVoid ? 1 : 2;
-        if (call.Operands.Count <= firstArgument
-            || call.Operands[firstArgument] is not LocalVariable
-                { Type: RuntimeClassTypeAnalysisContext runtimeClass }
-            || runtimeClass.IsVirtualDispatchOnly)
+        if (call.Operands.Count <= firstArgument)
+            return false;
+
+        var classArgument = call.Operands[firstArgument];
+        if (classArgument is RuntimeClassTypeAnalysisContext { IsVirtualDispatchOnly: true }
+            || classArgument is LocalVariable
+                { Type: RuntimeClassTypeAnalysisContext { IsVirtualDispatchOnly: true } })
+            return false;
+
+        // Direct typeof operands and locals copied from those operands both carry
+        // an Il2CppClass<T>* handle. Resolve only the represented managed Type; the
+        // original native class pointer must never become a managed argument.
+        var representedType = ArmV7BoxHelperRecovery.ResolveBoxedType(method, classArgument);
+        if (representedType == null
+            || representedType is RuntimeMethodInfoAnalysisContext
+                or RuntimeFieldInfoAnalysisContext
+                or StaticFieldStorageTypeAnalysisContext
+            || representedType.FullName is "System.IntPtr" or "System.UIntPtr")
             return false;
 
         // The pinned native helper is IL2CPP's Class::Init: it consumes exactly one
