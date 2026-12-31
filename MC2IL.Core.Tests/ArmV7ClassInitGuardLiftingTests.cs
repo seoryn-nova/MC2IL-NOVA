@@ -370,6 +370,172 @@ public class ArmV7ClassInitGuardLiftingTests
             Is.False);
     }
 
+    private (
+        ISILControlFlowGraph Graph,
+        Block Preheader,
+        Block EarlierNull,
+        Block Guard,
+        Block Finished,
+        Block Slow,
+        Block SlowNull,
+        Block Merge,
+        Instruction FlagLoad,
+        Instruction Phi,
+        LocalVariable EarlierValue,
+        FieldAnalysisContext Field)
+        BuildDominatedStaticFieldCctorGraph(bool useSameSlowField)
+    {
+        var assemblies = _appContext.Assemblies;
+        var owner = assemblies.SelectMany(assembly => assembly.Types)
+            .First(type => !type.IsValueType && type.Fields.Any(field => field.IsStatic));
+        var field = owner.Fields.First(candidate => candidate.IsStatic);
+        var otherField = assemblies.SelectMany(assembly => assembly.Types)
+            .SelectMany(type => type.Fields)
+            .FirstOrDefault(candidate => candidate.IsStatic && !ReferenceEquals(candidate, field));
+        if (!useSameSlowField && otherField == null)
+            throw new InvalidOperationException("The test metadata has no second static field.");
+
+        var slowField = useSameSlowField ? field : otherField!;
+        var runtimeClass = new RuntimeClassTypeAnalysisContext(owner, owner.DeclaringAssembly);
+        var classPointer = new LocalVariable("classPointer", new Register(0, "r0"), runtimeClass);
+        var fieldOwner = new LocalVariable("fieldOwner", new Register(5, "r5"), owner);
+        var earlierValue = new LocalVariable("earlierCurrentGame", new Register(2, "r2"), field.FieldType);
+        var slowValue = new LocalVariable("slowCurrentGame", new Register(2, "r2"), field.FieldType);
+        var earlierFieldLoad = new Instruction(1, OpCode.Move, earlierValue,
+            new FieldReference(field, fieldOwner, field.Offset));
+        var earlierNullTest = new LocalVariable("earlierNullTest", new Register(3, "r3"));
+        var earlierCompare = new Instruction(2, OpCode.CheckEqual,
+            earlierNullTest, earlierValue, new Immediate(0));
+
+        var preheader = new Block { ID = 10 };
+        var earlierNull = new Block { ID = 11 };
+        var guard = new Block { ID = 12 };
+        var finished = new Block { ID = 13 };
+        var slow = new Block { ID = 14 };
+        var slowNull = new Block { ID = 15 };
+        var merge = new Block { ID = 16 };
+        var exit = new Block { ID = 17 };
+
+        var earlierNullBranch = new Instruction(3, OpCode.ConditionalJump, earlierNull, earlierNullTest);
+        preheader.Instructions.AddRange([earlierFieldLoad, earlierCompare, earlierNullBranch]);
+        earlierNull.Instructions.Add(new Instruction(4, OpCode.Return, new Immediate(0)));
+
+        var hasCctorLoadValue = Local("hasCctorByte");
+        var flagLoad = new Instruction(5, OpCode.Move, hasCctorLoadValue,
+            new MemoryOperand(classPointer, null, 0xBF)) { MemoryAccessSize = 1 };
+        var hasCctorMask = Local("hasCctorMask");
+        guard.Instructions.Add(flagLoad);
+        guard.Instructions.Add(new Instruction(6, OpCode.And,
+            hasCctorMask, hasCctorLoadValue, new Immediate(2)));
+        var hasCctorClear = Local("hasCctorClear");
+        guard.Instructions.Add(new Instruction(7, OpCode.CheckEqual,
+            hasCctorClear, hasCctorMask, new Immediate(0)));
+        guard.Instructions.Add(new Instruction(8, OpCode.ConditionalJump, merge, hasCctorClear));
+
+        var cctorFinishedValue = Local("cctorFinished");
+        finished.Instructions.Add(new Instruction(9, OpCode.Move, cctorFinishedValue,
+            new MemoryOperand(classPointer, null, 0x70)) { MemoryAccessSize = 4 });
+        var cctorFinished = Local("cctorFinishedCondition");
+        finished.Instructions.Add(new Instruction(10, OpCode.CheckNotEqual,
+            cctorFinished, cctorFinishedValue, new Immediate(0)));
+        finished.Instructions.Add(new Instruction(11, OpCode.ConditionalJump, merge, cctorFinished));
+
+        slow.Instructions.Add(new Instruction(12, OpCode.CallVoid,
+            new Immediate(0x00775150), classPointer));
+        var slowFieldLoad = new Instruction(13, OpCode.Move, slowValue,
+            new FieldReference(slowField, fieldOwner, slowField.Offset));
+        slow.Instructions.Add(slowFieldLoad);
+        var slowNullTest = Local("slowNullTest");
+        slow.Instructions.Add(new Instruction(14, OpCode.CheckEqual,
+            slowNullTest, slowValue, new Immediate(0)));
+        slow.Instructions.Add(new Instruction(15, OpCode.ConditionalJump, slowNull, slowNullTest));
+
+        var nullReferenceType = assemblies.SelectMany(assembly => assembly.Types)
+            .First(type => type.FullName == "System.NullReferenceException");
+        slowNull.Instructions.Add(new Instruction(16, OpCode.Throw, nullReferenceType));
+
+        var mergedCurrentGame = new LocalVariable("mergedCurrentGame", new Register(4, "r4"), field.FieldType);
+        var phi = new Instruction(17, OpCode.Phi,
+            mergedCurrentGame, earlierValue, earlierValue, slowValue);
+        merge.Instructions.Add(phi);
+        merge.Instructions.Add(new Instruction(18, OpCode.Return, new Immediate(1)));
+
+        // Explicitly keep predecessor order in lockstep with the Phi inputs:
+        // [guard, finished-check, slow] -> [earlier value, earlier value, slow reload].
+        preheader.Successors.AddRange([earlierNull, guard]);
+        earlierNull.Predecessors.Add(preheader);
+        guard.Predecessors.Add(preheader);
+        earlierNull.Successors.Add(exit);
+        exit.Predecessors.Add(earlierNull);
+
+        guard.Successors.AddRange([merge, finished]);
+        merge.Predecessors.Add(guard);
+        finished.Predecessors.Add(guard);
+
+        finished.Successors.AddRange([merge, slow]);
+        merge.Predecessors.Add(finished);
+        slow.Predecessors.Add(finished);
+
+        slow.Successors.AddRange([slowNull, merge]);
+        slowNull.Predecessors.Add(slow);
+        merge.Predecessors.Add(slow);
+        slowNull.Successors.Add(exit);
+        exit.Predecessors.Add(slowNull);
+        merge.Successors.Add(exit);
+        exit.Predecessors.Add(merge);
+
+        var graph = new ISILControlFlowGraph(new System.Collections.Generic.List<Instruction>());
+        graph.Blocks.Clear();
+        graph.EntryBlock = preheader;
+        graph.ExitBlock = exit;
+        graph.Blocks.AddRange([preheader, earlierNull, guard, finished, slow, slowNull, merge, exit]);
+
+        return (graph, preheader, earlierNull, guard, finished, slow, slowNull, merge,
+            flagLoad, phi, earlierValue, field);
+    }
+
+    [Test]
+    public void RemovesDuplicateClassInitAndNullCheckOnlyAfterSameStaticFieldNullCheckDominates()
+    {
+        var test = BuildDominatedStaticFieldCctorGraph(useSameSlowField: true);
+
+        MetadataInitGuardRemover.RemoveArmV7CctorGuards(
+            test.Graph, hasCctorFlagOffset: 0xBF, cctorFinishedOffset: 0x70,
+            classInitHelperFingerprintVerified: true);
+
+        Assert.That(test.Graph.Blocks, Does.Not.Contain(test.Finished));
+        Assert.That(test.Graph.Blocks, Does.Not.Contain(test.Slow));
+        Assert.That(test.Graph.Blocks, Does.Not.Contain(test.SlowNull),
+            "Only the duplicate slow-path null throw is unreachable after the dominating same-field null check.");
+        Assert.That(test.Graph.Blocks, Does.Contain(test.EarlierNull),
+            "The original null return before the guard must remain intact.");
+        Assert.That(test.Preheader.Instructions[^1].OpCode, Is.EqualTo(OpCode.ConditionalJump));
+        Assert.That(test.Guard.Instructions[^1].OpCode, Is.EqualTo(OpCode.Jump));
+        Assert.That(test.Guard.Instructions[^1].Operands[0], Is.SameAs(test.Merge));
+        Assert.That(test.Guard.Successors, Is.EqualTo(new[] { test.Merge }));
+        Assert.That(test.FlagLoad.OpCode, Is.EqualTo(OpCode.Nop));
+        Assert.That(test.Merge.Predecessors, Is.EqualTo(new[] { test.Guard }));
+        Assert.That(test.Phi.Operands.Count, Is.EqualTo(2));
+        Assert.That(test.Phi.Operands[1], Is.SameAs(test.EarlierValue));
+    }
+
+    [Test]
+    public void KeepsDuplicateClassInitGuardWhenSlowPathReloadsDifferentStaticField()
+    {
+        var test = BuildDominatedStaticFieldCctorGraph(useSameSlowField: false);
+
+        MetadataInitGuardRemover.RemoveArmV7CctorGuards(
+            test.Graph, hasCctorFlagOffset: 0xBF, cctorFinishedOffset: 0x70,
+            classInitHelperFingerprintVerified: true);
+
+        Assert.That(test.Graph.Blocks, Does.Contain(test.Finished));
+        Assert.That(test.Graph.Blocks, Does.Contain(test.Slow));
+        Assert.That(test.Graph.Blocks, Does.Contain(test.SlowNull));
+        Assert.That(test.Guard.Instructions[^1].OpCode, Is.EqualTo(OpCode.ConditionalJump));
+        Assert.That(test.FlagLoad.OpCode, Is.EqualTo(OpCode.Move));
+        Assert.That(test.Phi.Operands.Count, Is.EqualTo(4));
+    }
+
     [Test]
     public void PreservesTstBeqAndCmpBneInUnity2018ClassInitGuard()
     {
