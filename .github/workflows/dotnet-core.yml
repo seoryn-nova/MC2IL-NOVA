@@ -22,7 +22,7 @@ jobs:
           dotnet-version: 10.x
 
       - name: Restore dependencies
-        run: dotnet restore MC2IL.slnx
+        run: dotnet restore MC2IL.slnx --ignore-failed-sources
 
       - name: Build solution
         run: dotnet build MC2IL.slnx --configuration Release --no-restore
