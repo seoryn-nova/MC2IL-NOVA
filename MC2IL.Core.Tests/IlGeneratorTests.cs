@@ -53,9 +53,21 @@ public class IlGeneratorTests
 
         var module = new ModuleDefinition("RuntimeClassIsInstance.dll",
             new AssemblyReference("mscorlib", new Version(4, 0, 0, 0)));
+        // The minimal test-game metadata has no populated AsmResolver definitions for
+        // these imported core types. Supply them explicitly so local signatures can be
+        // emitted through the same type-definition path used by the real output builder.
+        var objectDefinition = new TypeDefinition("System", "Object",
+            TypeAttributes.Public | TypeAttributes.Class);
+        var stringDefinition = new TypeDefinition("System", "String",
+            TypeAttributes.Public | TypeAttributes.Sealed | TypeAttributes.Class,
+            objectDefinition);
+        module.TopLevelTypes.Add(objectDefinition);
+        module.TopLevelTypes.Add(stringDefinition);
+        systemTypes.SystemObjectType.PutExtraData("AsmResolverType", objectDefinition);
+        systemTypes.SystemStringType.PutExtraData("AsmResolverType", stringDefinition);
+
         var ownerDefinition = new TypeDefinition("Tests", "RuntimeClassIsInstance",
-            TypeAttributes.Public | TypeAttributes.Class,
-            module.CorLibTypeFactory.Object.ToTypeDefOrRef());
+            TypeAttributes.Public | TypeAttributes.Class, objectDefinition);
         module.TopLevelTypes.Add(ownerDefinition);
         ownerContext.PutExtraData("AsmResolverType", ownerDefinition);
 
