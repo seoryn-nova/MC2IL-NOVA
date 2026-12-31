@@ -2962,29 +2962,54 @@ public static class MetadataResolver
         // an Il2CppClass<T>* handle. Resolve only the represented managed Type; the
         // original native class pointer must never become a managed argument.
         var representedType = ArmV7BoxHelperRecovery.ResolveBoxedType(method, classArgument);
-        return TryRewriteArmV7ClassInitCall(call, method.AppContext, representedType);
+        return TryRewriteArmV7ClassInitCall(call, method.AppContext, representedType, method);
     }
 
     private static bool TryRewriteArmV7ClassInitCall(
-        Instruction call, ApplicationAnalysisContext appContext, TypeAnalysisContext? representedType)
+        Instruction call,
+        ApplicationAnalysisContext appContext,
+        TypeAnalysisContext? representedType,
+        MethodAnalysisContext? method = null)
     {
+        void Trace(string reason, string details)
+        {
+            if (method?.DeclaringType?.FullName == "GCommon.ConfigDataManager"
+                && method.Name == "ParseCSV")
+                Console.WriteLine(
+                    $"[FFNOVA_CLASS_INIT_REWRITE] reason={reason}; represented={representedType?.GetType().Name}:{representedType?.FullName}; {details}");
+        }
+
         if (call.OpCode is not (OpCode.Call or OpCode.CallVoid))
             return false;
 
         var firstArgument = call.OpCode == OpCode.CallVoid ? 1 : 2;
-        if (call.Operands.Count <= firstArgument
-            || representedType == null
-            || representedType is RuntimeMethodInfoAnalysisContext
+        if (call.Operands.Count <= firstArgument)
+        {
+            Trace("ARGUMENT_MISSING", $"operands={call.Operands.Count}; firstArgument={firstArgument}");
+            return false;
+        }
+
+        if (representedType == null)
+        {
+            Trace("TYPE_UNRESOLVED", $"argument={call.Operands[firstArgument]}; localType={(call.Operands[firstArgument] as LocalVariable)?.Type?.GetType().Name}:{(call.Operands[firstArgument] as LocalVariable)?.Type?.FullName}");
+            return false;
+        }
+
+        if (representedType is RuntimeMethodInfoAnalysisContext
                 or RuntimeFieldInfoAnalysisContext
                 or StaticFieldStorageTypeAnalysisContext
             || representedType.FullName is "System.IntPtr" or "System.UIntPtr")
+        {
+            Trace("TYPE_NOT_MANAGED", $"resolvedType={representedType.GetType().Name}:{representedType.FullName}");
             return false;
+        }
 
         // Both pinned ARMv7 class-init helpers consume one Il2CppClass* and
         // perform the metadata initialization / cctor checks internally. Preserve
         // their managed effect with RuntimeHelpers.RunClassConstructor.
-        var runtimeHelpers = appContext.GetAssemblyByName("mscorlib")
-            ?.GetTypeByFullName("System.Runtime.CompilerServices.RuntimeHelpers");
+        var mscorlib = appContext.GetAssemblyByName("mscorlib");
+        var runtimeHelpers = mscorlib?.GetTypeByFullName(
+            "System.Runtime.CompilerServices.RuntimeHelpers");
         var candidates = runtimeHelpers?.Methods
             .Where(candidate => candidate.Name == "RunClassConstructor"
                 && candidate.IsStatic
@@ -2994,7 +3019,16 @@ public static class MetadataResolver
             .ToArray();
 
         if (candidates is not [{ } runClassConstructor])
+        {
+            var candidateSummary = runtimeHelpers?.Methods
+                .Where(candidate => candidate.Name.Contains("ClassConstructor"))
+                .Select(candidate => candidate.FullNameWithSignature)
+                .Take(8) ?? [];
+            Trace("RUNTIME_HELPER_MISSING",
+                $"mscorlibFound={mscorlib != null}; RuntimeHelpersFound={runtimeHelpers != null}; "
+                + $"candidateCount={candidates?.Length ?? 0}; sameName={string.Join(" || ", candidateSummary)}");
             return false;
+        }
 
         call.OpCode = OpCode.CallVoid;
         call.SetOperands(runClassConstructor, representedType);
