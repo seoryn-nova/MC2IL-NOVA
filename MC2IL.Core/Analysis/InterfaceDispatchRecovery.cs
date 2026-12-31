@@ -1,5 +1,8 @@
+using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Security.Cryptography;
+using MC2IL.Core.InstructionSets;
 using MC2IL.Core.Graphs;
 using MC2IL.Core.ISIL;
 using MC2IL.Core.Model.Contexts;
@@ -12,10 +15,59 @@ namespace MC2IL.Core.Analysis;
 // helper when the scan fails.
 public static class InterfaceDispatchRecovery
 {
+    // Unity 2018.4 / metadata 24.1 ARMv7 slow-path helper. Its 724-byte
+    // function is XOR-0x1F encoded in the original .text image. The decoded
+    // body resolves VirtualInvokeData for an interface slot and raises the
+    // native "Attempt to access method ... on type ... failed" exception
+    // when the receiver does not implement that interface.
+    private const ulong ArmV7InterfaceInvokeSlowPathAddress = 0x0075BDEC;
+    private const int ArmV7InterfaceInvokeSlowPathLength = 724;
+    private const string ArmV7InterfaceInvokeSlowPathSha256 =
+        "94BAEB7A09D850BB4728C3568DE356462867CED674AC10864D6E931722AF5EEE";
+
+    internal static bool MatchesArmV7InterfaceInvokeSlowPathFingerprint(ReadOnlySpan<byte> encodedBytes)
+    {
+        if (encodedBytes.Length != ArmV7InterfaceInvokeSlowPathLength)
+            return false;
+
+        Span<byte> decoded = stackalloc byte[ArmV7InterfaceInvokeSlowPathLength];
+        for (var i = 0; i < decoded.Length; i++)
+            decoded[i] = (byte)(encodedBytes[i] ^ 0x1F);
+
+        using var sha256 = SHA256.Create();
+        var digest = BitConverter.ToString(sha256.ComputeHash(decoded.ToArray())).Replace("-", string.Empty);
+        return string.Equals(digest, ArmV7InterfaceInvokeSlowPathSha256, StringComparison.Ordinal);
+    }
+
+    internal static bool IsVerifiedArmV7InterfaceInvokeSlowPath(
+        ApplicationAnalysisContext appContext, ulong target)
+    {
+        if (target != ArmV7InterfaceInvokeSlowPathAddress
+            || appContext.InstructionSet is not ArmV7InstructionSet
+            || appContext.MetadataVersion != 24.1f
+            || !appContext.Binary.is32Bit)
+            return false;
+
+        var binary = appContext.Binary;
+        if (!binary.TryMapVirtualAddressToRaw(target, out var rawOffset)
+            || rawOffset < 0
+            || rawOffset > binary.RawLength - ArmV7InterfaceInvokeSlowPathLength)
+            return false;
+
+        var raw = binary.GetRawBinaryContent().Slice(
+            (int)rawOffset, ArmV7InterfaceInvokeSlowPathLength);
+        return MatchesArmV7InterfaceInvokeSlowPathFingerprint(raw);
+    }
+
     public static void Run(MethodAnalysisContext method)
     {
-        // offsets below are the 64-bit Il2CppClass layout
-        if (method.AppContext.Binary.PointerSizeBytes != 8)
+        var pointerSize = method.AppContext.Binary.PointerSizeBytes;
+        var isArmV7 = pointerSize == 4
+            && method.AppContext.InstructionSet is ArmV7InstructionSet
+            && method.AppContext.MetadataVersion == 24.1f;
+        // The original recognizer below describes the 64-bit layout. The ARMv7
+        // path is enabled only for the fingerprinted Unity 2018.4 helper/layout.
+        if (pointerSize != 8 && !isArmV7)
             return;
 
         var cfg = method.ControlFlowGraph!;
@@ -66,7 +118,15 @@ public static class InterfaceDispatchRecovery
 
     private static Match? MatchDispatch(MethodAnalysisContext method, Instruction dispatch, Dictionary<LocalVariable, Instruction> definitions, Dictionary<Instruction, Block> homeBlock)
     {
-        // the call target loads VirtualInvokeData::methodPtr, separately or folded in
+        if (dispatch.Operands.Count == 0)
+            return null;
+
+        var pointerSize = method.AppContext.Binary.PointerSizeBytes;
+        var isArmV7 = pointerSize == 4;
+        var invokeDataShift = isArmV7 ? 3 : 4;
+        var invokeDataSize = 1L << invokeDataShift;
+
+        // The call target loads VirtualInvokeData::methodPtr, separately or folded in.
         var targetLoad = dispatch.Operands[0] switch
         {
             MemoryOperand folded => folded,
@@ -83,31 +143,39 @@ public static class InterfaceDispatchRecovery
         var firstDefinition = Definition(definitions, first);
         var secondDefinition = Definition(definitions, second);
 
-        var slowCall = firstDefinition is { OpCode: OpCode.Call } 
+        var slowCall = firstDefinition is { OpCode: OpCode.Call }
             ? firstDefinition
             : secondDefinition is { OpCode: OpCode.Call } ? secondDefinition : null;
         var vtableEntry = ReferenceEquals(slowCall, firstDefinition) ? secondDefinition : firstDefinition;
 
-        // slow path is GetInterfaceInvokeDataFromVTableSlowPath(obj, interface, slot), never resolved
-        if (slowCall is not { Operands: [Immediate, _, _, LocalVariable interfaceArg, LocalVariable slotArg, ..] })
+        // The ARMv7 slow path must be the exact Unity 2018.4 helper from the
+        // original game image. Other call targets are not treated as interface lookup.
+        if (slowCall is not { OpCode: OpCode.Call, Operands.Count: >= 5, Operands: [Immediate slowTarget, ..] })
+            return null;
+        if (isArmV7 && !IsVerifiedArmV7InterfaceInvokeSlowPath(method.AppContext, slowTarget.UnsignedValue))
             return null;
 
-        if (ChaseCopies(definitions, interfaceArg) is not { OpCode: OpCode.Move, Operands: [_, TypeAnalysisContext declaringInterface] })
+        var declaringInterface = ResolveInterfaceType(slowCall.Operands[3], definitions);
+        if (declaringInterface == null
+            || declaringInterface is RuntimeMethodInfoAnalysisContext
+            || !(declaringInterface is GenericInstanceTypeAnalysisContext { GenericType.IsInterface: true }
+                || declaringInterface.IsInterface))
             return null;
 
-        if (declaringInterface is RuntimeMethodInfoAnalysisContext
-            || !(declaringInterface is GenericInstanceTypeAnalysisContext { GenericType.IsInterface: true } || declaringInterface.IsInterface))
+        var slotValue = ResolveSlotArgument(slowCall.Operands[4], definitions);
+        if (slotValue is not { } slot || slot < 0 || slot > ushort.MaxValue)
             return null;
 
-        if (ChaseCopies(definitions, slotArg) is not { OpCode: OpCode.Move, Operands: [_, Immediate slotImmediate] }
-            || slotImmediate.Value is < 0 or > ushort.MaxValue)
-            return null;
-
-        var slot = (int)slotImmediate.Value;
-
-        // fast path computes klass + vtableOffset + ((entryOffset + slot) << 4) (the +slot folds away for slot 0)
-        var vtableOffset = Il2CppClassUsefulOffsets.GetVtableOffset(method.AppContext.MetadataVersion, is32Bit: false);
-        if (MatchVTableEntryChain(definitions, vtableEntry, slot, vtableOffset) is not { } klassLocal)
+        // Unity 2018.4 ARMv7 uses 8-byte VirtualInvokeData entries and a 0xC0
+        // vtable base. The call-site often folds (slot * 8) into the final
+        // immediate, e.g. 0xD0 for slot 2 and 0xE8 for slot 5.
+        var vtableOffset = isArmV7
+            ? 0xC0
+            : Il2CppClassUsefulOffsets.GetVtableOffset(method.AppContext.MetadataVersion, is32Bit: false);
+        var klassLocal = isArmV7
+            ? MatchArmV7VTableEntryChain(definitions, vtableEntry, slot, vtableOffset, invokeDataShift, invokeDataSize)
+            : MatchVTableEntryChain(definitions, vtableEntry, slot, vtableOffset);
+        if (klassLocal == null)
             return null;
 
         if (ResolveInterfaceSlot(declaringInterface, slot) is not { } resolved)
@@ -118,6 +186,79 @@ public static class InterfaceDispatchRecovery
 
         return new Match(resolved, phi, merge, slowCall, klassLocal);
     }
+
+    private static TypeAnalysisContext? ResolveInterfaceType(
+        IOperand operand, Dictionary<LocalVariable, Instruction> definitions)
+    {
+        var visited = new HashSet<LocalVariable>();
+        while (operand is LocalVariable local && visited.Add(local))
+        {
+            if (Definition(definitions, local) is not { OpCode: OpCode.Move, Operands: [_, var source] })
+                return null;
+            operand = source;
+        }
+
+        if (operand is not TypeAnalysisContext type)
+            return null;
+
+        // A runtime Il2CppClass<T>* is represented by RuntimeClassTypeAnalysisContext.
+        // Interface dispatch needs the represented managed interface, not the wrapper handle.
+        var wrapperDepth = 0;
+        while (type is RuntimeClassTypeAnalysisContext runtimeClass && wrapperDepth++ < 4)
+            type = runtimeClass.RepresentedType;
+
+        return type;
+    }
+
+    private static int? ResolveSlotArgument(
+        IOperand operand, Dictionary<LocalVariable, Instruction> definitions)
+    {
+        if (operand is Immediate immediate)
+            return immediate.Value is >= 0 and <= ushort.MaxValue ? (int)immediate.Value : null;
+
+        if (operand is LocalVariable local
+            && ChaseCopies(definitions, local) is { OpCode: OpCode.Move, Operands: [_, Immediate slot] }
+            && slot.Value is >= 0 and <= ushort.MaxValue)
+            return (int)slot.Value;
+
+        return null;
+    }
+
+    private static LocalVariable? MatchArmV7VTableEntryChain(
+        Dictionary<LocalVariable, Instruction> definitions,
+        Instruction? vtableEntry, int slot, int vtableOffset,
+        int invokeDataShift, long invokeDataSize)
+    {
+        if (vtableEntry is not { OpCode: OpCode.Add, Operands: [_, LocalVariable baseAndShift, Immediate foldedOffset] }
+            || foldedOffset.Value != vtableOffset + slot * invokeDataSize
+            || ChaseCopies(definitions, baseAndShift) is not
+                { OpCode: OpCode.Add, Operands: [_, LocalVariable left, LocalVariable right] })
+            return null;
+
+        var leftIsKlass = IsClassPointerLoad(left, definitions);
+        var rightIsKlass = IsClassPointerLoad(right, definitions);
+        if (leftIsKlass == rightIsKlass)
+            return null;
+
+        var klass = leftIsKlass ? left : right;
+        var shiftedOffset = leftIsKlass ? right : left;
+
+        if (!IsClassPointerLoad(klass, definitions)
+            || ChaseCopies(definitions, shiftedOffset) is not
+                { OpCode: OpCode.ShiftLeft, Operands: [_, LocalVariable index, Immediate shift] }
+            || shift.Value != invokeDataShift
+            || ChaseCopies(definitions, index) is not
+                { OpCode: OpCode.Move, Operands: [_, MemoryOperand { Base: not null, Index: null, Scale: 0, Addend: 4 }] })
+            return null;
+
+        return klass;
+    }
+
+    private static bool IsClassPointerLoad(
+        LocalVariable local, Dictionary<LocalVariable, Instruction> definitions)
+        => Definition(definitions, local) is
+            { OpCode: OpCode.Move, Operands: [_, MemoryOperand
+                { Base: LocalVariable, Index: null, Scale: 0, Addend: 0 }] };
 
     private static LocalVariable? MatchVTableEntryChain(Dictionary<LocalVariable, Instruction> definitions,
         Instruction? vtableEntry, int slot, int vtableOffset)
@@ -239,10 +380,11 @@ public static class InterfaceDispatchRecovery
         dispatch.NullCheckReceiver = true;
         callingConventions?.RemapRawArguments(dispatch, resolved, method);
 
-        // name [phi+8] as the hidden MethodInfo param, like ResolveVirtualCalls. A tail call's target
-        // register doubles as an argument slot, so a stale [phi] load can turn up as an argument too,
-        // and gets a placeholder so the VirtualInvokeData pointer still dies.
+        // name [phi+pointerSize] as the hidden MethodInfo param, like ResolveVirtualCalls.
+        // VirtualInvokeData is two pointers on both ABIs: the MethodInfo is at +4 on ARMv7
+        // and +8 on ARM64. A tail call's target register can also appear as a stale argument.
         var assembly = resolved.DeclaringType?.DeclaringAssembly ?? method.DeclaringType?.DeclaringAssembly;
+        var methodInfoOffset = resolved.AppContext.Binary.PointerSizeBytes;
         for (var i = 1; i < dispatch.Operands.Count; i++)
         {
             if (dispatch.Operands[i] is not LocalVariable argument
@@ -250,7 +392,7 @@ public static class InterfaceDispatchRecovery
                 || !ReferenceEquals(Definition(definitions, loadBase), match.InvokeDataPhi))
                 continue;
 
-            if (load.Addend == 8 && assembly != null)
+            if (load.Addend == methodInfoOffset && assembly != null)
                 dispatch.SetOperand(i, new RuntimeMethodInfoAnalysisContext(resolved, assembly));
             else if (load.Addend == 0)
                 dispatch.SetOperand(i, new Immediate(0));
