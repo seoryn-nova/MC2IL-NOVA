@@ -104,11 +104,12 @@ public static class InterfaceDispatchRecovery
                     continue;
 
                 RewriteDispatch(method, instruction, block, match, definitions);
-                // AArch32 IL2CPP sometimes reuses the same lifted register/local for
-                // mutually exclusive slow-helper and fast-vtable definitions instead of
-                // materializing a Phi. Keep the slow helper in that form: it is the
-                // runtime interface-mismatch exception path and cannot be excised safely.
-                if (match.InvokeDataPhi != null && match.Merge != null)
+                // The resolved managed interface call replaces both outcomes of the
+                // native lookup: it performs the receiver null check and CLR interface
+                // dispatch (including the mismatch exception). Excise the old lookup for
+                // both Phi and split-local forms, but only when the closed-region,
+                // side-effect, escape, and dead-merge-Phi proofs all succeed.
+                if (match.Merge != null)
                     TryExciseLookup(cfg, match, definitions, homeBlock);
                 changed = true;
             }
