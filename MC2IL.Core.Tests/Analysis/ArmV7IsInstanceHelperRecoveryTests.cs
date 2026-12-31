@@ -58,6 +58,34 @@ public class ArmV7IsInstanceHelperRecoveryTests
     }
 
     [Test]
+    public void RecursivelyUnwrapsNestedRuntimeClassHandlesToManagedType()
+    {
+        var app = TestGameLoader.LoadSimple2019Game();
+        var managedType = app.SystemTypes.SystemObjectType;
+        var inner = new RuntimeClassTypeAnalysisContext(
+            managedType, managedType.DeclaringAssembly);
+        var outer = new RuntimeClassTypeAnalysisContext(
+            inner, managedType.DeclaringAssembly);
+
+        Assert.That(
+            ArmV7BoxHelperRecovery.UnwrapRuntimeClassType(outer),
+            Is.SameAs(managedType));
+    }
+
+    [Test]
+    public void RejectsVirtualDispatchOnlyRuntimeClassAsTypeToken()
+    {
+        var app = TestGameLoader.LoadSimple2019Game();
+        var managedType = app.SystemTypes.SystemObjectType;
+        var receiverClass = new RuntimeClassTypeAnalysisContext(
+            managedType, managedType.DeclaringAssembly, isVirtualDispatchOnly: true);
+
+        Assert.That(
+            ArmV7BoxHelperRecovery.UnwrapRuntimeClassType(receiverClass),
+            Is.Null);
+    }
+
+    [Test]
     public void RejectsOtherInternalCallsAndValueTypeTargets()
     {
         var app = TestGameLoader.LoadSimple2019Game();
