@@ -456,18 +456,24 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         LocalVariables.ResolveTypesAndFields(this);
         TraceFfnovaCallTargets("LOCAL_TYPES_FIELDS");
 
-        // Revisit Unity 2018 ARMv7 Class::Init guards only after static field
-        // references have been resolved. This permits an exact same-field
-        // dominance proof without weakening the raw class-layout checks.
-        if (MetadataInitGuardRemover.RemoveVerifiedArmV7CctorGuardsAfterFieldResolution(this))
-            TraceFfnovaCallTargets("LATE_CLASS_INIT_GUARD_RECOVERY");
-
         // Resolve the stripped FF 1.62.2 Class::Init helper after class-pointer
-        // locals have received their RuntimeClassTypeAnalysisContext. Resolving it
+        // locals and static fields have received their managed types. Resolving it
         // earlier can lose this exact type evidence and leaves stale ABI spill args.
         if (MetadataResolver.ResolveVerifiedArmV7ClassInitCalls(this))
         {
             TraceFfnovaCallTargets("LATE_CLASS_INIT_RECOVERY");
+            DeadCodeEliminator.Run(this);
+        }
+
+        // Revisit Unity 2018 ARMv7 Class::Init guards after the verified native
+        // helper calls have been removed. This is deliberately later than helper
+        // elision: the duplicate GameFacade slow path may now contain only the
+        // repeated CurrentGame field load/null-check. The same-field dominance,
+        // null-edge, phi, and side-effect proofs still gate removal; a later
+        // guard after a virtual call remains intact.
+        if (MetadataInitGuardRemover.RemoveVerifiedArmV7CctorGuardsAfterFieldResolution(this))
+        {
+            TraceFfnovaCallTargets("POST_CLASS_INIT_ELISION_CCTOR_GUARD_RECOVERY");
             DeadCodeEliminator.Run(this);
         }
 
