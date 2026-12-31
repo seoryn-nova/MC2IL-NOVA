@@ -230,6 +230,22 @@ internal static class ArmV7BoxHelperRecovery
         }
     }
 
+    internal static TypeAnalysisContext? UnwrapRuntimeClassType(TypeAnalysisContext? type)
+    {
+        var visited = new HashSet<RuntimeClassTypeAnalysisContext>();
+        while (type is RuntimeClassTypeAnalysisContext runtimeClass)
+        {
+            // An object-header class pointer is only a dispatch upper bound. It is
+            // not a typeof/Il2CppClass token and must not become an isinst/cctor target.
+            if (runtimeClass.IsVirtualDispatchOnly || !visited.Add(runtimeClass))
+                return null;
+
+            type = runtimeClass.RepresentedType;
+        }
+
+        return type;
+    }
+
     internal static TypeAnalysisContext? ResolveBoxedType(MethodAnalysisContext method, IOperand typeOperand)
         => ResolveBoxedType(
             method, typeOperand, new HashSet<LocalVariable>(), 0);
@@ -246,17 +262,17 @@ internal static class ArmV7BoxHelperRecovery
         switch (typeOperand)
         {
             case RuntimeClassTypeAnalysisContext runtimeClass:
-                return runtimeClass.RepresentedType;
+                return UnwrapRuntimeClassType(runtimeClass);
 
             case TypeAnalysisContext type when type is not RuntimeClassTypeAnalysisContext:
-                return type;
+                return UnwrapRuntimeClassType(type);
 
             case LocalVariable local:
             {
                 if (local.Type is RuntimeClassTypeAnalysisContext localRuntimeClass)
-                    return localRuntimeClass.RepresentedType;
+                    return UnwrapRuntimeClassType(localRuntimeClass);
                 if (local.Type is { } knownType)
-                    return knownType;
+                    return UnwrapRuntimeClassType(knownType);
 
                 // The native typeof lowering creates an explicit Move from the
                 // RuntimeClassTypeAnalysisContext into a temporary. Resolve that
