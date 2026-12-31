@@ -2788,7 +2788,8 @@ public static class MetadataResolver
             return false;
 
         var changed = false;
-        foreach (var instruction in method.ControlFlowGraph.Instructions)
+        var rewrittenGenericClassInitCalls = new List<Instruction>();
+        foreach (var instruction in method.ControlFlowGraph.Instructions.ToArray())
         {
             if (instruction.OpCode is not (OpCode.Call or OpCode.CallVoid)
                 || instruction.Operands.Count == 0
