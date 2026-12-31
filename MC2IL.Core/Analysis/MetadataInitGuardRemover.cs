@@ -701,27 +701,42 @@ public static class MetadataInitGuardRemover
         // exact same static field already dominates this guard. The earlier null
         // check must branch away on null; reaching the cctor guard therefore proves
         // that the static field access has already completed its managed type init.
+        // Resolve each producer inside its own basic block. Register/stack locals can
+        // have multiple definitions in separate CFG paths before SSA is fully unique;
+        // the global "last definition" map may otherwise select the slow-path reload
+        // instead of the earlier load that the preheader actually null-checks.
         if (preheader.Instructions.LastOrDefault() is not
                 { OpCode: OpCode.ConditionalJump, Operands: [Block earlierNullPath, LocalVariable earlierCondition] }
             || !preheader.Successors.Contains(guard)
             || !preheader.Successors.Contains(earlierNullPath)
-            || preheader.Successors.Count != 2
-            || !definitions.TryGetValue(earlierCondition, out var earlierComparison)
-            || earlierComparison is not
-                { OpCode: OpCode.CheckEqual, Operands: [_, LocalVariable earlierValue, Immediate { Value: 0 }] }
-            || !definitions.TryGetValue(earlierValue, out var earlierLoad)
-            || earlierLoad is not
-                { OpCode: OpCode.Move, Operands: [LocalVariable earlierDestination, FieldReference earlierField] }
-            || !earlierField.Field.IsStatic
-            || !MetadataResolver.IsSameType(earlierField.Field.DeclaringType, runtimeClass.RepresentedType)
-            || !IsArmV7FalseReturnBlock(earlierNullPath))
-            return Reject("earlier static field/null-return proof failed");
+            || preheader.Successors.Count != 2)
+            return Reject("preheader-does-not-split-on-earlier-null");
+
+        var earlierComparison = preheader.Instructions
+            .LastOrDefault(instruction => ReferenceEquals(instruction.Destination, earlierCondition));
+        if (earlierComparison is not
+                { OpCode: OpCode.CheckEqual, Operands: [_, LocalVariable earlierValue, Immediate { Value: 0 }] })
+            return Reject("preheader-null-comparison-not-found-in-same-block");
+
+        var earlierComparisonIndex = preheader.Instructions.IndexOf(earlierComparison);
+        var earlierLoad = preheader.Instructions.Take(earlierComparisonIndex)
+            .LastOrDefault(instruction => ReferenceEquals(instruction.Destination, earlierValue));
+        if (earlierLoad is not
+                { OpCode: OpCode.Move, Operands: [LocalVariable earlierDestination, FieldReference earlierField] })
+            return Reject("preheader-null-value-is-not-loaded-from-a-field-in-same-block");
+        if (!earlierField.Field.IsStatic)
+            return Reject("preheader-field-is-not-static");
+        if (!MetadataResolver.IsSameType(earlierField.Field.DeclaringType, runtimeClass.RepresentedType))
+            return Reject("preheader-field-declaring-type-does-not-match-class-initializer");
+        if (!IsArmV7FalseReturnBlock(earlierNullPath))
+            return Reject("preheader-null-edge-is-not-a-false-return");
 
         // Do not move the proof across a call, store, or another field read: the
         // already-completed static load must be the value checked on the edge into
         // this guard.
         var earlierLoadIndex = preheader.Instructions.IndexOf(earlierLoad);
-        var earlierComparisonIndex = preheader.Instructions.IndexOf(earlierComparison);
+        if (earlierLoadIndex < 0 || earlierComparisonIndex <= earlierLoadIndex)
+            return Reject("preheader-field-load-order-is-invalid");
         var earlierBranchIndex = preheader.Instructions.Count - 1;
         if (earlierLoadIndex < 0 || earlierComparisonIndex <= earlierLoadIndex
             || earlierBranchIndex <= earlierComparisonIndex
@@ -737,16 +752,25 @@ public static class MetadataInitGuardRemover
             || slow.Instructions.LastOrDefault() is not
                 { OpCode: OpCode.ConditionalJump, Operands: [Block slowNullPath, LocalVariable slowCondition] }
             || !slow.Successors.Contains(slowNullPath)
-            || !IsArmV7NullReferenceThrowBlock(slowNullPath)
-            || !definitions.TryGetValue(slowCondition, out var slowComparison)
-            || slowComparison is not
-                { OpCode: OpCode.CheckEqual, Operands: [_, LocalVariable slowValue, Immediate { Value: 0 }] }
-            || !definitions.TryGetValue(slowValue, out var slowLoad)
-            || slowLoad is not
-                { OpCode: OpCode.Move, Operands: [LocalVariable slowDestination, FieldReference slowField] }
-            || !slowField.Field.IsStatic
-            || !IsSameArmV7StaticField(earlierField.Field, slowField.Field))
-            return Reject("slow static field/null-throw/same-field proof failed");
+            || !IsArmV7NullReferenceThrowBlock(slowNullPath))
+            return Reject("slow-path-does-not-preserve-null-throw-edge");
+
+        var slowComparison = slow.Instructions
+            .LastOrDefault(instruction => ReferenceEquals(instruction.Destination, slowCondition));
+        if (slowComparison is not
+                { OpCode: OpCode.CheckEqual, Operands: [_, LocalVariable slowValue, Immediate { Value: 0 }] })
+            return Reject("slow-null-comparison-not-found-in-same-block");
+
+        var slowComparisonIndex = slow.Instructions.IndexOf(slowComparison);
+        var slowLoad = slow.Instructions.Take(slowComparisonIndex)
+            .LastOrDefault(instruction => ReferenceEquals(instruction.Destination, slowValue));
+        if (slowLoad is not
+                { OpCode: OpCode.Move, Operands: [LocalVariable slowDestination, FieldReference slowField] })
+            return Reject("slow-null-value-is-not-loaded-from-a-field-in-same-block");
+        if (!slowField.Field.IsStatic)
+            return Reject("slow-reloaded-field-is-not-static");
+        if (!IsSameArmV7StaticField(earlierField.Field, slowField.Field))
+            return Reject("slow-reloaded-field-does-not-match-preheader-field");
 
         // The only call in this path must be the fingerprint-verified IL2CPP
         // Class::Init helper for this exact Il2CppClass*. No managed work or other
