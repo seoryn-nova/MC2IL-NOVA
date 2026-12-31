@@ -395,7 +395,7 @@ public class ArmV7ClassInitGuardLiftingTests
         if (!useSameSlowField && otherField == null)
             throw new InvalidOperationException("The test metadata has no second static field.");
 
-        var slowField = useSameSlowField ? field : otherField!;
+        var slowField = useSameSlowField ? new FieldAnalysisContext(field.BackingData, owner) : otherField!;
         var runtimeClass = new RuntimeClassTypeAnalysisContext(owner, owner.DeclaringAssembly);
         var classPointer = new LocalVariable("classPointer", new Register(0, "r0"), runtimeClass);
         var fieldOwner = new LocalVariable("fieldOwner", new Register(5, "r5"), owner);
