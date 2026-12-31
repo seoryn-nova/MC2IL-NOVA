@@ -279,8 +279,11 @@ public class ISILControlFlowGraph
         phiUpdates = [];
         foreach (var phi in successor.Instructions)
         {
+            // Earlier simplification passes can replace dead instructions with Nops
+            // without compacting the block yet. A still-live Phi after those Nops
+            // remains edge-indexed and must participate in the forwarding update.
             if (phi.OpCode != OpCode.Phi)
-                break;
+                continue;
             if (phi.Operands.Count != oldPredecessors.Length + 1)
                 return false;
 
@@ -313,7 +316,7 @@ public class ISILControlFlowGraph
         return true;
     }
 
-    /// <summary>Removes one CFG edge and the matching incoming value from each leading phi.</summary>
+    /// <summary>Removes one CFG edge and the matching incoming value from every phi in the target block.</summary>
     public void RemoveEdge(Block from, Block to)
     {
         var predecessorIndex = to.Predecessors.IndexOf(from);
@@ -323,8 +326,11 @@ public class ISILControlFlowGraph
 
         foreach (var instruction in to.Instructions)
         {
+            // PHIs can be separated by Nops after earlier passes replace dead
+            // instructions in-place. Their operands are still aligned with the
+            // predecessor list, even when they are no longer at the block head.
             if (instruction.OpCode != OpCode.Phi)
-                break;
+                continue;
             if (predecessorIndex + 1 < instruction.Operands.Count)
                 instruction.RemoveOperandAt(predecessorIndex + 1);
         }
