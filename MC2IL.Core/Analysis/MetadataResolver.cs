@@ -848,8 +848,12 @@ public static class MetadataResolver
             || raw > binary.RawLength - sizeof(uint))
             return false;
 
-        value = binary.ReadPointerAtVirtualAddress(literalAddress);
-        return value <= uint.MaxValue;
+        var literalValue = binary.ReadPointerAtVirtualAddress(literalAddress);
+        if (literalValue > uint.MaxValue)
+            return false;
+
+        value = (long)literalValue;
+        return true;
     }
 
     internal static bool TryResolveArmV7PcRelativeAddress(
