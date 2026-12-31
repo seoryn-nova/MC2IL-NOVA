@@ -2982,6 +2982,20 @@ public static class MetadataResolver
         if (call.OpCode is not (OpCode.Call or OpCode.CallVoid))
             return false;
 
+        // The normal caller has already established the exact helper/thunk identity.
+        // Keep this lower-level entry point version-safe too: lookalike addresses in
+        // later Unity builds or non-ARMv7 metadata must not inherit FF 1.62.2 semantics.
+        if (!appContext.Binary.is32Bit
+            || !appContext.Binary.IsLittleEndian
+            || appContext.InstructionSet is not ArmV7InstructionSet
+            || appContext.MetadataVersion != 24.1f)
+        {
+            Trace("UNSUPPORTED_RUNTIME_LAYOUT",
+                $"is32Bit={appContext.Binary.is32Bit}; littleEndian={appContext.Binary.IsLittleEndian}; "
+                + $"instructionSet={appContext.InstructionSet.GetType().Name}; metadata={appContext.MetadataVersion}");
+            return false;
+        }
+
         var firstArgument = call.OpCode == OpCode.CallVoid ? 1 : 2;
         if (call.Operands.Count <= firstArgument)
         {
