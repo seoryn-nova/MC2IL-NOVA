@@ -2902,16 +2902,22 @@ public static class MetadataResolver
         //   not/conditional lowering whose taken edge means bit 0 is set.
         // The branch target is the fast continuation; the fall-through block
         // contains the one verified RunClassConstructor call.
-        var predicateDefinition = ResolveLocalCopy(predicate, definitions);
-        var inverted = predicateDefinition is
+        var predicateLocal = ResolveLocalCopy(predicate, definitions);
+        if (!definitions.TryGetValue(predicateLocal, out var predicateDefinition))
+            return false;
+
+        var inverted = false;
+        if (predicateDefinition is
             {
                 OpCode: OpCode.Not,
-                Operands: [_, LocalVariable negated]
-            };
-        if (inverted)
-            predicateDefinition = ResolveDefinition(
-                ResolveLocalCopy(negated: (LocalVariable)predicateDefinition!.Operands[1], definitions),
-                definitions);
+                Operands: [_, LocalVariable notSource]
+            })
+        {
+            inverted = true;
+            var notSourceLocal = ResolveLocalCopy(notSource, definitions);
+            if (!definitions.TryGetValue(notSourceLocal, out predicateDefinition))
+                return false;
+        }
 
         if (predicateDefinition is not
                 {
@@ -2971,12 +2977,6 @@ public static class MetadataResolver
             return local;
         }
 
-        static Instruction? ResolveDefinition(
-            LocalVariable? local,
-            IReadOnlyDictionary<LocalVariable, Instruction> definitions)
-            => local != null && definitions.TryGetValue(local, out var definition)
-                ? definition
-                : null;
     }
 
     internal static bool TryElideArmV7ClassInitCallBeforeStaticField(
