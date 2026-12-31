@@ -2600,6 +2600,24 @@ public static class IlGenerator
 
             case OpCode.Call:
             case OpCode.CallVoid:
+                if (instruction.Operands is
+                    [RuntimeHelpersRunClassConstructorReference, TypeAnalysisContext representedClassType])
+                {
+                    var coreLibrary = module.CorLibTypeFactory;
+                    var runtimeTypeHandle = coreLibrary.CorLibScope
+                        .CreateTypeReference("System", "RuntimeTypeHandle").ToTypeSignature();
+                    var runtimeHelpers = coreLibrary.CorLibScope
+                        .CreateTypeReference("System.Runtime.CompilerServices", "RuntimeHelpers");
+                    var runClassConstructor = runtimeHelpers.CreateMemberReference(
+                        "RunClassConstructor",
+                        MethodSignature.CreateStatic(coreLibrary.Void, [runtimeTypeHandle]));
+
+                    instructions.Add(CilOpCodes.Ldtoken,
+                        representedClassType.ToTypeSignature().ToTypeDefOrRef());
+                    instructions.Add(CilOpCodes.Call, runClassConstructor);
+                    break;
+                }
+
                 if (instruction.Operands[0] is not MethodAnalysisContext targetMethod)
                 {
                     var unresolvedTarget = instruction.Operands[0] is Immediate targetAddress
