@@ -458,7 +458,7 @@ public class ArmV7ClassInitGuardLiftingTests
         var phi = new Instruction(17, OpCode.Phi,
             mergedCurrentGame, earlierValue, earlierValue, slowValue);
         merge.Instructions.Add(phi);
-        merge.Instructions.Add(new Instruction(18, OpCode.Return, new Immediate(1)));
+        merge.Instructions.Add(new Instruction(18, OpCode.Return, mergedCurrentGame));
 
         // Explicitly keep predecessor order in lockstep with the Phi inputs:
         // [guard, finished-check, slow] -> [earlier value, earlier value, slow reload].
