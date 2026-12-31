@@ -456,6 +456,12 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         LocalVariables.ResolveTypesAndFields(this);
         TraceFfnovaCallTargets("LOCAL_TYPES_FIELDS");
 
+        // Revisit Unity 2018 ARMv7 Class::Init guards only after static field
+        // references have been resolved. This permits an exact same-field
+        // dominance proof without weakening the raw class-layout checks.
+        if (MetadataInitGuardRemover.RemoveVerifiedArmV7CctorGuardsAfterFieldResolution(this))
+            TraceFfnovaCallTargets("LATE_CLASS_INIT_GUARD_RECOVERY");
+
         // Resolve the stripped FF 1.62.2 Class::Init helper after class-pointer
         // locals have received their RuntimeClassTypeAnalysisContext. Resolving it
         // earlier can lose this exact type evidence and leaves stale ABI spill args.
