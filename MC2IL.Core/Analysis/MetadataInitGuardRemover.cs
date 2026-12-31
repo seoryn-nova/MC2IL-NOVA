@@ -402,6 +402,24 @@ public static class MetadataInitGuardRemover
                 classInitHelperFingerprintVerified
                     && IsEquivalentStaticFieldReload(candidate, guard, merge, [slow], definitions, klass);
 
+            // The exact same-field/null-check proof is narrower than generic region
+            // collection. Run it first: generic collection can succeed even when the
+            // path has no remaining Class::Init call, or can later reject on phi
+            // values that this proof explicitly validates and repairs.
+            if (TryRemoveArmV7DuplicateStaticFieldCctorSlowPath(
+                    cfg, guard, finishedCheck, slow, merge, klass, definitions,
+                    classInitHelperFingerprintVerified, flagLoad, discardedLoads,
+                    out var duplicateFieldReason))
+            {
+                removedGuardCount++;
+                if (traceTarget)
+                    Console.WriteLine(
+                        $"[ARMV7_CCTOR_DUPLICATE_STATIC_FIELD_REMOVE] guard=B{guard.ID}; "
+                        + $"finished=B{finishedCheck.ID}; slow=B{slow.ID}; merge=B{merge.ID}; "
+                        + $"class={klass}; proof={duplicateFieldReason}");
+                continue;
+            }
+
             var regionCollected = TryCollectRegion(cfg, finishedCheck, slow, merge, false, null, null, out var region,
                 additionalClassInitCall: IsValidatedRawClassInitCall,
                 additionalRuntimeMemoryLoad: candidate =>
@@ -416,20 +434,6 @@ public static class MetadataInitGuardRemover
                 });
             if (!regionCollected)
             {
-                if (TryRemoveArmV7DuplicateStaticFieldCctorSlowPath(
-                        cfg, guard, finishedCheck, slow, merge, klass, definitions,
-                        classInitHelperFingerprintVerified, flagLoad, discardedLoads,
-                        out var duplicateFieldReason))
-                {
-                    removedGuardCount++;
-                    if (traceTarget)
-                        Console.WriteLine(
-                            $"[ARMV7_CCTOR_DUPLICATE_STATIC_FIELD_REMOVE] guard=B{guard.ID}; "
-                            + $"finished=B{finishedCheck.ID}; slow=B{slow.ID}; merge=B{merge.ID}; "
-                            + $"class={klass}; proof={duplicateFieldReason}");
-                    continue;
-                }
-
                 TraceSkip($"initializer-region-rejected slow={slow.ID}; classInitFingerprint={classInitHelperFingerprintVerified}");
                 continue;
             }
