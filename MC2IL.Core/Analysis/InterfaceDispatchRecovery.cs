@@ -142,10 +142,13 @@ public static class InterfaceDispatchRecovery
         methodInfoOffset = -1;
         methodPointerOffset = -1;
 
-        if (isArmV7 && pointerSize == 4 && observedMethodPointerOffset == 4)
+        if (isArmV7 && pointerSize == 4 && observedMethodPointerOffset == 0)
         {
-            methodPointerOffset = 4;
-            methodInfoOffset = 0;
+            // Confirmed by the game's native sequence:
+            // ldr r3, [VirtualInvokeData+0]; ldr r2, [VirtualInvokeData+4];
+            // blx r3, while the MethodInfo at +4 is passed in the hidden ABI slot.
+            methodPointerOffset = 0;
+            methodInfoOffset = 4;
             return true;
         }
 
