@@ -25,6 +25,61 @@ public class IlGeneratorTests
     }
 
     [Test]
+    public void RuntimeHelpersClassInitReferenceEmitsLdtokenAndExternalCall()
+    {
+        var appContext = MC2ILApi.CurrentAppContext!;
+        var systemTypes = appContext.SystemTypes;
+        var ownerContext = new InjectedTypeAnalysisContext(
+            systemTypes.SystemObjectType.DeclaringAssembly,
+            "Tests", "ExternalClassInit", systemTypes.SystemObjectType,
+            ReflectionTypeAttributes.Public);
+        var callerContext = new InjectedMethodAnalysisContext(
+            ownerContext, "InitializeStringType", systemTypes.SystemVoidType,
+            ReflectionMethodAttributes.Public | ReflectionMethodAttributes.Static, []);
+        callerContext.ControlFlowGraph = new ISILControlFlowGraph([
+            new Instruction(0, OpCode.CallVoid,
+                RuntimeHelpersRunClassConstructorReference.Instance, systemTypes.SystemStringType),
+            new Instruction(1, OpCode.Return)
+        ]);
+        callerContext.Locals = [];
+        callerContext.ParameterLocals = [];
+        callerContext.AnalysisWarnings = [];
+
+        var module = new ModuleDefinition("ExternalClassInit.dll",
+            new AssemblyReference("mscorlib", new Version(4, 0, 0, 0)));
+        var objectDefinition = new TypeDefinition("System", "Object",
+            TypeAttributes.Public | TypeAttributes.Class);
+        var stringDefinition = new TypeDefinition("System", "String",
+            TypeAttributes.Public | TypeAttributes.Sealed | TypeAttributes.Class, objectDefinition);
+        var ownerDefinition = new TypeDefinition("Tests", "ExternalClassInit",
+            TypeAttributes.Public | TypeAttributes.Class, objectDefinition);
+        module.TopLevelTypes.Add(objectDefinition);
+        module.TopLevelTypes.Add(stringDefinition);
+        module.TopLevelTypes.Add(ownerDefinition);
+        systemTypes.SystemObjectType.PutExtraData("AsmResolverType", objectDefinition);
+        systemTypes.SystemStringType.PutExtraData("AsmResolverType", stringDefinition);
+        ownerContext.PutExtraData("AsmResolverType", ownerDefinition);
+
+        var callerDefinition = new MethodDefinition("InitializeStringType",
+            MethodAttributes.Public | MethodAttributes.Static,
+            MethodSignature.CreateStatic(module.CorLibTypeFactory.Void));
+        ownerDefinition.Methods.Add(callerDefinition);
+        callerContext.PutExtraData("AsmResolverMethod", callerDefinition);
+
+        IlGenerator.GenerateIl(callerContext, callerDefinition);
+
+        var body = callerDefinition.CilMethodBody!;
+        Assert.That(body.Instructions.Any(instruction => instruction.OpCode == CilOpCodes.Ldtoken
+            && instruction.Operand?.ToString()?.Contains("String", StringComparison.Ordinal) == true), Is.True,
+            "The represented managed type must become a RuntimeTypeHandle via ldtoken.");
+        Assert.That(body.Instructions.Any(instruction => instruction.OpCode == CilOpCodes.Call
+            && instruction.Operand?.ToString()?.Contains("RunClassConstructor", StringComparison.Ordinal) == true), Is.True,
+            "The call must target the real external RuntimeHelpers MemberReference.");
+        Assert.That(body.Instructions.Any(instruction => instruction.OpCode == CilOpCodes.Ldnull), Is.False);
+        Assert.That(body.ComputeMaxStack(), Is.GreaterThanOrEqualTo(1));
+    }
+
+    [Test]
     public void IsInstanceUnwrapsRuntimeClassTargetAndEmitsManagedReferenceLocal()
     {
         var appContext = MC2ILApi.CurrentAppContext!;
