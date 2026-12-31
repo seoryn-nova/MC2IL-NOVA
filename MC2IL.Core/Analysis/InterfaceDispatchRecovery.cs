@@ -266,6 +266,7 @@ public static class InterfaceDispatchRecovery
     {
         var visited = new HashSet<Block>();
         var pending = new Queue<Block>();
+        var reachedTarget = false;
         pending.Enqueue(start);
 
         while (pending.Count > 0)
@@ -273,18 +274,20 @@ public static class InterfaceDispatchRecovery
             var current = pending.Dequeue();
             if (!visited.Add(current))
                 continue;
-            // Stop at the merge. A later loop iteration may legitimately visit
-            // the other definition block, but that is not an intervening write
-            // on the current path to this dispatch.
+            // Stop each path at the merge. A later loop iteration may legitimately
+            // visit the other definition block, but no pre-merge path may reach it.
             if (current == target)
-                return true;
-            if (current == forbidden)
+            {
+                reachedTarget = true;
                 continue;
+            }
+            if (current == forbidden)
+                return false;
             foreach (var successor in current.Successors)
                 pending.Enqueue(successor);
         }
 
-        return false;
+        return reachedTarget;
     }
 
     private static TypeAnalysisContext? ResolveInterfaceType(
