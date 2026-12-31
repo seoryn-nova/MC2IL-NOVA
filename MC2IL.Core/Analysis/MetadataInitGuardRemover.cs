@@ -398,6 +398,20 @@ public static class MetadataInitGuardRemover
                 });
             if (!regionCollected)
             {
+                if (TryRemoveArmV7DuplicateStaticFieldCctorSlowPath(
+                        cfg, guard, finishedCheck, slow, merge, klass, definitions,
+                        classInitHelperFingerprintVerified, flagLoad, discardedLoads,
+                        out var duplicateFieldReason))
+                {
+                    removedGuardCount++;
+                    if (traceTarget)
+                        Console.WriteLine(
+                            $"[ARMV7_CCTOR_DUPLICATE_STATIC_FIELD_REMOVE] guard=B{guard.ID}; "
+                            + $"finished=B{finishedCheck.ID}; slow=B{slow.ID}; merge=B{merge.ID}; "
+                            + $"class={klass}; proof={duplicateFieldReason}");
+                    continue;
+                }
+
                 TraceSkip($"initializer-region-rejected slow={slow.ID}; classInitFingerprint={classInitHelperFingerprintVerified}");
                 continue;
             }
@@ -618,6 +632,166 @@ public static class MetadataInitGuardRemover
         // exact values tested by the surrounding guard. If several such paths exist,
         // their common target is retained as additional corroboration.
         return new HashSet<ulong>(matches.Where(pair => pair.Value.Count >= 1).Select(pair => pair.Key));
+    }
+
+    private static bool TryRemoveArmV7DuplicateStaticFieldCctorSlowPath(
+        ISILControlFlowGraph cfg,
+        Block guard,
+        Block finishedCheck,
+        Block slow,
+        Block merge,
+        LocalVariable klass,
+        Dictionary<LocalVariable, Instruction> definitions,
+        bool classInitHelperFingerprintVerified,
+        Instruction flagLoad,
+        HashSet<Instruction> discardedLoads,
+        out string proof)
+    {
+        proof = string.Empty;
+        if (!classInitHelperFingerprintVerified
+            || klass.Type is not RuntimeClassTypeAnalysisContext runtimeClass
+            || runtimeClass.IsVirtualDispatchOnly
+            || guard.Predecessors is not [var preheader]
+            || !ReferenceEquals(guard.Predecessors[0], preheader)
+            || finishedCheck.Predecessors is not [var finishedPredecessor]
+            || !ReferenceEquals(finishedPredecessor, guard)
+            || slow.Predecessors is not [var slowPredecessor]
+            || !ReferenceEquals(slowPredecessor, finishedCheck)
+            || guard.Successors.Count != 2
+            || !guard.Successors.Contains(merge)
+            || finishedCheck.Successors.Count != 2
+            || !finishedCheck.Successors.Contains(merge)
+            || !merge.Predecessors.Contains(guard)
+            || !merge.Predecessors.Contains(finishedCheck)
+            || !merge.Predecessors.Contains(slow))
+            return false;
+
+        // The class initializer is redundant only when a successful ldsfld of the
+        // exact same static field already dominates this guard. The earlier null
+        // check must branch away on null; reaching the cctor guard therefore proves
+        // that the static field access has already completed its managed type init.
+        if (preheader.Instructions.LastOrDefault() is not
+                { OpCode: OpCode.ConditionalJump, Operands: [Block earlierNullPath, LocalVariable earlierCondition] }
+            || !preheader.Successors.Contains(guard)
+            || !preheader.Successors.Contains(earlierNullPath)
+            || preheader.Successors.Count != 2
+            || !definitions.TryGetValue(earlierCondition, out var earlierComparison)
+            || earlierComparison is not
+                { OpCode: OpCode.CheckEqual, Operands: [_, LocalVariable earlierValue, Immediate { Value: 0 }] }
+            || !definitions.TryGetValue(earlierValue, out var earlierLoad)
+            || earlierLoad is not
+                { OpCode: OpCode.Move, Operands: [LocalVariable earlierDestination, FieldReference earlierField] }
+            || !earlierField.Field.IsStatic
+            || !MetadataResolver.IsSameType(earlierField.Field.DeclaringType, runtimeClass.RepresentedType)
+            || !IsArmV7FalseReturnBlock(earlierNullPath))
+            return false;
+
+        // Do not move the proof across a call, store, or another field read: the
+        // already-completed static load must be the value checked on the edge into
+        // this guard.
+        var earlierLoadIndex = preheader.Instructions.IndexOf(earlierLoad);
+        var earlierComparisonIndex = preheader.Instructions.IndexOf(earlierComparison);
+        var earlierBranchIndex = preheader.Instructions.Count - 1;
+        if (earlierLoadIndex < 0 || earlierComparisonIndex <= earlierLoadIndex
+            || earlierBranchIndex <= earlierComparisonIndex
+            || preheader.Instructions.Skip(earlierLoadIndex + 1)
+                .Take(earlierBranchIndex - earlierLoadIndex - 1)
+                .Any(instruction => instruction != earlierComparison
+                    && instruction.OpCode != OpCode.Nop
+                    && !IsSideEffectFree(instruction)))
+            return false;
+
+        if (slow.Successors.Count != 2
+            || !slow.Successors.Contains(merge)
+            || slow.Instructions.LastOrDefault() is not
+                { OpCode: OpCode.ConditionalJump, Operands: [Block slowNullPath, LocalVariable slowCondition] }
+            || !slow.Successors.Contains(slowNullPath)
+            || !IsArmV7NullReferenceThrowBlock(slowNullPath)
+            || !definitions.TryGetValue(slowCondition, out var slowComparison)
+            || slowComparison is not
+                { OpCode: OpCode.CheckEqual, Operands: [_, LocalVariable slowValue, Immediate { Value: 0 }] }
+            || !definitions.TryGetValue(slowValue, out var slowLoad)
+            || slowLoad is not
+                { OpCode: OpCode.Move, Operands: [LocalVariable slowDestination, FieldReference slowField] }
+            || !slowField.Field.IsStatic
+            || !ReferenceEquals(earlierField.Field, slowField.Field))
+            return false;
+
+        // The only call in this path must be the fingerprint-verified IL2CPP
+        // Class::Init helper for this exact Il2CppClass*. No managed work or other
+        // memory read may be discarded with it.
+        var initCalls = slow.Instructions.Where(instruction => instruction.IsCall).ToArray();
+        if (initCalls is not [{ } initCall]
+            || !IsVerifiedArmV7ClassInitHelperCall(initCall, klass, definitions))
+            return false;
+
+        var allowedSlowInstructions = new HashSet<Instruction>
+        {
+            initCall, slowLoad, slowComparison, slow.Instructions[^1]
+        };
+        if (slow.Instructions.Any(instruction =>
+                !allowedSlowInstructions.Contains(instruction)
+                && instruction.OpCode != OpCode.Nop
+                && !IsSideEffectFree(instruction)))
+            return false;
+
+        // The merge phi must already carry exactly the first static-field value on
+        // both fast edges, and the reloaded value only on the slow edge. This proves
+        // the slow-path reload/null-check contributes no new managed value.
+        var slowPredecessorIndex = merge.Predecessors.IndexOf(slow);
+        var guardPredecessorIndex = merge.Predecessors.IndexOf(guard);
+        var finishedPredecessorIndex = merge.Predecessors.IndexOf(finishedCheck);
+        if (slowPredecessorIndex < 0 || guardPredecessorIndex < 0 || finishedPredecessorIndex < 0)
+            return false;
+
+        var matchingPhiFound = false;
+        foreach (var phi in merge.Instructions.TakeWhile(instruction => instruction.OpCode == OpCode.Phi))
+        {
+            if (phi.Operands.Count != merge.Predecessors.Count + 1)
+                return false;
+
+            var slowInput = FollowCopies(phi.Operands[slowPredecessorIndex + 1], definitions);
+            if (!ReferenceEquals(slowInput, slowDestination))
+                continue;
+
+            var guardInput = FollowCopies(phi.Operands[guardPredecessorIndex + 1], definitions);
+            var finishedInput = FollowCopies(phi.Operands[finishedPredecessorIndex + 1], definitions);
+            if (!ReferenceEquals(guardInput, earlierDestination)
+                || !ReferenceEquals(finishedInput, earlierDestination))
+                return false;
+
+            matchingPhiFound = true;
+        }
+
+        if (!matchingPhiFound)
+            return false;
+
+        HashSet<Block> region = [finishedCheck, slow];
+        if (HasEscapingValues(cfg, region, merge))
+            return false;
+
+        // Excise repairs the merge phi by dropping only the two slow-edge inputs.
+        // The null-return edge behind the first field read remains untouched; the
+        // duplicate slow null-check becomes unreachable with its discarded block.
+        Excise(cfg, guard, finishedCheck, merge, region);
+        cfg.RemoveUnreachableBlocks();
+        discardedLoads.Add(flagLoad);
+        proof = $"earlier static field={earlierField.Field.DeclaringType.FullName}::{earlierField.Field.Name}; "
+            + "same-field phi inputs agree on fast paths; slow path only reloaded the already-checked field";
+        return true;
+    }
+
+    private static bool IsArmV7FalseReturnBlock(Block block)
+    {
+        var meaningful = block.Instructions.Where(instruction => instruction.OpCode != OpCode.Nop).ToArray();
+        return meaningful is [{ OpCode: OpCode.Return, Operands: [Immediate { Value: 0 }] }];
+    }
+
+    private static bool IsArmV7NullReferenceThrowBlock(Block block)
+    {
+        var meaningful = block.Instructions.Where(instruction => instruction.OpCode != OpCode.Nop).ToArray();
+        return meaningful is
+            [{ OpCode: OpCode.Throw, Operands: [TypeAnalysisContext { FullName: "System.NullReferenceException" }] }];
     }
 
     private static bool TryRemoveArmV7FinishedOnlyGuard(
