@@ -124,7 +124,7 @@ public static class InterfaceDispatchRecovery
         MethodAnalysisContext Resolved,
         LocalVariable InvokeDataLocal,
         Instruction? InvokeDataPhi,
-        Block? Merge,
+        Block Merge,
         Instruction SlowCall,
         LocalVariable KlassLocal);
 
@@ -155,7 +155,7 @@ public static class InterfaceDispatchRecovery
             return null;
 
         Instruction? invokeDataPhi = null;
-        Block? merge = null;
+        Block merge;
         Instruction? slowCall;
         Instruction? vtableEntry;
 
@@ -183,6 +183,7 @@ public static class InterfaceDispatchRecovery
                     invokeData, allDefinitions, homeBlock, homeBlock[dispatch],
                     out slowCall, out vtableEntry))
                 return null;
+            merge = homeBlock[dispatch];
         }
 
         // The ARMv7 slow path must be the exact Unity 2018.4 helper from the
