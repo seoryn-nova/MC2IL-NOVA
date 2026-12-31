@@ -24,6 +24,67 @@ public class IlGeneratorTests
         TestGameLoader.LoadSimple2019Game();
     }
 
+    [Test]
+    public void CSharpIlGenerationPrunesDetachedBlocksBeforeEmittingNativeMemoryReads()
+    {
+        var appContext = MC2ILApi.CurrentAppContext!;
+        var systemTypes = appContext.SystemTypes;
+        var ownerContext = new InjectedTypeAnalysisContext(
+            systemTypes.SystemObjectType.DeclaringAssembly,
+            "Tests", "ReachableOnlyCil", systemTypes.SystemObjectType,
+            ReflectionTypeAttributes.Public);
+        var callerContext = new InjectedMethodAnalysisContext(
+            ownerContext, "EmitReachableOnly", systemTypes.SystemInt32Type,
+            ReflectionMethodAttributes.Public | ReflectionMethodAttributes.Static, []);
+
+        var result = new LocalVariable("result", new Register(null, "result"),
+            systemTypes.SystemInt32Type);
+        var graph = new ISILControlFlowGraph([
+            new Instruction(0, OpCode.Move, result, Imm(7)),
+            new Instruction(1, OpCode.Return, result)
+        ]);
+
+        var unreachablePointer = new LocalVariable("unreachablePointer",
+            new Register(null, "unreachablePointer"), systemTypes.SystemUInt32Type);
+        var detached = new Block { ID = 100 };
+        detached.Instructions.Add(new Instruction(100, OpCode.Move, unreachablePointer,
+            new MemoryOperand(null, addend: 0))
+        {
+            OperandWidth = 32,
+            MemoryAccessSize = 4
+        });
+        detached.Instructions.Add(new Instruction(101, OpCode.Return, unreachablePointer));
+        graph.Blocks.Add(detached);
+
+        callerContext.ControlFlowGraph = graph;
+        callerContext.Locals = [result, unreachablePointer];
+        callerContext.ParameterLocals = [];
+        callerContext.AnalysisWarnings = [];
+
+        var module = new ModuleDefinition("ReachableOnlyCil.dll",
+            new AssemblyReference("mscorlib", new Version(4, 0, 0, 0)));
+        var ownerDefinition = new TypeDefinition("Tests", "ReachableOnlyCil",
+            TypeAttributes.Public | TypeAttributes.Class,
+            module.CorLibTypeFactory.Object.ToTypeDefOrRef());
+        module.TopLevelTypes.Add(ownerDefinition);
+        ownerContext.PutExtraData("AsmResolverType", ownerDefinition);
+
+        var callerDefinition = new MethodDefinition("EmitReachableOnly",
+            MethodAttributes.Public | MethodAttributes.Static,
+            MethodSignature.CreateStatic(module.CorLibTypeFactory.Int32));
+        ownerDefinition.Methods.Add(callerDefinition);
+        callerContext.PutExtraData("AsmResolverMethod", callerDefinition);
+
+        IlGenerator.GenerateIl(callerContext, callerDefinition);
+
+        Assert.That(graph.Blocks, Does.Not.Contain(detached),
+            "A detached block containing a zero-base native load must be pruned before CIL is emitted.");
+        Assert.That(callerDefinition.CilMethodBody!.Instructions.Any(
+            instruction => instruction.OpCode == CilOpCodes.Ret), Is.True);
+        Assert.That(callerDefinition.CilMethodBody.Instructions.Any(
+            instruction => instruction.OpCode == CilOpCodes.Ldobj), Is.False);
+    }
+
     [TestCase("System.Int64")]
     [TestCase("System.UInt64")]
     [TestCase("System.Double")]
