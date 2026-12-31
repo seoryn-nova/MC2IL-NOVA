@@ -38,6 +38,55 @@ public static class IlGenerator
             [appContext.SystemTypes.SystemStringType]);
     }
 
+    // A TypeInfo operand is an Il2CppClass* analysis wrapper, not the managed
+    // target type accepted by CIL isinst. Preserve the wrapper for native metadata
+    // operations, but unwrap it at this operation boundary where the CLR requires
+    // a real managed TypeDefOrRef and an object-reference result local.
+    private static void NormalizeRuntimeClassIsInstanceTargets(
+        MethodAnalysisContext context, ISILControlFlowGraph graph)
+    {
+        foreach (var instruction in graph.Instructions)
+        {
+            if (instruction is not
+                {
+                    OpCode: OpCode.IsInstance,
+                    Operands: [LocalVariable destination, _, RuntimeClassTypeAnalysisContext runtimeClass]
+                })
+                continue;
+
+            var representedType = ArmV7BoxHelperRecovery.UnwrapRuntimeClassType(runtimeClass);
+            if (representedType == null || !MetadataResolver.IsDefinitelyReferenceType(representedType))
+                continue;
+
+            // The result of isinst is either an instance of the represented managed
+            // type or null. Only retag a destination whose previous type is unknown,
+            // the exact same runtime-class wrapper, or a safe object supertype.
+            if (destination.Type is RuntimeClassTypeAnalysisContext destinationRuntimeClass
+                && (destinationRuntimeClass.IsVirtualDispatchOnly
+                    || !MetadataResolver.IsSameType(destinationRuntimeClass.RepresentedType, representedType)))
+                continue;
+
+            if (destination.Type is { } destinationType
+                && destinationType is not RuntimeClassTypeAnalysisContext
+                && !MetadataResolver.IsSameType(destinationType, representedType)
+                && destinationType.FullName != "System.Object")
+                continue;
+
+            // IsInstance destinations are SSA results. If multiple instructions define
+            // this local, changing its local signature could reinterpret unrelated data.
+            if (graph.Instructions.Count(candidate => ReferenceEquals(candidate.Destination, destination)) != 1)
+                continue;
+
+            instruction.SetOperand(2, representedType);
+            destination.Type = representedType;
+
+            if (context.ShouldTraceFfnovaSemantic)
+                Console.WriteLine(
+                    $"[RUNTIME_CLASS_ISINSTANCE_UNWRAPPED] method={context.FullNameWithSignature}; "
+                    + $"destination={destination.Name}; target={representedType.FullName}");
+        }
+    }
+
     public static void GenerateIl(MethodAnalysisContext context, MethodDefinition definition)
     {
         var graph = context.ControlFlowGraph!;
@@ -187,6 +236,8 @@ public static class IlGenerator
                 }
             }
         }
+
+        NormalizeRuntimeClassIsInstanceTargets(context, graph);
 
         // Map ISIL locals to IL
         Dictionary<LocalVariable, CilLocalVariable> locals = [];
