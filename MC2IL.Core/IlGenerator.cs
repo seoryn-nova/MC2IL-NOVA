@@ -41,6 +41,11 @@ public static class IlGenerator
     public static void GenerateIl(MethodAnalysisContext context, MethodDefinition definition)
     {
         var graph = context.ControlFlowGraph!;
+        // CFG transforms may leave detached blocks behind after a proven branch/slow-path
+        // excision. Never emit instructions from those blocks: a dead native null read can
+        // still make otherwise valid CIL fail verification even though no entry path reaches it.
+        graph.RemoveUnreachableBlocks();
+
         // Diagnostic-only switch used to separate ISIL-to-CIL generation defects from
         // defects introduced by optional post-generation expression/branch optimizers.
         var disableCilOptimizations = string.Equals(
