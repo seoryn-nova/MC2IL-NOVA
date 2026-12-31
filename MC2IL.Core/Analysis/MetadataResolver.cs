@@ -2935,8 +2935,12 @@ public static class MetadataResolver
                 {
                     OpCode: OpCode.And,
                     Operands: [_, LocalVariable flag, Immediate { Value: 1 }]
-                }
-            || ResolveDefinition(ResolveLocalCopy(flag, definitions), definitions) is not
+                })
+            return false;
+
+        var flagLocal = ResolveLocalCopy(flag, definitions);
+        if (!definitions.TryGetValue(flagLocal, out var flagLoad)
+            || flagLoad is not
                 {
                     OpCode: OpCode.Move,
                     MemoryAccessSize: 1,
