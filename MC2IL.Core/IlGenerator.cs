@@ -1877,19 +1877,37 @@ public static class IlGenerator
 
     private static IEnumerable<Block> GetCilBlockOrder(ISILControlFlowGraph graph, bool isIteratorMoveNext)
     {
+        // CFG rewriting can leave detached blocks in the block list after a guard
+        // or slow path is excised. They are not executable from the method entry,
+        // and emitting them can reintroduce invalid native-pointer instructions
+        // into an otherwise clean CIL body (the branch/return path itself is sound).
+        var reachable = new HashSet<Block> { graph.EntryBlock };
+        var pending = new Queue<Block>();
+        pending.Enqueue(graph.EntryBlock);
+        while (pending.Count != 0)
+        {
+            var current = pending.Dequeue();
+            foreach (var successor in current.Successors)
+                if (reachable.Add(successor))
+                    pending.Enqueue(successor);
+        }
+
         // Analysis can move the entry's first real block to the end when it splits
-        // edges. Start there, while preserving the relative layout of other blocks.
+        // edges. Start there, while preserving the relative layout of other reachable blocks.
         var first = graph.EntryBlock;
         var visited = new HashSet<Block>();
-        while (first.Instructions.Count == 0 && first.Successors is [var successor] && visited.Add(first))
+        while (first.Instructions.Count == 0 && first.Successors is [var successor]
+            && reachable.Contains(successor) && visited.Add(first))
             first = successor;
 
-        if (first != graph.EntryBlock && first != graph.ExitBlock && graph.Blocks.Contains(first))
+        if (first != graph.EntryBlock && first != graph.ExitBlock && reachable.Contains(first)
+            && graph.Blocks.Contains(first))
         {
             yield return first;
             // Metadata initialization can leave a trampoline at the entry of MoveNext.
             // Keep the state dispatch at the front where C# decompilers look for it.
             while (isIteratorMoveNext && first.Successors is [var next] && next != graph.ExitBlock
+                && reachable.Contains(next)
                 && first.Instructions.All(instruction => instruction.OpCode is OpCode.Nop or OpCode.Jump)
                 && visited.Add(first) && !visited.Contains(next))
             {
@@ -1899,7 +1917,8 @@ public static class IlGenerator
         }
 
         foreach (var block in graph.Blocks)
-            if (block != first && (!isIteratorMoveNext || !visited.Contains(block)))
+            if (reachable.Contains(block) && block != first
+                && (!isIteratorMoveNext || !visited.Contains(block)))
                 yield return block;
     }
 
