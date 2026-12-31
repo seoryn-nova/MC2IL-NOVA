@@ -6308,10 +6308,27 @@ public static class MetadataResolver
     }
 
     public static int SimplifyDominatedNullCheckBranches(MethodAnalysisContext method)
-        => SimplifyDominatedNullCheckBranches(method.ControlFlowGraph!);
+        => SimplifyDominatedNullCheckBranches(method.ControlFlowGraph!,
+            method.ShouldTraceFfnovaSemantic && method.FullName == "GCommon.UIBaseController::CreateView");
 
     internal static int SimplifyDominatedNullCheckBranches(ISILControlFlowGraph cfg)
+        => SimplifyDominatedNullCheckBranches(cfg, traceCreateView: false);
+
+    private static int SimplifyDominatedNullCheckBranches(ISILControlFlowGraph cfg, bool traceCreateView)
     {
+        void TraceCreateView(string message)
+        {
+            if (traceCreateView)
+                Console.Error.WriteLine($"[FFNOVA_DOMINATED_NULL_TRACE] {message}");
+        }
+
+        static string DescribePredecessors(Block block)
+            => "[" + string.Join(",", block.Predecessors.Select(predecessor => predecessor.ID)) + "]";
+
+        static string DescribePhi(Block block)
+            => string.Join(" || ", block.Instructions.TakeWhile(instruction => instruction.OpCode == OpCode.Phi)
+                .Select(phi => $"{phi}"));
+
         var simplified = 0;
         while (true)
         {
@@ -6338,6 +6355,11 @@ public static class MetadataResolver
                     continue;
 
                 var stableValue = FollowLocalCopies(checkedValue, definitions);
+                TraceCreateView(
+                    $"CANDIDATE block=B{block.ID}; branch={block.Instructions[^1]}; taken=B{taken.ID}; "
+                    + $"comparison={comparison}; checked={checkedValue}; stable={stableValue}; "
+                    + $"trueMeansNonNull={trueMeansNonNull}; successors=[{string.Join(",", block.Successors.Select(successor => successor.ID))}]; "
+                    + $"takenPredecessors={DescribePredecessors(taken)}; takenPhi={DescribePhi(taken)}");
                 var provenNonNull = false;
                 foreach (var guard in cfg.Blocks)
                 {
@@ -6350,13 +6372,22 @@ public static class MetadataResolver
 
                     foreach (var successor in guard.Successors)
                     {
-                        if (!TryResolveNullCondition(
-                                guardComparison, definitions,
-                                predicateTrueEdge: ReferenceEquals(successor, guardTaken),
-                                out var guardedValue, out var edgeMeansNonNull)
-                            || !edgeMeansNonNull
-                            || !ReferenceEquals(FollowLocalCopies(guardedValue, definitions), stableValue)
-                            || !dominators.Dominates(successor, block))
+                        var resolvesGuard = TryResolveNullCondition(
+                            guardComparison, definitions,
+                            predicateTrueEdge: ReferenceEquals(successor, guardTaken),
+                            out var guardedValue, out var edgeMeansNonNull);
+                        var guardedStableValue = resolvesGuard
+                            ? FollowLocalCopies(guardedValue, definitions)
+                            : null;
+                        var sameStableValue = resolvesGuard && ReferenceEquals(guardedStableValue, stableValue);
+                        var dominatesCandidate = resolvesGuard && dominators.Dominates(successor, block);
+                        TraceCreateView(
+                            $"GUARD candidate=B{block.ID}; guard=B{guard.ID}; successor=B{successor.ID}; "
+                            + $"comparison={guardComparison}; resolves={resolvesGuard}; edgeNonNull={edgeMeansNonNull}; "
+                            + $"guarded={guardedValue}; guardedStable={guardedStableValue}; same={sameStableValue}; "
+                            + $"dominates={dominatesCandidate}; guardTaken={(guard.Instructions.LastOrDefault()?.Operands.FirstOrDefault() is Block target ? $"B{target.ID}" : "<none>")}; "
+                            + $"successors=[{string.Join(",", guard.Successors.Select(item => item.ID))}]");
+                        if (!resolvesGuard || !edgeMeansNonNull || !sameStableValue || !dominatesCandidate)
                             continue;
 
                         provenNonNull = true;
@@ -6377,11 +6408,23 @@ public static class MetadataResolver
                     : block.Successors.First(successor => !ReferenceEquals(successor, taken));
                 var discarded = block.Successors.First(successor => !ReferenceEquals(successor, selected));
                 var branch = block.Instructions[^1];
+                TraceCreateView(
+                    $"SIMPLIFY block=B{block.ID}; branch={branch}; selected=B{selected.ID}; discarded=B{discarded.ID}; "
+                    + $"discardedPredIndex={discarded.Predecessors.IndexOf(block)}; discardedPredsBefore={DescribePredecessors(discarded)}; "
+                    + $"discardedPhiBefore={DescribePhi(discarded)}; selectedPredsBefore={DescribePredecessors(selected)}; "
+                    + $"selectedPhiBefore={DescribePhi(selected)}");
                 branch.OpCode = OpCode.Jump;
                 branch.SetOperands(selected);
                 block.CalculateBlockType();
                 cfg.RemoveEdge(block, discarded);
+                TraceCreateView(
+                    $"EDGE_REMOVED block=B{block.ID}; discarded=B{discarded.ID}; discardedPredsAfter={DescribePredecessors(discarded)}; "
+                    + $"discardedPhiAfter={DescribePhi(discarded)}; selectedPredsAfter={DescribePredecessors(selected)}; "
+                    + $"selectedPhiAfter={DescribePhi(selected)}");
                 cfg.RemoveUnreachableBlocks();
+                TraceCreateView(
+                    $"UNREACHABLE_REMOVED block=B{block.ID}; remainingBlocks={cfg.Blocks.Count}; "
+                    + $"selectedPreds={DescribePredecessors(selected)}; selectedPhi={DescribePhi(selected)}");
                 simplified++;
                 changed = true;
                 break; // CFG changed: rebuild definitions and dominators before continuing.
@@ -6391,6 +6434,7 @@ public static class MetadataResolver
                 break;
         }
 
+        TraceCreateView($"SUMMARY simplified={simplified}");
         return simplified;
     }
 
