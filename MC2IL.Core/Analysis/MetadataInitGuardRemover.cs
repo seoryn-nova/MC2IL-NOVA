@@ -732,7 +732,7 @@ public static class MetadataInitGuardRemover
             || slowLoad is not
                 { OpCode: OpCode.Move, Operands: [LocalVariable slowDestination, FieldReference slowField] }
             || !slowField.Field.IsStatic
-            || !ReferenceEquals(earlierField.Field, slowField.Field))
+            || !IsSameArmV7StaticField(earlierField.Field, slowField.Field))
             return false;
 
         // The only call in this path must be the fingerprint-verified IL2CPP
@@ -814,6 +814,26 @@ public static class MetadataInitGuardRemover
         proof = $"earlier static field={earlierField.Field.DeclaringType.FullName}::{earlierField.Field.Name}; "
             + "same-field phi inputs agree on fast paths; slow path only reloaded the already-checked field";
         return true;
+    }
+
+    private static bool IsSameArmV7StaticField(
+        FieldAnalysisContext left, FieldAnalysisContext right)
+    {
+        if (ReferenceEquals(left, right))
+            return true;
+
+        // Field resolution can create multiple FieldAnalysisContext wrappers for
+        // one IL2CPP field (for example, separate CFG paths that infer the same
+        // GameFacade.CurrentGame reference). Compare its stable metadata identity,
+        // not wrapper object identity. Token alone is not global, so also require
+        // the declaring type, static bit, and resolved field offset to agree.
+        return left.Token != 0
+            && left.Token == right.Token
+            && MetadataResolver.IsSameType(left.DeclaringType, right.DeclaringType)
+            && left.IsStatic
+            && right.IsStatic
+            && left.Offset >= 0
+            && left.Offset == right.Offset;
     }
 
     private static bool IsArmV7FalseReturnBlock(Block block)
