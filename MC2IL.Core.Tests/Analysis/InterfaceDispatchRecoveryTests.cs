@@ -10,11 +10,11 @@ public class InterfaceDispatchRecoveryTests
     {
         Assert.That(
             InterfaceDispatchRecovery.TryResolveVirtualInvokeDataOffsets(
-                isArmV7: true, pointerSize: 4, observedMethodPointerOffset: 4,
+                isArmV7: true, pointerSize: 4, observedMethodPointerOffset: 0,
                 out var methodInfoOffset, out var methodPointerOffset),
             Is.True);
-        Assert.That(methodPointerOffset, Is.EqualTo(4));
-        Assert.That(methodInfoOffset, Is.EqualTo(0));
+        Assert.That(methodPointerOffset, Is.EqualTo(0));
+        Assert.That(methodInfoOffset, Is.EqualTo(4));
     }
 
     [Test]
@@ -29,7 +29,7 @@ public class InterfaceDispatchRecoveryTests
         Assert.That(methodInfoOffset, Is.EqualTo(8));
     }
 
-    [TestCase(true, 4, 0)]
+    [TestCase(true, 4, 4)]
     [TestCase(true, 8, 4)]
     [TestCase(false, 8, 4)]
     [TestCase(false, 4, 0)]
