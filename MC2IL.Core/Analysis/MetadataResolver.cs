@@ -2672,6 +2672,29 @@ public static class MetadataResolver
         cfg.MergeCallBlocks();
     }
 
+    internal static int ResolveArmV7IsInstanceHelpers(MethodAnalysisContext method)
+    {
+        if (method.AppContext.MetadataVersion != 24.1f
+            || method.AppContext.InstructionSet is not ArmV7InstructionSet
+            || !method.AppContext.Binary.is32Bit)
+            return 0;
+
+        var recovered = 0;
+        foreach (var instruction in method.ControlFlowGraph!.Instructions)
+        {
+            if (ArmV7IsInstanceHelperRecovery.TryRewrite(method, instruction))
+            {
+                recovered++;
+                if (method.ShouldTraceFfnovaSemantic)
+                    Console.WriteLine(
+                        $"[ARMV7_ISINSTANCE_HELPER_RECOVERED] method={method.FullNameWithSignature}; "
+                        + $"instruction={instruction.Index}; target=il2cpp_vm_object_is_inst");
+            }
+        }
+
+        return recovered;
+    }
+
     internal static bool ResolveVerifiedArmV7ClassInitCalls(MethodAnalysisContext method)
     {
         if (!method.AppContext.Binary.is32Bit || method.AppContext.MetadataVersion != 24.1f
@@ -6039,7 +6062,7 @@ public static class MetadataResolver
         return true;
     }
 
-    private static bool IsDefinitelyReferenceType(TypeAnalysisContext type)
+    internal static bool IsDefinitelyReferenceType(TypeAnalysisContext type)
     {
         if (type.IsValueType || type.IsEnumType)
             return false;

@@ -456,6 +456,15 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         LocalVariables.ResolveTypesAndFields(this);
         TraceFfnovaCallTargets("LOCAL_TYPES_FIELDS");
 
+        // Recover the opaque ARMv7 il2cpp_vm_object_is_inst helper after runtime
+        // Il2CppClass pointers have converged to represented managed types.
+        var recoveredArmV7IsInstanceHelpers = MetadataResolver.ResolveArmV7IsInstanceHelpers(this);
+        if (recoveredArmV7IsInstanceHelpers > 0)
+        {
+            TraceFfnovaCallTargets("ARMV7_ISINSTANCE_HELPER_RECOVERY");
+            LocalVariables.ResolveTypesAndFields(this);
+        }
+
         // Resolve the stripped FF 1.62.2 Class::Init helper after class-pointer
         // locals and static fields have received their managed types. Resolving it
         // earlier can lose this exact type evidence and leaves stale ABI spill args.
