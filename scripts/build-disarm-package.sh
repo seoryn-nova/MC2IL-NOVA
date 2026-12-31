@@ -29,10 +29,16 @@ cat > "$config_file" <<EOF
 EOF
 
 dotnet restore "$source_dir/Disarm/Disarm.csproj" --configfile "$config_file"
+dotnet build "$source_dir/Disarm/Disarm.csproj" \
+  --configuration Release \
+  --no-restore \
+  -p:GeneratePackageOnBuild=false
 dotnet pack "$source_dir/Disarm/Disarm.csproj" \
   --configuration Release \
   --no-restore \
+  --no-build \
   --output "$feed_dir" \
+  -p:GeneratePackageOnBuild=false \
   -p:Version="$disarm_version"
 
 mapfile -t packages < <(find "$feed_dir" -maxdepth 1 -type f -iname 'Disarm*.nupkg' -print)
