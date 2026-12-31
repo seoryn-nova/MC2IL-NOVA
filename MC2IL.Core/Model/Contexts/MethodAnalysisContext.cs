@@ -450,9 +450,18 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // Delete inlined GC write barriers
         WriteBarrierRecovery.Run(this);
 
+        // Interface slow-path operands can be loaded from Il2CppClass* metadata
+        // slots. Resolve those local memory-read types before matching the helper's
+        // interface argument; ResolveAll runs earlier while several such locals
+        // still have no managed type attached.
+        LocalVariables.ResolveTypesAndFields(this);
+        TraceFfnovaCallTargets("LOCAL_TYPES_FIELDS_BEFORE_INTERFACE_DISPATCH");
+
         InterfaceDispatchRecovery.Run(this);
         TraceFfnovaCallTargets("INTERFACE_DISPATCH_RECOVERY");
 
+        // Re-run the type fixpoint after direct interface calls have replaced the
+        // native VirtualInvokeData dispatch sequence.
         LocalVariables.ResolveTypesAndFields(this);
         TraceFfnovaCallTargets("LOCAL_TYPES_FIELDS");
 
