@@ -2919,12 +2919,33 @@ public static class MetadataResolver
     }
 
     internal static bool TryRewriteArmV7ClassInitCall(
+        Instruction call, ApplicationAnalysisContext appContext)
+    {
+        if (call.OpCode is not (OpCode.Call or OpCode.CallVoid))
+            return false;
+
+        var firstArgument = call.OpCode == OpCode.CallVoid ? 1 : 2;
+        if (call.Operands.Count <= firstArgument)
+            return false;
+
+        var representedType = call.Operands[firstArgument] switch
+        {
+            RuntimeClassTypeAnalysisContext { IsVirtualDispatchOnly: false } runtimeClass
+                => runtimeClass.RepresentedType,
+            LocalVariable { Type: RuntimeClassTypeAnalysisContext { IsVirtualDispatchOnly: false } runtimeLocal }
+                => runtimeLocal.RepresentedType,
+            _ => null
+        };
+
+        return TryRewriteArmV7ClassInitCall(call, appContext, representedType);
+    }
+
+    internal static bool TryRewriteArmV7ClassInitCall(
         Instruction call, MethodAnalysisContext method)
     {
         if (call.OpCode is not (OpCode.Call or OpCode.CallVoid))
             return false;
 
-        var appContext = method.AppContext;
         var firstArgument = call.OpCode == OpCode.CallVoid ? 1 : 2;
         if (call.Operands.Count <= firstArgument)
             return false;
@@ -2939,21 +2960,27 @@ public static class MetadataResolver
         // an Il2CppClass<T>* handle. Resolve only the represented managed Type; the
         // original native class pointer must never become a managed argument.
         var representedType = ArmV7BoxHelperRecovery.ResolveBoxedType(method, classArgument);
-        if (representedType == null
+        return TryRewriteArmV7ClassInitCall(call, method.AppContext, representedType);
+    }
+
+    private static bool TryRewriteArmV7ClassInitCall(
+        Instruction call, ApplicationAnalysisContext appContext, TypeAnalysisContext? representedType)
+    {
+        if (call.OpCode is not (OpCode.Call or OpCode.CallVoid))
+            return false;
+
+        var firstArgument = call.OpCode == OpCode.CallVoid ? 1 : 2;
+        if (call.Operands.Count <= firstArgument
+            || representedType == null
             || representedType is RuntimeMethodInfoAnalysisContext
                 or RuntimeFieldInfoAnalysisContext
                 or StaticFieldStorageTypeAnalysisContext
             || representedType.FullName is "System.IntPtr" or "System.UIntPtr")
             return false;
 
-        // The pinned native helper is IL2CPP's Class::Init: it consumes exactly one
-        // Il2CppClass* (r0) and performs the has_cctor/cctor_finished checks internally.
-        // Preserve that behavior in recovered managed IL with the standard equivalent:
-        // RuntimeHelpers.RunClassConstructor(typeof(T).TypeHandle).
-        //
-        // Passing the represented TypeAnalysisContext as the argument is intentional:
-        // IlGenerator.LoadOperand recognizes RuntimeTypeHandle parameters and emits
-        // ldtoken directly, rather than producing a diagnostic/native pointer.
+        // Both pinned ARMv7 class-init helpers consume one Il2CppClass* and
+        // perform the metadata initialization / cctor checks internally. Preserve
+        // their managed effect with RuntimeHelpers.RunClassConstructor.
         var runtimeHelpers = appContext.GetAssemblyByName("mscorlib")
             ?.GetTypeByFullName("System.Runtime.CompilerServices.RuntimeHelpers");
         var candidates = runtimeHelpers?.Methods
