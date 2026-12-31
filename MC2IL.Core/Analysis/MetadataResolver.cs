@@ -6420,6 +6420,52 @@ public static class MetadataResolver
         }
     }
 
+    internal static bool TryGetRuntimeMethodPointerLoad(
+        IOperand callTarget,
+        MemoryOperand target,
+        Dictionary<LocalVariable, Instruction> definitions,
+        int pointerSizeBytes,
+        out Instruction pointerLoad)
+    {
+        pointerLoad = null!;
+        if (callTarget is not LocalVariable entry
+            || target is not
+            {
+                Index: null,
+                Scale: 0,
+                Addend: 0,
+                Base: LocalVariable { Type: RuntimeMethodInfoAnalysisContext }
+                    methodInfoLocal
+            }
+            || !definitions.TryGetValue(entry, out var definition)
+            || definition is not
+            {
+                OpCode: OpCode.Move,
+                MemoryAccessSize: null or var accessSize,
+                Operands:
+                [
+                    LocalVariable destination,
+                    MemoryOperand
+                    {
+                        Base: LocalVariable source,
+                        Index: null,
+                        Scale: 0,
+                        Addend: 0
+                    }
+                ]
+            }
+            || accessSize is not null && accessSize != pointerSizeBytes
+            || !ReferenceEquals(destination, entry)
+            || !ReferenceEquals(source, methodInfoLocal))
+            return false;
+
+        // Once a verified RuntimeMethodInfo* has been resolved to a managed MethodInfo,
+        // the native +0 method-pointer load used only as IndirectCall target is dead.
+        // The +8 invoker and all other MethodInfo fields are deliberately excluded.
+        pointerLoad = definition;
+        return true;
+    }
+
     public static bool ResolveVirtualCalls(MethodAnalysisContext method)
         => ResolveVirtualCalls(method, method.ControlFlowGraph!.Instructions);
 
@@ -6498,9 +6544,15 @@ public static class MetadataResolver
                 if (callingConventions == null || !callingConventions.HasRawArgumentLayout(instruction, representedMethod.AppContext))
                     continue;
 
+                var hasVerifiedDeadMethodPointerRead = TryGetRuntimeMethodPointerLoad(
+                    instruction.Operands[0], target, definitions, pointerSize,
+                    out var methodPointerRead);
+
                 if (isTailCall)
                 {
                     RewriteTailCall(instruction, representedMethod);
+                    if (hasVerifiedDeadMethodPointerRead)
+                        discardableDispatchLoads.Add(methodPointerRead);
                     changed = true;
                     continue;
                 }
@@ -6511,6 +6563,8 @@ public static class MetadataResolver
                 instruction.OpCode = representedMethod.IsVoid ? OpCode.CallVoid : OpCode.Call;
                 instruction.SetOperand(0, representedMethod);
                 callingConventions.RemapRawArguments(instruction, representedMethod, method);
+                if (hasVerifiedDeadMethodPointerRead)
+                    discardableDispatchLoads.Add(methodPointerRead);
                 changed = true;
                 continue;
             }
