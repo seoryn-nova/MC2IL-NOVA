@@ -2930,10 +2930,12 @@ public static class MetadataResolver
 
         var representedType = call.Operands[firstArgument] switch
         {
-            RuntimeClassTypeAnalysisContext { IsVirtualDispatchOnly: false } runtimeClass
-                => runtimeClass.RepresentedType,
-            LocalVariable { Type: RuntimeClassTypeAnalysisContext { IsVirtualDispatchOnly: false } runtimeLocal }
-                => runtimeLocal.RepresentedType,
+            RuntimeClassTypeAnalysisContext runtimeClass
+                => ArmV7BoxHelperRecovery.UnwrapRuntimeClassType(runtimeClass),
+            LocalVariable { Type: RuntimeClassTypeAnalysisContext runtimeLocal }
+                => ArmV7BoxHelperRecovery.UnwrapRuntimeClassType(runtimeLocal),
+            TypeAnalysisContext type
+                => ArmV7BoxHelperRecovery.UnwrapRuntimeClassType(type),
             _ => null
         };
 
