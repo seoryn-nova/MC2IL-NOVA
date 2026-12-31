@@ -38,6 +38,14 @@ public static class MetadataInitGuardRemover
     private const string ArmV7ClassInitHelperSha256 =
         "34FAAFA921CB7142F51A964665016284212B8E8D30D381FAA88D17E23174B44E";
 
+    // Generic-class initialization wrapper used by the original Free Fire
+    // 1.62.2 codegen path. This 56-byte helper is also XOR-0x1F encoded and
+    // performs metadata initialization before invoking the class cctor.
+    private const ulong ArmV7GenericClassInitHelperAddress = 0x0075B2C8;
+    private const int ArmV7GenericClassInitHelperLength = 56;
+    private const string ArmV7GenericClassInitHelperSha256 =
+        "21F319D94EBAFBEF88B6BD698445740442CB38135DC9411BA18E090FD559A1B0";
+
     // Byte holding Il2CppClass's bitfield, of which bit 0 is initialized_and_no_error.
     // TODO this is almost certainly not correct on every version... but which?
     private const long InitialisedFlagOffset64 = 0x135;
@@ -1463,20 +1471,51 @@ public static class MetadataInitGuardRemover
     internal static bool IsVerifiedArmV7ClassInitHelperTarget(
         ApplicationAnalysisContext appContext, ulong target)
     {
-        if (target != ArmV7ClassInitHelperAddress
-            || !appContext.Binary.is32Bit
+        if (!appContext.Binary.is32Bit
+            || appContext.InstructionSet is not ArmV7InstructionSet
             || appContext.MetadataVersion != 24.1f)
             return false;
 
         var binary = appContext.Binary;
-        if (!binary.TryMapVirtualAddressToRaw(target, out var rawOffset)
-            || rawOffset < 0
-            || rawOffset > binary.RawLength - ArmV7ClassInitHelperLength)
+        if (target == ArmV7ClassInitHelperAddress)
+        {
+            if (!binary.TryMapVirtualAddressToRaw(target, out var rawOffset)
+                || rawOffset < 0
+                || rawOffset > binary.RawLength - ArmV7ClassInitHelperLength)
+                return false;
+
+            var raw = binary.GetRawBinaryContent().Slice(
+                (int)rawOffset, ArmV7ClassInitHelperLength);
+            return MatchesArmV7ClassInitHelperFingerprint(raw);
+        }
+
+        if (target == ArmV7GenericClassInitHelperAddress)
+        {
+            if (!binary.TryMapVirtualAddressToRaw(target, out var rawOffset)
+                || rawOffset < 0
+                || rawOffset > binary.RawLength - ArmV7GenericClassInitHelperLength)
+                return false;
+
+            var raw = binary.GetRawBinaryContent().Slice(
+                (int)rawOffset, ArmV7GenericClassInitHelperLength);
+            return MatchesArmV7GenericClassInitHelperFingerprint(raw);
+        }
+
+        return false;
+    }
+
+    internal static bool MatchesArmV7GenericClassInitHelperFingerprint(ReadOnlySpan<byte> raw)
+    {
+        if (raw.Length != ArmV7GenericClassInitHelperLength)
             return false;
 
-        var raw = binary.GetRawBinaryContent().Slice(
-            (int)rawOffset, ArmV7ClassInitHelperLength);
-        return MatchesArmV7ClassInitHelperFingerprint(raw);
+        Span<byte> decoded = stackalloc byte[ArmV7GenericClassInitHelperLength];
+        for (var i = 0; i < decoded.Length; i++)
+            decoded[i] = (byte)(raw[i] ^ 0x1F);
+
+        using var sha256 = SHA256.Create();
+        var digest = BitConverter.ToString(sha256.ComputeHash(decoded.ToArray())).Replace("-", string.Empty);
+        return string.Equals(digest, ArmV7GenericClassInitHelperSha256, StringComparison.Ordinal);
     }
 
     internal static bool MatchesArmV7ClassInitHelperFingerprint(ReadOnlySpan<byte> raw)
