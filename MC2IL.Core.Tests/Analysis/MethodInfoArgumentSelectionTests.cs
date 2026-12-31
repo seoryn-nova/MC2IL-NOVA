@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
 using MC2IL.Core.Analysis;
@@ -31,6 +32,56 @@ public class MethodInfoArgumentSelectionTests
         _caller = methods[0];
         _callee = methods[1];
         Assert.That(_callee, Is.Not.SameAs(_caller));
+    }
+
+    [Test]
+    public void RecognizesOnlyTheExactZeroOffsetMethodPointerReadFromRuntimeMethodInfo()
+    {
+        var methodInfoType = new RuntimeMethodInfoAnalysisContext(_callee, _assembly);
+        var methodInfoLocal = new LocalVariable(
+            "methodInfo", new Register(null, "r0"), methodInfoType);
+        var entryLocal = new LocalVariable(
+            "entry", new Register(null, "r1"), _context.SystemTypes.SystemUInt32Type);
+        var entryRead = new Instruction(1, OpCode.Move, entryLocal,
+            new MemoryOperand(methodInfoLocal));
+        var definitions = new Dictionary<LocalVariable, Instruction>
+        {
+            [entryLocal] = entryRead
+        };
+
+        Assert.That(MetadataResolver.TryGetRuntimeMethodPointerLoad(
+            entryLocal, new MemoryOperand(methodInfoLocal), definitions, 4,
+            out var recognized), Is.True);
+        Assert.That(recognized, Is.SameAs(entryRead));
+    }
+
+    [Test]
+    public void DoesNotTreatMethodInfoInvokerOrAnotherMetadataBaseAsMethodPointerRead()
+    {
+        var methodInfoType = new RuntimeMethodInfoAnalysisContext(_callee, _assembly);
+        var methodInfoLocal = new LocalVariable(
+            "methodInfo", new Register(null, "r0"), methodInfoType);
+        var otherMethodInfoLocal = new LocalVariable(
+            "otherMethodInfo", new Register(null, "r2"), methodInfoType);
+        var entryLocal = new LocalVariable(
+            "entry", new Register(null, "r1"), _context.SystemTypes.SystemUInt32Type);
+        var invokerRead = new Instruction(2, OpCode.Move, entryLocal,
+            new MemoryOperand(methodInfoLocal, addend: 8));
+        var definitions = new Dictionary<LocalVariable, Instruction>
+        {
+            [entryLocal] = invokerRead
+        };
+
+        Assert.That(MetadataResolver.TryGetRuntimeMethodPointerLoad(
+            entryLocal, new MemoryOperand(methodInfoLocal, addend: 8),
+            definitions, 4, out _), Is.False);
+
+        var wrongBaseRead = new Instruction(3, OpCode.Move, entryLocal,
+            new MemoryOperand(otherMethodInfoLocal));
+        definitions[entryLocal] = wrongBaseRead;
+        Assert.That(MetadataResolver.TryGetRuntimeMethodPointerLoad(
+            entryLocal, new MemoryOperand(methodInfoLocal), definitions, 4,
+            out _), Is.False);
     }
 
     [Test]
