@@ -2605,7 +2605,7 @@ public static class IlGenerator
                 {
                     var coreLibrary = module.CorLibTypeFactory;
                     var runtimeTypeHandle = coreLibrary.CorLibScope
-                        .CreateTypeReference("System", "RuntimeTypeHandle").ToTypeSignature();
+                        .CreateTypeReference("System", "RuntimeTypeHandle").ToTypeSignature(isValueType: true);
                     var runtimeHelpers = coreLibrary.CorLibScope
                         .CreateTypeReference("System.Runtime.CompilerServices", "RuntimeHelpers");
                     var runClassConstructor = runtimeHelpers.CreateMemberReference(
