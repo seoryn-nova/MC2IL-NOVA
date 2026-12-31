@@ -647,7 +647,7 @@ public static class InterfaceDispatchRecovery
                 .Where(instruction => !ReferenceEquals(instruction, match.SlowCall))
                 .Where(instruction => instruction.OpCode is OpCode.Call or OpCode.CallVoid
                     or OpCode.IndirectCall or OpCode.IndirectJump or OpCode.Newobj
-                    or OpCode.Throw or OpCode.Return or OpCode.Store)
+                    or OpCode.Throw or OpCode.Return)
                 .Select(instruction => instruction.ToString())
                 .Take(12);
             Trace("SIDE_EFFECTS", string.Join(" || ", sideEffects));
