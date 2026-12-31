@@ -712,7 +712,7 @@ public static class MetadataResolver
                 gotAddress = unchecked((ulong)absoluteSlot.Addend);
             }
             else if (source is MemoryOperand pcRelativeSlot
-                && TryResolveArmV7PcRelativeAddress(pcRelativeSlot, immediateDefinitions, out gotAddress))
+                && TryResolveArmV7PcRelativeAddress(method, pcRelativeSlot, immediateDefinitions, out gotAddress))
             {
                 isPcRelativeIndexedLoad = true;
             }
@@ -783,6 +783,76 @@ public static class MetadataResolver
     }
 
     internal static bool TryResolveArmV7PcRelativeAddress(
+        MethodAnalysisContext method,
+        MemoryOperand memory,
+        IReadOnlyDictionary<LocalVariable, Instruction> definitions,
+        out ulong effectiveAddress)
+    {
+        effectiveAddress = 0;
+        if (memory.Base != null
+            || memory.Index is not LocalVariable index
+            || memory.Addend <= 0
+            || memory.Scale is < 0 or > 1)
+            return false;
+
+        if (TryResolveImmediateOperand(index, definitions, out var indexValue))
+            return TryResolveArmV7PcRelativeAddress(memory, definitions, out effectiveAddress);
+
+        // Clang frequently materializes the PC-relative GOT index with a literal-pool
+        // LDR rather than MOV immediate. Read that 32-bit literal from the original
+        // ELF image, then let FindFfnovaMetadataUsageSlotLocals validate the computed
+        // GOT entry against the actual metadata usage registry before accepting it.
+        if (!TryResolveArmV7LiteralPoolWord(method, index, definitions, out indexValue)
+            || indexValue < 0)
+            return false;
+
+        try
+        {
+            var address = checked(memory.Addend + indexValue);
+            if (address <= 0 || address > uint.MaxValue)
+                return false;
+
+            effectiveAddress = (uint)address;
+            TraceFfnovaFieldResolution(method,
+                $"PC_RELATIVE_LITERAL_INDEX local={index.Name}; value=0x{indexValue:X}; "
+                + $"base=0x{memory.Addend:X}; effective=0x{effectiveAddress:X}");
+            return true;
+        }
+        catch (OverflowException)
+        {
+            return false;
+        }
+    }
+
+    private static bool TryResolveArmV7LiteralPoolWord(
+        MethodAnalysisContext method,
+        LocalVariable local,
+        IReadOnlyDictionary<LocalVariable, Instruction> definitions,
+        out long value)
+    {
+        value = 0;
+        if (!definitions.TryGetValue(local, out var definition)
+            || definition is not
+            {
+                OpCode: OpCode.Move,
+                MemoryAccessSize: 4,
+                Operands: [LocalVariable, MemoryOperand
+                    { Base: null, Index: null, Scale: 0, Addend: > 0 } literal]
+            })
+            return false;
+
+        var binary = method.AppContext.Binary;
+        var literalAddress = unchecked((ulong)literal.Addend);
+        if (!binary.TryMapVirtualAddressToRaw(literalAddress, out var raw)
+            || raw < 0
+            || raw > binary.RawLength - sizeof(uint))
+            return false;
+
+        value = binary.ReadPointerAtVirtualAddress(literalAddress);
+        return value <= uint.MaxValue;
+    }
+
+    internal static bool TryResolveArmV7PcRelativeAddress(
         MemoryOperand memory,
         IReadOnlyDictionary<LocalVariable, Instruction> immediateDefinitions,
         out ulong effectiveAddress)
@@ -824,9 +894,21 @@ public static class MetadataResolver
         switch (usage.Type)
         {
             case MetadataUsageType.Type:
-            case MetadataUsageType.TypeInfo:
+                // Type usage is an Il2CppType* and represents a managed type descriptor.
                 resolvedOperand = app.ResolveIl2CppType(usage.AsType());
                 return true;
+
+            case MetadataUsageType.TypeInfo:
+            {
+                // TypeInfo usage is an Il2CppClass*, not an Il2CppType*. Keep that
+                // distinction so ARMv7 cctor guards and interface-offset reads can
+                // reason about the runtime class handle without treating it as an
+                // ordinary managed object.
+                var representedType = app.ResolveIl2CppType(usage.AsType());
+                resolvedOperand = new RuntimeClassTypeAnalysisContext(
+                    representedType, method.DeclaringType!.DeclaringAssembly);
+                return true;
+            }
 
             case MetadataUsageType.StringLiteral:
                 resolvedOperand = new StringLiteral(usage.AsLiteral());
