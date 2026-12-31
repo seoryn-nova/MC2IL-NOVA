@@ -3004,34 +3004,12 @@ public static class MetadataResolver
             return false;
         }
 
-        // Both pinned ARMv7 class-init helpers consume one Il2CppClass* and
-        // perform the metadata initialization / cctor checks internally. Preserve
-        // their managed effect with RuntimeHelpers.RunClassConstructor.
-        var mscorlib = appContext.GetAssemblyByName("mscorlib");
-        var runtimeHelpers = mscorlib?.GetTypeByFullName(
-            "System.Runtime.CompilerServices.RuntimeHelpers");
-        var candidates = runtimeHelpers?.Methods
-            .Where(candidate => candidate.Name == "RunClassConstructor"
-                && candidate.IsStatic
-                && candidate.ReturnType.FullName == "System.Void"
-                && candidate.Parameters.Count == 1
-                && candidate.Parameters[0].ParameterType.FullName == "System.RuntimeTypeHandle")
-            .ToArray();
-
-        if (candidates is not [{ } runClassConstructor])
-        {
-            var candidateSummary = runtimeHelpers?.Methods
-                .Where(candidate => candidate.Name.Contains("ClassConstructor"))
-                .Select(candidate => candidate.FullNameWithSignature)
-                .Take(8) ?? [];
-            Trace("RUNTIME_HELPER_MISSING",
-                $"mscorlibFound={mscorlib != null}; RuntimeHelpersFound={runtimeHelpers != null}; "
-                + $"candidateCount={candidates?.Length ?? 0}; sameName={string.Join(" || ", candidateSummary)}");
-            return false;
-        }
-
+        // RuntimeHelpers.RunClassConstructor is not always present in stripped
+        // IL2CPP metadata. Emit its real external MemberReference during CIL output
+        // instead of requiring a metadata MethodDefinition or injecting a fake body.
         call.OpCode = OpCode.CallVoid;
-        call.SetOperands(runClassConstructor, representedType);
+        call.SetOperands(RuntimeHelpersRunClassConstructorReference.Instance, representedType);
+        Trace("REWRITTEN_EXTERNAL_CLR_REFERENCE", "target=RuntimeHelpers.RunClassConstructor");
         return true;
     }
 
