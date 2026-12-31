@@ -458,7 +458,11 @@ public class ArmV7ClassInitGuardLiftingTests
         var phi = new Instruction(17, OpCode.Phi,
             mergedCurrentGame, earlierValue, earlierValue, slowValue);
         merge.Instructions.Add(phi);
-        merge.Instructions.Add(new Instruction(18, OpCode.Return, mergedCurrentGame));
+        // A real memory store keeps the Phi live through DeadCodeEliminator.
+        var sink = Local("sinkStorage");
+        merge.Instructions.Add(new Instruction(18, OpCode.Move,
+            new MemoryOperand(sink, null, 0x30), mergedCurrentGame) { MemoryAccessSize = 4 });
+        merge.Instructions.Add(new Instruction(19, OpCode.Return, new Immediate(1)));
 
         // Explicitly keep predecessor order in lockstep with the Phi inputs:
         // [guard, finished-check, slow] -> [earlier value, earlier value, slow reload].
