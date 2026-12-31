@@ -2694,6 +2694,17 @@ public static class MetadataResolver
                 continue;
             }
 
+            if (TryElideArmV7ClassInitCallBeforeStaticField(
+                    instruction, method.ControlFlowGraph.Instructions))
+            {
+                changed = true;
+                if (method.ShouldTraceFfnovaSemantic)
+                    Console.WriteLine(
+                        $"[ARMV7_CLASS_INIT_ELIDED_BEFORE_STATIC_FIELD] method={method.FullName}; "
+                        + $"target=0x{target.UnsignedValue:X8}; following static field initializes the exact represented type");
+                continue;
+            }
+
             var firstArgument = instruction.OpCode == OpCode.CallVoid ? 1 : 2;
             var argumentType = instruction.Operands.Count > firstArgument
                 ? (instruction.Operands[firstArgument] as LocalVariable)?.Type?.FullName ?? "<unresolved>"
@@ -2705,6 +2716,80 @@ public static class MetadataResolver
         }
 
         return changed;
+    }
+
+    internal static bool TryElideArmV7ClassInitCallBeforeStaticField(
+        Instruction call, IReadOnlyList<Instruction> instructions)
+    {
+        if (call.OpCode is not (OpCode.Call or OpCode.CallVoid))
+            return false;
+
+        var firstArgument = call.OpCode == OpCode.CallVoid ? 1 : 2;
+        if (call.Operands.Count <= firstArgument
+            || call.Operands[firstArgument] is not LocalVariable
+                { Type: RuntimeClassTypeAnalysisContext runtimeClass }
+            || runtimeClass.IsVirtualDispatchOnly)
+            return false;
+
+        // A Call result is only an artefact of the native register lift. It must
+        // be dead before this void Class::Init helper can be replaced with Nop.
+        if (call.OpCode == OpCode.Call
+            && call.Destination is LocalVariable result
+            && instructions.Any(instruction => !ReferenceEquals(instruction, call)
+                && DeadCodeEliminator.UsedLocals(instruction)
+                    .Any(used => ReferenceEquals(used, result))))
+            return false;
+
+        var callIndex = -1;
+        for (var i = 0; i < instructions.Count; i++)
+        {
+            if (ReferenceEquals(instructions[i], call))
+            {
+                callIndex = i;
+                break;
+            }
+        }
+        if (callIndex < 0)
+            return false;
+
+        // CLI guarantees that a static field access runs the declaring type's
+        // initializer before the field is read. We may therefore elide this
+        // explicit native Class::Init only when the first observable instruction
+        // after it is a static field read from that exact represented type.
+        // Permit only Nops and ldtoken-like type moves between the helper and
+        // that read; never skip a call, branch, memory effect, or another type.
+        for (var i = callIndex + 1; i < instructions.Count; i++)
+        {
+            var candidate = instructions[i];
+            if (candidate.OpCode == OpCode.Nop)
+                continue;
+
+            if (candidate is
+                {
+                    OpCode: OpCode.Move,
+                    Operands: [LocalVariable, TypeAnalysisContext typeToken]
+                }
+                && IsSameType(typeToken, runtimeClass.RepresentedType))
+                continue;
+
+            if (candidate is
+                {
+                    OpCode: OpCode.Move,
+                    Operands: [LocalVariable, FieldReference fieldReference]
+                }
+                && fieldReference.Field.IsStatic
+                && IsSameType(fieldReference.Field.DeclaringType, runtimeClass.RepresentedType))
+            {
+                call.OpCode = OpCode.Nop;
+                call.SetOperands();
+                call.ImplicitDefinition = null;
+                return true;
+            }
+
+            return false;
+        }
+
+        return false;
     }
 
     internal static bool TryRewriteArmV7ClassInitCall(
