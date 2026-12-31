@@ -58,6 +58,41 @@ public class ArmV7IsInstanceHelperRecoveryTests
     }
 
     [Test]
+    public void RewritesVerifiedDirectArmV7HelperAddressCallToManagedIsInstance()
+    {
+        var app = TestGameLoader.LoadSimple2019Game();
+        var targetType = app.SystemTypes.SystemObjectType;
+        var destination = new LocalVariable("castResult", new Register(0, "r0"));
+        var source = new LocalVariable("source", new Register(0, "r0"), app.SystemTypes.SystemObjectType);
+        var call = new Instruction(
+            11, OpCode.Call, new Immediate(0x0079E0CC), destination, source, new Immediate(0));
+
+        Assert.That(ArmV7IsInstanceHelperRecovery.TryRewriteVerifiedAddressCallShape(
+            call, targetType), Is.True);
+        Assert.That(call.OpCode, Is.EqualTo(OpCode.IsInstance));
+        Assert.That(call.Operands.Count, Is.EqualTo(3));
+        Assert.That(call.Operands[0], Is.SameAs(destination));
+        Assert.That(call.Operands[1], Is.SameAs(source));
+        Assert.That(call.Operands[2], Is.SameAs(targetType));
+        Assert.That(destination.Type, Is.SameAs(targetType));
+    }
+
+    [Test]
+    public void RejectsUnverifiedDirectAddressInVerifiedArmV7CallShape()
+    {
+        var app = TestGameLoader.LoadSimple2019Game();
+        var targetType = app.SystemTypes.SystemObjectType;
+        var destination = new LocalVariable("castResult", new Register(0, "r0"));
+        var source = new LocalVariable("source", new Register(0, "r0"), app.SystemTypes.SystemObjectType);
+        var call = new Instruction(
+            12, OpCode.Call, new Immediate(0x0079E0D0), destination, source, new Immediate(0));
+
+        Assert.That(ArmV7IsInstanceHelperRecovery.TryRewriteVerifiedAddressCallShape(
+            call, targetType), Is.False);
+        Assert.That(call.OpCode, Is.EqualTo(OpCode.Call));
+    }
+
+    [Test]
     public void RecursivelyUnwrapsNestedRuntimeClassHandlesToManagedType()
     {
         var app = TestGameLoader.LoadSimple2019Game();
