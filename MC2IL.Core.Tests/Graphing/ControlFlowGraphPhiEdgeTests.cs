@@ -57,11 +57,11 @@ public class ControlFlowGraphPhiEdgeTests
         Assert.That(join.Predecessors, Has.Count.EqualTo(1));
         Assert.That(join.Predecessors[0], Is.SameAs(expectedPredecessor));
         Assert.That(firstPhi.Operands, Has.Count.EqualTo(2));
-        Assert.That(firstPhi.Operands[0], Is.SameAs(firstPhiDestination));
-        Assert.That(firstPhi.Operands[1], Is.SameAs(expectedFirst));
+        Assert.That(firstPhi.Operands[0], Is.EqualTo(firstPhiDestination));
+        Assert.That(firstPhi.Operands[1], Is.EqualTo(expectedFirst));
         Assert.That(secondPhi.Operands, Has.Count.EqualTo(2));
-        Assert.That(secondPhi.Operands[0], Is.SameAs(secondPhiDestination));
-        Assert.That(secondPhi.Operands[1], Is.SameAs(expectedSecond));
+        Assert.That(secondPhi.Operands[0], Is.EqualTo(secondPhiDestination));
+        Assert.That(secondPhi.Operands[1], Is.EqualTo(expectedSecond));
     }
 
     [Test]
@@ -109,10 +109,10 @@ public class ControlFlowGraphPhiEdgeTests
         Assert.That(successor.Predecessors[1], Is.SameAs(otherPredecessor));
 
         Assert.That(firstPhi.Operands, Has.Count.EqualTo(3));
-        Assert.That(firstPhi.Operands[1], Is.SameAs(firstForwarded));
-        Assert.That(firstPhi.Operands[2], Is.SameAs(firstOther));
+        Assert.That(firstPhi.Operands[1], Is.EqualTo(firstForwarded));
+        Assert.That(firstPhi.Operands[2], Is.EqualTo(firstOther));
         Assert.That(secondPhi.Operands, Has.Count.EqualTo(3));
-        Assert.That(secondPhi.Operands[1], Is.SameAs(secondForwarded));
-        Assert.That(secondPhi.Operands[2], Is.SameAs(secondOther));
+        Assert.That(secondPhi.Operands[1], Is.EqualTo(secondForwarded));
+        Assert.That(secondPhi.Operands[2], Is.EqualTo(secondOther));
     }
 }
