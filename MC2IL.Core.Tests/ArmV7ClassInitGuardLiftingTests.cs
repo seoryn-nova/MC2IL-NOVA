@@ -383,7 +383,7 @@ public class ArmV7ClassInitGuardLiftingTests
         Instruction Phi,
         LocalVariable EarlierValue,
         FieldAnalysisContext Field)
-        BuildDominatedStaticFieldCctorGraph(bool useSameSlowField)
+        BuildDominatedStaticFieldCctorGraph(bool useSameSlowField, bool includeClassInitCall = true, bool includeUnexpectedCall = false)
     {
         var assemblies = _appContext.Assemblies;
         var owner = assemblies.SelectMany(assembly => assembly.Types)
@@ -440,8 +440,12 @@ public class ArmV7ClassInitGuardLiftingTests
             cctorFinished, cctorFinishedValue, new Immediate(0)));
         finished.Instructions.Add(new Instruction(11, OpCode.ConditionalJump, merge, cctorFinished));
 
-        slow.Instructions.Add(new Instruction(12, OpCode.CallVoid,
-            new Immediate(0x00775150), classPointer));
+        if (includeClassInitCall)
+            slow.Instructions.Add(new Instruction(12, OpCode.CallVoid,
+                new Immediate(0x00775150), classPointer));
+        if (includeUnexpectedCall)
+            slow.Instructions.Add(new Instruction(12, OpCode.CallVoid,
+                new Immediate(0x12345678), classPointer));
         var slowFieldLoad = new Instruction(13, OpCode.Move, slowValue,
             new FieldReference(slowField, fieldOwner, slowField.Offset));
         slow.Instructions.Add(slowFieldLoad);
@@ -521,6 +525,45 @@ public class ArmV7ClassInitGuardLiftingTests
         Assert.That(test.Merge.Predecessors, Is.EqualTo(new[] { test.Guard }));
         Assert.That(test.Phi.Operands.Count, Is.EqualTo(2));
         Assert.That(test.Phi.Operands[1], Is.SameAs(test.EarlierValue));
+    }
+
+    [Test]
+    public void RemovesDuplicateClassInitPathWhenHelperWasAlreadyElidedButSameFieldProofRemains()
+    {
+        var test = BuildDominatedStaticFieldCctorGraph(
+            useSameSlowField: true, includeClassInitCall: false);
+
+        MetadataInitGuardRemover.RemoveArmV7CctorGuards(
+            test.Graph, hasCctorFlagOffset: 0xBF, cctorFinishedOffset: 0x70,
+            classInitHelperFingerprintVerified: true);
+
+        Assert.That(test.Graph.Blocks, Does.Not.Contain(test.Finished));
+        Assert.That(test.Graph.Blocks, Does.Not.Contain(test.Slow));
+        Assert.That(test.Graph.Blocks, Does.Not.Contain(test.SlowNull));
+        Assert.That(test.Graph.Blocks, Does.Contain(test.EarlierNull),
+            "The earlier null-return edge is retained.");
+        Assert.That(test.Preheader.Instructions[^1].OpCode, Is.EqualTo(OpCode.ConditionalJump));
+        Assert.That(test.Guard.Instructions[^1].OpCode, Is.EqualTo(OpCode.Jump));
+        Assert.That(test.Guard.Instructions[^1].Operands[0], Is.SameAs(test.Merge));
+        Assert.That(test.Phi.Operands.Count, Is.EqualTo(2));
+        Assert.That(test.Phi.Operands[1], Is.SameAs(test.EarlierValue));
+    }
+
+    [Test]
+    public void DoesNotRemoveAlreadyElidedSlowPathWhenAnUnrelatedCallRemains()
+    {
+        var test = BuildDominatedStaticFieldCctorGraph(
+            useSameSlowField: true, includeClassInitCall: false, includeUnexpectedCall: true);
+
+        MetadataInitGuardRemover.RemoveArmV7CctorGuards(
+            test.Graph, hasCctorFlagOffset: 0xBF, cctorFinishedOffset: 0x70,
+            classInitHelperFingerprintVerified: true);
+
+        Assert.That(test.Graph.Blocks, Does.Contain(test.Finished));
+        Assert.That(test.Graph.Blocks, Does.Contain(test.Slow));
+        Assert.That(test.Graph.Blocks, Does.Contain(test.SlowNull));
+        Assert.That(test.Guard.Instructions[^1].OpCode, Is.EqualTo(OpCode.ConditionalJump));
+        Assert.That(test.FlagLoad.OpCode, Is.EqualTo(OpCode.Move));
     }
 
     [Test]
