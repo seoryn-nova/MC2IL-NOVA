@@ -34,18 +34,15 @@ public class IlGeneratorTests
             "Tests", "ReachableOnlyCil", systemTypes.SystemObjectType,
             ReflectionTypeAttributes.Public);
         var callerContext = new InjectedMethodAnalysisContext(
-            ownerContext, "EmitReachableOnly", systemTypes.SystemInt32Type,
+            ownerContext, "EmitReachableOnly", systemTypes.SystemVoidType,
             ReflectionMethodAttributes.Public | ReflectionMethodAttributes.Static, []);
 
-        var result = new LocalVariable("result", new Register(null, "result"),
-            systemTypes.SystemInt32Type);
         var graph = new ISILControlFlowGraph([
-            new Instruction(0, OpCode.Move, result, Imm(7)),
-            new Instruction(1, OpCode.Return, result)
+            new Instruction(0, OpCode.Return)
         ]);
 
-        var unreachablePointer = new LocalVariable("unreachablePointer",
-            new Register(null, "unreachablePointer"), systemTypes.SystemUInt32Type);
+        var unreachablePointer = new LocalVariable(
+            "unreachablePointer", new Register(null, "unreachablePointer"));
         var detached = new Block { ID = 100 };
         detached.Instructions.Add(new Instruction(100, OpCode.Move, unreachablePointer,
             new MemoryOperand(null, addend: 0))
@@ -57,7 +54,7 @@ public class IlGeneratorTests
         graph.Blocks.Add(detached);
 
         callerContext.ControlFlowGraph = graph;
-        callerContext.Locals = [result, unreachablePointer];
+        callerContext.Locals = [];
         callerContext.ParameterLocals = [];
         callerContext.AnalysisWarnings = [];
 
@@ -71,7 +68,7 @@ public class IlGeneratorTests
 
         var callerDefinition = new MethodDefinition("EmitReachableOnly",
             MethodAttributes.Public | MethodAttributes.Static,
-            MethodSignature.CreateStatic(module.CorLibTypeFactory.Int32));
+            MethodSignature.CreateStatic(module.CorLibTypeFactory.Void));
         ownerDefinition.Methods.Add(callerDefinition);
         callerContext.PutExtraData("AsmResolverMethod", callerDefinition);
 
