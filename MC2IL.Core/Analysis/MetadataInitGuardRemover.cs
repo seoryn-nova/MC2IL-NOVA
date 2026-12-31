@@ -739,14 +739,31 @@ public static class MetadataInitGuardRemover
         // Class::Init helper for this exact Il2CppClass*. No managed work or other
         // memory read may be discarded with it.
         var initCalls = slow.Instructions.Where(instruction => instruction.IsCall).ToArray();
-        if (initCalls is not [{ } initCall]
-            || !IsVerifiedArmV7ClassInitHelperCall(initCall, klass, definitions))
+        if (initCalls.Length > 1)
             return false;
+
+        Instruction? initCall = null;
+        if (initCalls.Length == 1)
+        {
+            initCall = initCalls[0];
+            if (!IsVerifiedArmV7ClassInitHelperCall(initCall, klass, definitions))
+                return false;
+        }
+        else if (!classInitHelperFingerprintVerified)
+        {
+            // A missing call is accepted only in the pinned 1.62.2 image where an
+            // earlier exact Class::Init pass may already have replaced this call
+            // with Nop. The same-field load/null-check/phi proof below remains
+            // mandatory; an unverified build may not use the call-free form.
+            return false;
+        }
 
         var allowedSlowInstructions = new HashSet<Instruction>
         {
-            initCall, slowLoad, slowComparison, slow.Instructions[^1]
+            slowLoad, slowComparison, slow.Instructions[^1]
         };
+        if (initCall != null)
+            allowedSlowInstructions.Add(initCall);
         if (slow.Instructions.Any(instruction =>
                 !allowedSlowInstructions.Contains(instruction)
                 && instruction.OpCode != OpCode.Nop
