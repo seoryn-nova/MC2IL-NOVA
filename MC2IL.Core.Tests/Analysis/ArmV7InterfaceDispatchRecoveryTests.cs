@@ -113,6 +113,49 @@ public class ArmV7InterfaceDispatchRecoveryTests
     }
 
     [Test]
+    public void RejectsWhenAnyPreMergePathCrossesTheAlternateDefinition()
+    {
+        var condition = Local("condition");
+        var invokeData = Local("invokeData");
+        var receiver = Local("receiver");
+        var interfaceType = Local("interfaceType");
+        var classAndOffset = Local("classAndOffset");
+        var slowLabel = new Instruction(1, OpCode.Nop);
+        var fastLabel = new Instruction(5, OpCode.Nop);
+        var dispatchLabel = new Instruction(8, OpCode.Nop);
+        var slowCall = new Instruction(2, OpCode.Call, Imm(0x0075BDEC),
+            invokeData, receiver, interfaceType, Imm(2));
+        var fastEntry = new Instruction(6, OpCode.Add,
+            invokeData, classAndOffset, Imm(0xD0));
+
+        var graph = new ISILControlFlowGraph(new List<Instruction>
+        {
+            new(0, OpCode.Move, condition, Imm(1)),
+            slowLabel,
+            slowCall,
+            new(3, OpCode.ConditionalJump, dispatchLabel, condition),
+            new(4, OpCode.Jump, fastLabel),
+            fastLabel,
+            fastEntry,
+            new(7, OpCode.Jump, dispatchLabel),
+            dispatchLabel,
+            new(9, OpCode.Nop)
+        });
+        var homeBlocks = graph.Blocks
+            .SelectMany(block => block.Instructions.Select(instruction => (instruction, block)))
+            .ToDictionary(pair => pair.instruction, pair => pair.block);
+        var dispatchBlock = graph.Blocks.Single(block => block.Instructions.Contains(dispatchLabel));
+        var allDefinitions = new Dictionary<LocalVariable, List<Instruction>>
+        {
+            [invokeData] = [slowCall, fastEntry]
+        };
+
+        Assert.That(InterfaceDispatchRecovery.TryMatchArmV7SplitPathDefinitions(
+            invokeData, allDefinitions, homeBlocks, dispatchBlock,
+            out _, out _), Is.False);
+    }
+
+    [Test]
     public void RejectsSequentialDefinitionsThatCanReachOneAnother()
     {
         var (_, invokeData, _, _, dispatchBlock, homeBlocks, definitions) =
