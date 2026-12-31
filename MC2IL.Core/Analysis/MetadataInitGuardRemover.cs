@@ -900,9 +900,9 @@ public static class MetadataInitGuardRemover
             .Where(instruction => ReferenceEquals(instruction.Destination, returnValue))
             .ToArray();
         if (returnWrites is not
-                [{ OpCode: OpCode.Move, Operands: [LocalVariable destination, Immediate { Value: 0 }] }]
+                [{ OpCode: OpCode.Move, Operands: [LocalVariable returnRegisterDestination, Immediate { Value: 0 }] }]
             || !ReferenceEquals(returnWrites[0].Destination, returnValue)
-            || !ReferenceEquals(destination, returnValue))
+            || !ReferenceEquals(returnRegisterDestination, returnValue))
             return false;
 
         foreach (var instruction in meaningful.Take(meaningful.Length - 1))
@@ -937,7 +937,7 @@ public static class MetadataInitGuardRemover
 
         return name.Length is 2 or 3
             && name[0] == 'r'
-            && int.TryParse(name.AsSpan(1), out var number)
+            && int.TryParse(name.Substring(1), out var number)
             && number is >= 4 and <= 11;
     }
 
