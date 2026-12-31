@@ -110,7 +110,7 @@ public static class InterfaceDispatchRecovery
                 // both Phi and split-local forms, but only when the closed-region,
                 // side-effect, escape, and dead-merge-Phi proofs all succeed.
                 if (match.Merge != null)
-                    TryExciseLookup(cfg, match, definitions, homeBlock);
+                    TryExciseLookup(method, cfg, match, definitions, homeBlock);
                 changed = true;
             }
         }
@@ -600,25 +600,75 @@ public static class InterfaceDispatchRecovery
     }
 
     // Bailing here is fine, it just leaves the (already resolved) call with dead lookup around it
-    private static void TryExciseLookup(ISILControlFlowGraph cfg, Match match, Dictionary<LocalVariable, Instruction> definitions, Dictionary<Instruction, Block> homeBlock)
+    private static void TryExciseLookup(
+        MethodAnalysisContext method,
+        ISILControlFlowGraph cfg,
+        Match match,
+        Dictionary<LocalVariable, Instruction> definitions,
+        Dictionary<Instruction, Block> homeBlock)
     {
+        void Trace(string stage, string details)
+        {
+            if (method.DeclaringType?.FullName == "GCommon.ConfigDataManager"
+                && method.Name == "ParseCSV")
+                Console.WriteLine(
+                    $"[FFNOVA_INTERFACE_EXCISE] stage={stage}; slow={match.SlowCall}; merge=B{match.Merge.ID}; {details}");
+        }
+
         var merge = match.Merge;
 
         if (!homeBlock.TryGetValue(match.SlowCall, out var slowBlock))
+        {
+            Trace("SLOW_BLOCK", "slow helper has no CFG block");
             return;
+        }
 
         if (Definition(definitions, match.KlassLocal) is not { } klassDefinition
             || !homeBlock.TryGetValue(klassDefinition, out var head) || head == merge)
+        {
+            Trace("HEAD", $"klass={match.KlassLocal}; klassDefinition={Definition(definitions, match.KlassLocal)}");
             return;
+        }
 
-        if (!TryCollectRegion(cfg, head, merge, out var region) || !region.Contains(slowBlock))
+        if (!TryCollectRegion(cfg, head, merge, out var region))
+        {
+            Trace("REGION_COLLECTION", $"head=B{head.ID}; slowBlock=B{slowBlock.ID}; blocks={cfg.Blocks.Count}");
             return;
+        }
+        if (!region.Contains(slowBlock))
+        {
+            Trace("SLOW_NOT_IN_REGION", $"head=B{head.ID}; slowBlock=B{slowBlock.ID}; region={string.Join(",", region.Select(block => block.ID))}");
+            return;
+        }
 
-        if (!RegionIsSideEffectFree(region, match.SlowCall) || AnyValueEscapes(cfg, region, merge))
+        if (!RegionIsSideEffectFree(region, match.SlowCall))
+        {
+            var sideEffects = region.SelectMany(block => block.Instructions)
+                .Where(instruction => !ReferenceEquals(instruction, match.SlowCall))
+                .Where(instruction => instruction.OpCode is OpCode.Call or OpCode.CallVoid
+                    or OpCode.IndirectCall or OpCode.IndirectJump or OpCode.Newobj
+                    or OpCode.Throw or OpCode.Return or OpCode.Store)
+                .Select(instruction => instruction.ToString())
+                .Take(12);
+            Trace("SIDE_EFFECTS", string.Join(" || ", sideEffects));
             return;
+        }
+
+        if (AnyValueEscapes(cfg, region, merge))
+        {
+            Trace("VALUE_ESCAPES", $"region={string.Join(",", region.Select(block => block.ID))}");
+            return;
+        }
 
         if (!MergePhisAreDead(cfg, merge, out var removable))
+        {
+            var phis = merge.Instructions.Where(instruction => instruction.OpCode == OpCode.Phi)
+                .Select(instruction => instruction.ToString());
+            Trace("MERGE_PHIS_LIVE", string.Join(" || ", phis.Take(12)));
             return;
+        }
+
+        Trace("REGION_REMOVED", $"head=B{head.ID}; region={string.Join(",", region.Select(block => block.ID))}; removable={removable.Count}");
 
         foreach (var instruction in removable)
         {
