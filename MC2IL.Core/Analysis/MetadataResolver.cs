@@ -6441,7 +6441,7 @@ public static class MetadataResolver
             || definition is not
             {
                 OpCode: OpCode.Move,
-                MemoryAccessSize: null or var accessSize,
+                MemoryAccessSize: var accessSize,
                 Operands:
                 [
                     LocalVariable destination,
