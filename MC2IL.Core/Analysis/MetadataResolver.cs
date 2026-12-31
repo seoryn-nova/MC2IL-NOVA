@@ -2817,6 +2817,8 @@ public static class MetadataResolver
             if (TryRewriteArmV7ClassInitCall(instruction, method))
             {
                 changed = true;
+                if (target.UnsignedValue == 0x0075B2C8)
+                    rewrittenGenericClassInitCalls.Add(instruction);
                 continue;
             }
 
@@ -2841,7 +2843,140 @@ public static class MetadataResolver
                 + $"Call={instruction}; expected RuntimeHelpers.RunClassConstructor(RuntimeTypeHandle)");
         }
 
+        // Unity 2018 / Free Fire 1.62.2 may put an initialized-state byte
+        // test immediately before the fingerprinted generic Class::Init helper.
+        // The fast edge skips the helper; the slow edge contains only the helper
+        // and rejoins the fast edge. Once the helper is lowered to the idempotent
+        // CLR RunClassConstructor call, executing it on both edges preserves
+        // class-init semantics and removes the unverified native class-field read.
+        foreach (var call in rewrittenGenericClassInitCalls)
+            if (TryRemoveVerifiedArmV7InitializedFlagGuard(method.ControlFlowGraph!, call))
+                changed = true;
+
         return changed;
+    }
+
+    internal static bool TryRemoveVerifiedArmV7InitializedFlagGuard(
+        ISILControlFlowGraph cfg,
+        Instruction classInitCall)
+    {
+        if (classInitCall is not
+            {
+                OpCode: OpCode.CallVoid,
+                Operands:
+                [
+                    RuntimeHelpersRunClassConstructorReference,
+                    TypeAnalysisContext
+                ]
+            })
+            return false;
+
+        var slow = cfg.Blocks.FirstOrDefault(block => block.Instructions.Contains(classInitCall));
+        if (slow == null
+            || slow.Predecessors is not [var guard]
+            || slow.Successors is not [var continuation]
+            || slow.Instructions.Any(instruction =>
+                instruction != classInitCall && instruction.OpCode != OpCode.Nop))
+            return false;
+
+        if (guard.Successors.Count != 2
+            || !guard.Successors.Contains(slow)
+            || !guard.Successors.Contains(continuation)
+            || guard.Instructions.LastOrDefault() is not
+                {
+                    OpCode: OpCode.ConditionalJump,
+                    Operands: [Block branchTarget, LocalVariable predicate]
+                }
+            || !ReferenceEquals(branchTarget, continuation))
+            return false;
+
+        var definitions = new Dictionary<LocalVariable, Instruction>();
+        foreach (var instruction in cfg.Instructions)
+            if (instruction.Destination is LocalVariable destination)
+                definitions[destination] = instruction;
+
+        // Only accept the exact Unity 2018 ARMv7 pattern:
+        //   ldrb rX, [same runtime class + 0xBE]
+        //   and  rY, rX, #1
+        //   cmp  rY, #0
+        //   not/conditional lowering whose taken edge means bit 0 is set.
+        // The branch target is the fast continuation; the fall-through block
+        // contains the one verified RunClassConstructor call.
+        var predicateDefinition = ResolveLocalCopy(predicate, definitions);
+        var inverted = predicateDefinition is
+            {
+                OpCode: OpCode.Not,
+                Operands: [_, LocalVariable negated]
+            };
+        if (inverted)
+            predicateDefinition = ResolveDefinition(
+                ResolveLocalCopy(negated: (LocalVariable)predicateDefinition!.Operands[1], definitions),
+                definitions);
+
+        if (predicateDefinition is not
+                {
+                    OpCode: OpCode.CheckEqual or OpCode.CheckNotEqual,
+                    Operands: [_, LocalVariable masked, Immediate { Value: 0 }]
+                } comparison)
+            return false;
+
+        var takenMeansBitSet = comparison.OpCode == OpCode.CheckNotEqual;
+        if (inverted)
+            takenMeansBitSet = !takenMeansBitSet;
+        if (!takenMeansBitSet
+            || !definitions.TryGetValue((LocalVariable)comparison.Operands[1], out var and)
+            || and is not
+                {
+                    OpCode: OpCode.And,
+                    Operands: [_, LocalVariable flag, Immediate { Value: 1 }]
+                }
+            || ResolveDefinition(ResolveLocalCopy(flag, definitions), definitions) is not
+                {
+                    OpCode: OpCode.Move,
+                    MemoryAccessSize: 1,
+                    Operands:
+                    [
+                        LocalVariable,
+                        MemoryOperand
+                        {
+                            Base: LocalVariable,
+                            Index: null,
+                            Scale: 0,
+                            Addend: 0xBE
+                        }
+                    ]
+                })
+            return false;
+
+        // Turn the conditional fast/slow split into an unconditional slow edge.
+        // The call is the sole non-Nop instruction in that block; after lowering,
+        // it is exactly RuntimeHelpers.RunClassConstructor(Type).
+        var branch = guard.Instructions[^1];
+        branch.OpCode = OpCode.Jump;
+        branch.SetOperands(slow);
+        guard.CalculateBlockType();
+        cfg.RemoveEdge(guard, continuation);
+        cfg.RemoveUnreachableBlocks();
+        return true;
+
+        static LocalVariable ResolveLocalCopy(
+            LocalVariable local,
+            IReadOnlyDictionary<LocalVariable, Instruction> definitions)
+        {
+            var visited = new HashSet<LocalVariable>();
+            while (visited.Add(local)
+                && definitions.TryGetValue(local, out var definition)
+                && definition is { OpCode: OpCode.Move, Operands: [_, LocalVariable source] })
+                local = source;
+            return local;
+        }
+
+        static Instruction? ResolveDefinition(
+            LocalVariable? local,
+            IReadOnlyDictionary<LocalVariable, Instruction> definitions)
+            => local != null && definitions.TryGetValue(local, out var definition)
+                ? definition
+                : null;
     }
 
     internal static bool TryElideArmV7ClassInitCallBeforeStaticField(
