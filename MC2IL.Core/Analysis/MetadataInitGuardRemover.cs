@@ -882,7 +882,63 @@ public static class MetadataInitGuardRemover
     private static bool IsArmV7FalseReturnBlock(Block block)
     {
         var meaningful = block.Instructions.Where(instruction => instruction.OpCode != OpCode.Nop).ToArray();
-        return meaningful is [{ OpCode: OpCode.Return, Operands: [Immediate { Value: 0 }] }];
+        if (meaningful is [{ OpCode: OpCode.Return, Operands: [Immediate { Value: 0 }] }])
+            return true;
+
+        // ARMv7 often materializes "return false" as MOV r0, #0 followed by
+        // restores of callee-saved registers from stack slots and POP {..., pc}.
+        // The lifter represents that epilogue as Moves plus Return r0. Accept only
+        // this exact, side-effect-free shape; calls, stores, branches, and arbitrary
+        // computations still make the null edge ineligible for this proof.
+        if (meaningful.Length < 2
+            || meaningful[^1] is not
+                { OpCode: OpCode.Return, Operands: [LocalVariable returnValue] }
+            || GetArmV7RegisterName(returnValue) != "r0")
+            return false;
+
+        var returnWrites = meaningful.Take(meaningful.Length - 1)
+            .Where(instruction => ReferenceEquals(instruction.Destination, returnValue))
+            .ToArray();
+        if (returnWrites is not
+                [{ OpCode: OpCode.Move, Operands: [LocalVariable destination, Immediate { Value: 0 }] }]
+            || !ReferenceEquals(returnWrites[0].Destination, returnValue)
+            || !ReferenceEquals(destination, returnValue))
+            return false;
+
+        foreach (var instruction in meaningful.Take(meaningful.Length - 1))
+        {
+            if (ReferenceEquals(instruction, returnWrites[0]))
+                continue;
+
+            if (instruction is
+                { OpCode: OpCode.Move, Operands: [LocalVariable destination, LocalVariable source] }
+                && IsArmV7CalleeSavedRegister(destination)
+                && GetArmV7RegisterName(source).StartsWith("stack_", StringComparison.Ordinal))
+                continue;
+
+            return false;
+        }
+
+        return true;
+    }
+
+    private static string GetArmV7RegisterName(LocalVariable local)
+    {
+        var name = local.Register.Name;
+        var version = name.IndexOf("_v", StringComparison.Ordinal);
+        return version >= 0 ? name[..version] : name;
+    }
+
+    private static bool IsArmV7CalleeSavedRegister(LocalVariable local)
+    {
+        var name = GetArmV7RegisterName(local);
+        if (name is "sl" or "fp")
+            return true;
+
+        return name.Length is 2 or 3
+            && name[0] == 'r'
+            && int.TryParse(name.AsSpan(1), out var number)
+            && number is >= 4 and <= 11;
     }
 
     private static bool IsArmV7NullReferenceThrowBlock(Block block)
