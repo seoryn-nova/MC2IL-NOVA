@@ -388,7 +388,14 @@ public static class MetadataInitGuardRemover
                 additionalClassInitCall: IsValidatedRawClassInitCall,
                 additionalRuntimeMemoryLoad: candidate =>
                     IsVerifiedClassInitFinishedRead(candidate)
-                    || IsEquivalentVerifiedStaticFieldsReload(candidate));
+                    || IsEquivalentVerifiedStaticFieldsReload(candidate),
+                diagnostic: detail =>
+                {
+                    if (traceTarget)
+                        Console.WriteLine(
+                            $"[ARMV7_CCTOR_REGION_DIAGNOSTIC] guard=B{guard.ID}; finished=B{finishedCheck.ID}; "
+                            + $"slow=B{slow.ID}; merge=B{merge.ID}; class={klass}; detail={detail}");
+                });
             if (!regionCollected)
             {
                 TraceSkip($"initializer-region-rejected slow={slow.ID}; classInitFingerprint={classInitHelperFingerprintVerified}");
