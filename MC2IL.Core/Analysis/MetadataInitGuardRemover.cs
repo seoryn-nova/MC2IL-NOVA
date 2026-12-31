@@ -123,6 +123,8 @@ public static class MetadataInitGuardRemover
                 "GCommon.GameEngine+<LoadLoadingScene>c__Iterator1" => method.Name == "MoveNext",
                 "GCommon.GameEngine+<LoadPreloadResource>c__Iterator2" => method.Name == "MoveNext",
                 "GCommon.GameEngine+<CleanAssets>c__Iterator0" => method.Name == "MoveNext",
+                "GCommon.ConfigDataManager" => method.Name is "GetDataItemKey" or "GetData"
+                    or "ParseCSV" or "ParseCSVCapSize" or "LoadCSV" or "LoadCSVCapSize",
                 _ => false,
             },
             metadataVersion: method.AppContext.MetadataVersion,
@@ -408,7 +410,7 @@ public static class MetadataInitGuardRemover
             // values that this proof explicitly validates and repairs.
             if (TryRemoveArmV7DuplicateStaticFieldCctorSlowPath(
                     cfg, guard, finishedCheck, slow, merge, klass, definitions,
-                    classInitHelperFingerprintVerified, flagLoad, discardedLoads,
+                    classInitHelperFingerprintVerified, flagLoad, discardedLoads, traceTarget,
                     out var duplicateFieldReason))
             {
                 removedGuardCount++;
@@ -667,12 +669,14 @@ public static class MetadataInitGuardRemover
         bool classInitHelperFingerprintVerified,
         Instruction flagLoad,
         HashSet<Instruction> discardedLoads,
+        bool traceTarget,
         out string proof)
     {
         proof = string.Empty;
         bool Reject(string reason)
         {
-            Console.WriteLine($"[ARMV7_DUPLICATE_CCTOR_PROOF_REJECT] {reason}");
+            if (traceTarget)
+                Console.WriteLine($"[ARMV7_DUPLICATE_CCTOR_PROOF_REJECT] {reason}");
             return false;
         }
         if (!classInitHelperFingerprintVerified
@@ -1329,6 +1333,8 @@ public static class MetadataInitGuardRemover
             "COW.UIModelCustomRoom" => method.Name == "InitDefaultCSSettingFromConfig",
             "COW.TDMLikeShopConfigDataManager" => method.Name is "GetTDMLikeConfigName" or "GetShopConfigRes",
             "COW.RoomCreateRuleDataManager" => method.Name is "GetFirstMapConfig" or "GetCSShopWeaponList",
+            "GCommon.ConfigDataManager" => method.Name is "GetDataItemKey" or "GetData"
+                or "ParseCSV" or "ParseCSVCapSize" or "LoadCSV" or "LoadCSVCapSize",
             _ => false,
         };
 
