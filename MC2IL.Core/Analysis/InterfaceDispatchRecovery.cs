@@ -296,6 +296,16 @@ public static class InterfaceDispatchRecovery
         var visited = new HashSet<LocalVariable>();
         while (operand is LocalVariable local && visited.Add(local))
         {
+            // A metadata value may be copied through an ABI/register local whose
+            // final defining instruction is a memory load. The type fixpoint still
+            // attaches the verified Il2CppClass<T>* context to that local. Prefer
+            // that typed runtime-class fact before abandoning the copy chain.
+            if (local.Type is RuntimeClassTypeAnalysisContext runtimeClassLocal)
+            {
+                operand = runtimeClassLocal;
+                break;
+            }
+
             if (Definition(definitions, local) is not { OpCode: OpCode.Move, Operands: [_, var source] })
                 return null;
             operand = source;
