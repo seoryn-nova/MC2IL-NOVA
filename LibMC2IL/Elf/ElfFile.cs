@@ -319,6 +319,10 @@ public sealed class ElfFile : ElfStyleRelocationsBinary
     }
 
 
+    public static bool IsArmV7RelativeRelocationInfo(ulong info)
+        => (info & 0xFF) == (uint)ElfRelocationType.R_ARM_RELATIVE
+            && (info >> 8) == 0;
+
     public string? GetArm64PltImport(ulong address)
     {
         if (_arm64PltImports.Count == 0 || (address & 3) != 0 || !TryMapVirtualAddressToRaw(address, out var raw)
