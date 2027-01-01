@@ -474,19 +474,26 @@ internal static class ClassHierarchyTestRecovery
             && instruction.Operands.Count == 2
             && instruction.Operands[0] is Block
             && instruction.Operands[1] is LocalVariable).ToArray();
+        bool IsExpectedGetComponentTarget(object target) => target switch
+        {
+            Immediate immediate => (immediate.UnsignedValue & ~1UL) == 0x02080A88UL,
+            MethodAnalysisContext resolved =>
+                (resolved.UnderlyingPointer & ~1UL) == 0x02080A88UL
+                && resolved.Name == "GetComponent"
+                && resolved.DeclaringType?.FullName == "UnityEngine.GameObject",
+            _ => false
+        };
+
         var callCandidates = instructions.Where(instruction =>
             instruction.Index == proof.CallIndex
             && instruction.OpCode == OpCode.Call
             && instruction.Operands.Count > 2
-            // At this point in the analysis the generic call is intentionally still
-            // represented by its raw ARM target. Revalidation immediately below this
-            // recovery resolves 0x02080A88 to GameObject.GetComponent<T>; requiring a
-            // MethodAnalysisContext here prevented the original-game proof from ever
-            // running.
-            && instruction.Operands[0] is Immediate callTarget
-            && (callTarget.UnsignedValue & ~1UL) == 0x02080A88UL
-            // The generic T is present in the result local's metadata-resolved type
-            // even though the native target is still an Immediate.
+            // The pre-SSA receiver recovery runs before conservative post-SSA
+            // validation. Depending on earlier call resolution, this exact call site
+            // can still be the raw ARM immediate or can already carry the resolved
+            // GameObject.GetComponent<T> MethodAnalysisContext. Accept both shapes,
+            // but keep the native method address, call index, and method identity pinned.
+            && IsExpectedGetComponentTarget(instruction.Operands[0])
             && instruction.Operands[1] is LocalVariable result
             && result.Type?.FullName == proof.ExpectedReturnType).ToArray();
 
