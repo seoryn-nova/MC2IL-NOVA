@@ -675,8 +675,20 @@ public static class LocalVariables
             return true;
 
         if (produced == null || local.Type is not { } inferred
-            || MetadataResolver.IsSameType(inferred, produced)
-            || !CanJoinReferenceTypes(produced) || !CanJoinReferenceTypes(inferred)
+            || MetadataResolver.IsSameType(inferred, produced))
+            return false;
+
+        // A declared call result is authoritative for the destination local even when ARM
+        // register reuse left an ordinary managed-reference type from an earlier value.
+        // Keep synthetic runtime handles/static storage and pointer bookkeeping untouched:
+        // those are semantic operands, not stale C# reference types.
+        if (IsRefinableStaleArithmeticReference(inferred))
+        {
+            local.Type = produced;
+            return true;
+        }
+
+        if (!CanJoinReferenceTypes(produced) || !CanJoinReferenceTypes(inferred)
             || !produced.IsAssignableTo(inferred))
             return false;
 
