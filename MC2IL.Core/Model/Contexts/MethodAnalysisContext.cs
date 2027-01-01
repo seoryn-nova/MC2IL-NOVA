@@ -624,6 +624,7 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // conservative post-SSA method-binding validator can restore the calls.
         ClassHierarchyTestRecovery.RecoverArmV7StartupGetComponentReceivers(this);
         ClassHierarchyTestRecovery.RecoverArmV7StartupCheckAndAdjustLanguageReceiver(this);
+        ClassHierarchyTestRecovery.RecoverArmV7StartLauncherMessageBoxFactoryReceiver(this);
 
         var rejectedPostSsaReceivers = MetadataResolver.RevalidatePostSsaInstanceCallReceivers(this);
         if (rejectedPostSsaReceivers > 0)
