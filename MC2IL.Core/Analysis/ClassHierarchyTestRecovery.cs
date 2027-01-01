@@ -28,6 +28,14 @@ internal static class ClassHierarchyTestRecovery
                 if (graph.Blocks.Contains(block) && block.BlockType == BlockType.TwoWay)
                     RecoverArmV7Guard(method, graph, block);
 
+            // Some 1.62.2 methods reuse Il2CppClass/depth temporaries after the
+            // hierarchy branch or add harmless Not/arithmetical bridge operations.
+            // A second, data-flow-driven pass preserves those live definitions and
+            // rewrites only the exact hierarchy predicate and its failure edge.
+            foreach (var block in graph.Blocks.ToArray())
+                if (graph.Blocks.Contains(block) && block.BlockType == BlockType.TwoWay)
+                    RecoverArmV7ExtendedClassHierarchyTest(method, graph, block);
+
             // COWGameEntry.Awake and GameStartup startup paths use direct Il2CppClass*
             // equality checks before throwing for failed sealed runtime casts.
             RecoverArmV7KnownDirectRuntimeTypeCasts(method, graph);
@@ -331,6 +339,323 @@ internal static class ClassHierarchyTestRecovery
                     && value == receiver && MetadataResolver.IsSameType(field.Field.FieldType, targetType))
                     instruction.SetOperand(1, matchedType);
             }
+    }
+
+    private static void RecoverArmV7ExtendedClassHierarchyTest(
+        MethodAnalysisContext method, ISILControlFlowGraph graph, Block depthBlock)
+    {
+        const int pointerSize = 4;
+        const int hierarchyDepthOffset = 0xB8;
+        const int hierarchyOffset = 0x64;
+
+        if (method.AppContext.MetadataVersion != 24.1f
+            || method.AppContext.InstructionSet is not ArmV7InstructionSet
+            || depthBlock.BlockType != BlockType.TwoWay
+            || depthBlock.Successors.Count != 2)
+            return;
+
+        void Trace(string stage, string detail)
+        {
+            if (method.ShouldTraceFfnovaSemantic)
+                Console.Error.WriteLine(
+                    $"[FFNOVA_ARMV7_EXTENDED_HIERARCHY] method={method.FullName} " +
+                    $"pointer=0x{(method.UnderlyingPointer & ~1UL):X8} block={depthBlock.ID} " +
+                    $"stage={stage} {detail}");
+        }
+
+        var depthInstructions = depthBlock.Instructions
+            .Where(instruction => instruction.OpCode != OpCode.Nop)
+            .ToArray();
+        if (depthInstructions.Length < 6
+            || depthInstructions[^1] is not
+                { OpCode: OpCode.ConditionalJump, Operands: [Block depthBranchTarget, LocalVariable depthCondition] })
+            return;
+
+        bool IsPureRecoveryOperation(Instruction instruction) => instruction.OpCode is
+            OpCode.Move or OpCode.Add or OpCode.Subtract or OpCode.ShiftLeft or OpCode.And
+            or OpCode.CheckEqual or OpCode.CheckNotEqual or OpCode.CheckLessUnsigned
+            or OpCode.CheckGreaterOrEqualUnsigned or OpCode.Not
+            or OpCode.ConditionalJump or OpCode.Jump or OpCode.Nop;
+
+        if (depthInstructions.Any(instruction => !IsPureRecoveryOperation(instruction)))
+            return;
+
+        var targetClassLoads = depthInstructions.Where(instruction =>
+            instruction is
+            {
+                OpCode: OpCode.Move,
+                Operands: [LocalVariable, TypeAnalysisContext targetType]
+            }
+            && targetType is
+            {
+                Definition: not null,
+                IsInterface: false,
+                IsValueType: false,
+                GenericParameters.Count: 0
+            }
+            && !targetType.IsDelegate).ToArray();
+
+        var objectClassLoads = depthInstructions.Where(instruction =>
+            LoadBase(instruction, 0, pointerSize) != null).ToArray();
+
+        if (targetClassLoads is not [var targetClassLoad]
+            || targetClassLoad.Operands is not
+                [LocalVariable targetClass, TypeAnalysisContext targetType]
+            || targetClassLoad.MemoryAccessSize is not (null or pointerSize)
+            || objectClassLoads is not [var objectClassLoad]
+            || objectClassLoad.Destination is not LocalVariable objectClass)
+            return;
+
+        var receiver = LoadBase(objectClassLoad, 0, pointerSize);
+        if (receiver?.Type is not { } receiverType
+            || !IlGenerator.IsManagedReference(receiverType)
+            || !MetadataResolver.IsSameType(objectClassLoad.Operands[0] is LocalVariable ? receiverType : receiverType, receiverType))
+            return;
+
+        var targetDepthLoads = depthInstructions.Where(instruction =>
+            ReferenceEquals(LoadBase(instruction, hierarchyDepthOffset, 1), targetClass)).ToArray();
+        var objectDepthLoads = depthInstructions.Where(instruction =>
+            ReferenceEquals(LoadBase(instruction, hierarchyDepthOffset, 1), objectClass)).ToArray();
+        if (targetDepthLoads is not [var targetDepthLoad]
+            || targetDepthLoad.Destination is not LocalVariable targetDepth
+            || objectDepthLoads is not [var objectDepthLoad]
+            || ReferenceEquals(targetDepthLoad, objectDepthLoad))
+            return;
+
+        var depthComparisons = depthInstructions.Where(instruction =>
+            instruction is
+            {
+                OpCode: OpCode.CheckLessUnsigned or OpCode.CheckGreaterOrEqualUnsigned,
+                OperandWidth: 32,
+                Operands: [LocalVariable, LocalVariable actualDepth, LocalVariable requiredDepth]
+            }
+            && ReferenceEquals(actualDepth, objectDepthLoad.Destination)
+            && ReferenceEquals(requiredDepth, targetDepth)).ToArray();
+        if (depthComparisons is not [var depthComparison]
+            || depthComparison.Operands[0] is not LocalVariable depthConditionLocal
+            || !ReferenceEquals(depthConditionLocal, depthCondition))
+            return;
+
+        // A less-than branch is the too-shallow/failure edge. A greater-or-equal
+        // branch is the successful membership edge. Keep this polarity explicit.
+        var depthBranchesToMembership = depthComparison.OpCode == OpCode.CheckGreaterOrEqualUnsigned;
+        var depthMembershipBlock = depthBranchesToMembership
+            ? depthBranchTarget
+            : depthBlock.Successors.First(block => !ReferenceEquals(block, depthBranchTarget));
+        var depthFailure = depthBranchesToMembership
+            ? depthBlock.Successors.First(block => !ReferenceEquals(block, depthBranchTarget))
+            : depthBranchTarget;
+        if (!depthBlock.Successors.Contains(depthMembershipBlock)
+            || !depthBlock.Successors.Contains(depthFailure))
+            return;
+
+        var membershipBlock = depthMembershipBlock;
+        if (membershipBlock.Predecessors is not [var predecessor]
+            || !ReferenceEquals(predecessor, depthBlock)
+            || membershipBlock.Successors.Count != 2)
+            return;
+
+        var membershipInstructions = membershipBlock.Instructions
+            .Where(instruction => instruction.OpCode != OpCode.Nop)
+            .ToArray();
+        if (membershipInstructions.Length < 6
+            || membershipInstructions[^1] is not
+                { OpCode: OpCode.ConditionalJump, Operands: [Block branchTarget, LocalVariable branchCondition] }
+            || membershipInstructions.Any(instruction => !IsPureRecoveryOperation(instruction)))
+            return;
+
+        var hierarchyLoads = membershipInstructions.Where(instruction =>
+            ReferenceEquals(LoadBase(instruction, hierarchyOffset, pointerSize), objectClass)).ToArray();
+        var scaleLoads = membershipInstructions.Where(instruction =>
+            instruction is
+            {
+                OpCode: OpCode.ShiftLeft,
+                OperandWidth: 32,
+                Operands: [LocalVariable scaled, LocalVariable depth, Immediate { Value: 2 }]
+            }
+            && ReferenceEquals(depth, targetDepth)).ToArray();
+        if (hierarchyLoads is not [var hierarchyLoad]
+            || hierarchyLoad.Destination is not LocalVariable hierarchy
+            || scaleLoads is not [var scaleLoad]
+            || scaleLoad.Destination is not LocalVariable scaled)
+            return;
+
+        var addressAdds = membershipInstructions.Where(instruction =>
+            instruction is
+            {
+                OpCode: OpCode.Add,
+                OperandWidth: null or 32,
+                Operands: [LocalVariable, LocalVariable, LocalVariable]
+            }
+            && (ReferenceEquals(instruction.Operands[1], hierarchy)
+                && ReferenceEquals(instruction.Operands[2], scaled)
+                || ReferenceEquals(instruction.Operands[2], hierarchy)
+                && ReferenceEquals(instruction.Operands[1], scaled))).ToArray();
+        if (addressAdds is not [var addressAdd]
+            || addressAdd.Destination is not LocalVariable ancestorAddress)
+            return;
+
+        var ancestorLoads = membershipInstructions.Where(instruction =>
+            ReferenceEquals(LoadBase(instruction, -pointerSize, pointerSize), ancestorAddress)).ToArray();
+        if (ancestorLoads is not [var ancestorLoad]
+            || ancestorLoad.Destination is not LocalVariable ancestor)
+            return;
+
+        var classComparisons = membershipInstructions.Where(instruction =>
+            instruction is
+            {
+                OpCode: OpCode.CheckEqual or OpCode.CheckNotEqual,
+                OperandWidth: null or 32,
+                Operands: [LocalVariable, LocalVariable comparedAncestor, var comparedType]
+            }
+            && ReferenceEquals(comparedAncestor, ancestor)
+            && (ReferenceEquals(comparedType, targetClass)
+                || comparedType is TypeAnalysisContext type && MetadataResolver.IsSameType(type, targetType))).ToArray();
+        if (classComparisons is not [var compareClass]
+            || compareClass.Destination is not LocalVariable condition)
+            return;
+
+        var compareIndex = Array.IndexOf(membershipInstructions, compareClass);
+        var branchIndex = membershipInstructions.Length - 1;
+        var notChain = membershipInstructions.Skip(compareIndex + 1).Take(branchIndex - compareIndex - 1).ToArray();
+        var expectedNotInput = condition;
+        foreach (var notInstruction in notChain)
+        {
+            if (notInstruction is not
+                {
+                    OpCode: OpCode.Not,
+                    Operands: [LocalVariable notResult, LocalVariable notInput]
+                }
+                || !ReferenceEquals(notInput, expectedNotInput))
+                return;
+            expectedNotInput = notResult;
+        }
+
+        var hasBranchCondition = ReferenceEquals(branchCondition, expectedNotInput);
+        if (!hasBranchCondition
+            || !HasCheckedReceiver(depthBlock, receiver))
+            return;
+
+        var branchTrueMeansMatch = (compareClass.OpCode == OpCode.CheckEqual) ^ ((notChain.Length & 1) != 0);
+        var match = branchTrueMeansMatch
+            ? branchTarget
+            : membershipBlock.Successors.First(block => !ReferenceEquals(block, branchTarget));
+        var miss = branchTrueMeansMatch
+            ? membershipBlock.Successors.First(block => !ReferenceEquals(block, branchTarget))
+            : branchTarget;
+        if (!membershipBlock.Successors.Contains(match)
+            || !membershipBlock.Successors.Contains(miss)
+            || ReferenceEquals(match, miss))
+            return;
+
+        var isOriginalLoadPendingGame = (method.UnderlyingPointer & ~1UL) == 0x01F640F4UL;
+        if (isOriginalLoadPendingGame)
+        {
+            if (!TryRewriteArmV7InvalidCastFailure(
+                    method, graph, depthBlock, membershipBlock, depthFailure, miss,
+                    targetType, out var castFailureDetail))
+                return;
+            Trace("CAST_FAILURE_REWRITE", castFailureDetail);
+            graph.RemoveUnreachableBlocks();
+        }
+        else if (!TryFindEquivalentNullFailureJoin(depthFailure, miss, out var nullJoin, out var nullLocals))
+        {
+            Trace("NULL_FAILURE_REJECT",
+                $"depthFailure=B{depthFailure.ID}; miss=B{miss.ID}; " +
+                $"depthFlow={DescribeFailureRegion(depthFailure)}; missFlow={DescribeFailureRegion(miss)}");
+            return;
+        }
+        else
+        {
+            Trace("NULL_FAILURE_ACCEPT", $"join=B{nullJoin!.ID}; commonNullLocals={string.Join(",", nullLocals.Select(local => local.Name))}");
+        }
+
+        // Preserve any old hierarchy definitions that feed later native checks.
+        // Build the transitive live-definition closure instead of rejecting the
+        // rewrite. All non-live hierarchy reads are replaced by the managed isinst.
+        var replaced = new HashSet<Instruction>(depthInstructions.Concat(membershipInstructions));
+        var liveLocals = new HashSet<LocalVariable>();
+        foreach (var instruction in graph.Instructions.Where(instruction => !replaced.Contains(instruction)))
+        {
+            foreach (var local in DeadCodeEliminator.UsedLocals(instruction))
+                liveLocals.Add(local);
+        }
+
+        bool changed;
+        do
+        {
+            changed = false;
+            foreach (var instruction in replaced)
+            {
+                if (instruction.Destination is not LocalVariable destination
+                    || !liveLocals.Contains(destination))
+                    continue;
+                foreach (var local in DeadCodeEliminator.UsedLocals(instruction))
+                    if (liveLocals.Add(local))
+                        changed = true;
+            }
+        } while (changed);
+
+        var receiverAddressEscapes = graph.Instructions.Any(instruction => !replaced.Contains(instruction)
+            && instruction.Operands.Any(operand => operand is AddressOf address
+                && ReferenceEquals(address.Target, receiver)));
+        if (receiverAddressEscapes)
+            return;
+
+        var keepDepth = depthInstructions.Where(instruction =>
+                !ReferenceEquals(instruction, depthBranch)
+                && instruction.Destination is LocalVariable destination
+                && liveLocals.Contains(destination))
+            .ToArray();
+        var keepMembership = membershipInstructions.Where(instruction =>
+                !ReferenceEquals(instruction, compareClass)
+                && !ReferenceEquals(instruction, membershipInstructions[^1])
+                && instruction.Destination is LocalVariable destination
+                && liveLocals.Contains(destination))
+            .ToArray();
+
+        // The managed predicate reports null on failure. Replace all original
+        // polarity/Not variants with the same exact null comparison and route it
+        // to the native miss edge. The success block remains the original one.
+        var matchedType = new LocalVariable("matchedType", ancestor.Register, targetType);
+        compareClass.OpCode = OpCode.CheckEqual;
+        compareClass.OperandWidth = null;
+        compareClass.SetOperands(condition, matchedType, new Immediate(0));
+        membershipInstructions[^1].SetOperand(0, miss);
+        membershipInstructions[^1].SetOperand(1, condition);
+        membershipBlock.Instructions = keepMembership
+            .Concat([
+                new Instruction(-1, OpCode.IsInstance, [matchedType, receiver, targetType]),
+                compareClass,
+                membershipInstructions[^1]
+            ]).ToArray();
+
+        depthBlock.Instructions = keepDepth
+            .Concat([new Instruction(-1, OpCode.Jump, membershipBlock)])
+            .ToArray();
+        graph.RemoveEdge(depthBlock, depthFailure);
+        depthBlock.CalculateBlockType();
+
+        // The hierarchy result is now a real managed type test. Repoint any exact
+        // metadata-backed field use on the success edge to the typed isinst result.
+        if (match.Predecessors is [var test] && ReferenceEquals(test, membershipBlock))
+        {
+            foreach (var instruction in match.Instructions)
+            {
+                if (ReferenceEquals(instruction.Destination, receiver))
+                    break;
+                if (instruction is
+                    {
+                        OpCode: OpCode.Move,
+                        Operands: [FieldReference field, LocalVariable value]
+                    }
+                    && ReferenceEquals(value, receiver)
+                    && MetadataResolver.IsSameType(field.Field.FieldType, targetType))
+                    instruction.SetOperand(1, matchedType);
+            }
+        }
+
+        Trace("REWRITE", $"type={targetType.FullName}; receiver={receiver}; liveDefinitions={keepDepth.Length + keepMembership.Length}; success=B{match.ID}; failure=B{miss.ID}");
     }
 
     private static void RecoverArmV7StartLauncherCapturedBoolField(
