@@ -782,35 +782,37 @@ internal static class ClassHierarchyTestRecovery
     /// this call, then loads r0 from r4 immediately before CheckAndAdjustLanguage.
     /// </summary>
     /// <summary>
-    /// Audits the exact StartGame CheckAndAdjustLanguage call without rewriting its
-    /// receiver. The original 1.62.2 native caller loads the receiver from a GameConfig
-    /// static-field slot (+0x5c), writes through that object at +0x2c, then calls
-    /// CheckAndAdjustLanguage at 0x010E8850. This is not the separate get_gameObject
-    /// call at 0x010E88F8. Until the static field's metadata identity and managed type
-    /// are matched, preserving the unresolved call is safer than substituting this.
+    /// The 1.62.2 StartGame call feeds an obfuscated integer/static-storage value as
+    /// the receiver to CheckAndAdjustLanguage. That instance receiver is semantically
+    /// unused: the method only forwards it to the two instance property getters below,
+    /// and both getter bodies are receiver-free. Replace the bogus native value with
+    /// StartGame's real this only after proving that exact call graph.
     /// </summary>
     internal static int RecoverArmV7StartupCheckAndAdjustLanguageReceiver(MethodAnalysisContext method)
     {
+        const ulong startGamePointer = 0x010E85FCUL;
+        const ulong targetPointer = 0x010E8324UL;
         if (method.AppContext.MetadataVersion != 24.1f
             || method.AppContext.InstructionSet is not ArmV7InstructionSet
             || method.RawBytes.Length == 0
-            || (method.UnderlyingPointer & ~1UL) != 0x010E85FCUL)
+            || (method.UnderlyingPointer & ~1UL) != startGamePointer)
             return 0;
 
         var candidates = method.ControlFlowGraph!.Instructions.Where(instruction =>
             instruction.Index == 259
             && instruction.OpCode == OpCode.CallVoid
-            && instruction.Operands.Count >= 2
-            && (instruction.Operands[0] switch
+            && instruction.NativeAddress == 0x010E8850UL
+            && instruction.Operands.Count == 2
+            && instruction.Operands[0] switch
             {
-                Immediate immediate => (immediate.UnsignedValue & ~1UL) == 0x010E8324UL,
+                Immediate immediate => (immediate.UnsignedValue & ~1UL) == targetPointer,
                 MethodAnalysisContext resolved =>
-                    (resolved.UnderlyingPointer & ~1UL) == 0x010E8324UL
+                    (resolved.UnderlyingPointer & ~1UL) == targetPointer
                     && resolved.Name == "CheckAndAdjustLanguage"
                     && resolved.DeclaringType?.FullName == "COW.GameStartup"
                     && !resolved.IsStatic,
                 _ => false
-            })).ToArray();
+            }).ToArray();
 
         var native = ArmV7Utils.Decode(method.AppContext, method.UnderlyingPointer, method.RawBytes);
         static string Normalize(string operand) =>
@@ -822,7 +824,10 @@ internal static class ClassHierarchyTestRecovery
                 && string.Equals(instruction.Mnemonic, mnemonic, StringComparison.OrdinalIgnoreCase)
                 && Normalize(instruction.Operand) == Normalize(operand));
 
-        var exactNativeReceiverProvenance =
+        // The caller writes the already-selected CurrentLang value to the exact
+        // GameConfig static slot, then invokes the helper. Preserve this call-site
+        // fingerprint; do not infer the receiver from neighbouring instructions.
+        var exactNativeCallSite =
             HasInstruction(0x010E883CUL, "ldr", "r0, [pc, #0x54c]")
             && HasInstruction(0x010E8840UL, "ldr", "r0, [pc, r0]")
             && HasInstruction(0x010E8844UL, "ldr", "r0, [r0]")
@@ -830,37 +835,137 @@ internal static class ClassHierarchyTestRecovery
             && HasInstruction(0x010E884CUL, "str", "r5, [r0, #0x2c]")
             && HasInstruction(0x010E8850UL, "bl", "#0x10e8324");
 
-        var receiver = candidates.Length == 1
-            ? candidates[0].Operands[1].ToString()
-            : "<ambiguous-or-missing>";
+        var startupThis = method.ParameterLocals.SingleOrDefault(local =>
+            local.IsThis && local.Type?.FullName == "COW.GameStartup");
 
-        var gameConfig = method.AppContext.Assemblies
-            .SelectMany(assembly => assembly.Types)
-            .SingleOrDefault(type => type.FullName == "COW.GameConfig");
-        // 0x5C is the Il2CppClass.static_fields pointer offset, not a
-        // GameConfig field offset. Native code then stores CurrentLang through
-        // that pointer at +0x2C. Inspect the actual static-field slot written.
-        var staticSlotFields = gameConfig?.Fields
-            .Where(field => field.IsStatic && field.Offset == 0x2C)
-            .ToArray() ?? [];
-        var staticSlotDescription = staticSlotFields.Length == 0
-            ? "<no unique metadata field at static_fields+0x2C>"
-            : string.Join("|", staticSlotFields.Select(field =>
-                $"{field.Name}:{field.FieldType.FullName}@static+0x{field.Offset:X}"));
-        var staticStorageLocals = method.Locals
-            .Where(local => local.Type is StaticFieldStorageTypeAnalysisContext storage
-                && storage.OwnerType.FullName == "COW.GameConfig")
-            .Select(local => $"{local.Name}:{local.Type!.FullName}")
-            .ToArray();
+        bool AnalyzeOnce(MethodAnalysisContext target)
+        {
+            if (target.ControlFlowGraph == null)
+            {
+                target.EnsureRawBytes();
+                if (target.RawBytes.Length == 0)
+                    return false;
+                target.Analyze();
+            }
+            return target.ControlFlowGraph != null;
+        }
 
+        static HashSet<LocalVariable> GetCopyAliases(MethodAnalysisContext target, LocalVariable root)
+        {
+            var aliases = new HashSet<LocalVariable> { root };
+            var changed = true;
+            while (changed)
+            {
+                changed = false;
+                foreach (var instruction in target.ControlFlowGraph!.Instructions)
+                {
+                    if (instruction is { OpCode: OpCode.Move, Operands: [LocalVariable destination, LocalVariable source] }
+                        && aliases.Contains(source) && aliases.Add(destination))
+                        changed = true;
+                }
+            }
+            return aliases;
+        }
+
+        static bool HasNoReceiverUses(MethodAnalysisContext target)
+        {
+            if (target.IsStatic || !AnalyzeOnce(target))
+                return false;
+            var receiver = target.ParameterLocals.SingleOrDefault(local => local.IsThis);
+            if (receiver == null)
+                return !target.ControlFlowGraph!.Instructions.Any(instruction =>
+                    instruction.Operands.Any(operand => operand is LocalVariable local && local.IsThis));
+
+            var aliases = GetCopyAliases(target, receiver);
+            return !target.ControlFlowGraph!.Instructions.Any(instruction =>
+                DeadCodeEliminator.UsedLocals(instruction).Any(aliases.Contains));
+        }
+
+        bool ProvenReceiverFreeCallChain(MethodAnalysisContext target)
+        {
+            if (target.UnderlyingPointer != targetPointer
+                || target.Name != "CheckAndAdjustLanguage"
+                || target.DeclaringType?.FullName != "COW.GameStartup"
+                || target.IsStatic
+                || !AnalyzeOnce(target))
+                return false;
+
+            var receiver = target.ParameterLocals.SingleOrDefault(local =>
+                local.IsThis && local.Type?.FullName == "COW.GameStartup");
+            if (receiver == null)
+                return false;
+            var aliases = GetCopyAliases(target, receiver);
+            var localGetter = target.DeclaringType.Methods.SingleOrDefault(candidate =>
+                candidate.Name == "get_LocalLanguageCheckFlag" && !candidate.IsStatic);
+            var remoteGetter = target.DeclaringType.Methods.SingleOrDefault(candidate =>
+                candidate.Name == "get_RemoteLanguageCheckFlag" && !candidate.IsStatic);
+            if (localGetter == null || remoteGetter == null
+                || !HasNoReceiverUses(localGetter)
+                || !HasNoReceiverUses(remoteGetter))
+                return false;
+
+            var localCalls = 0;
+            var remoteCalls = 0;
+            foreach (var instruction in target.ControlFlowGraph!.Instructions)
+            {
+                var receiverUses = DeadCodeEliminator.UsedLocals(instruction)
+                    .Where(aliases.Contains).Distinct().ToArray();
+                if (receiverUses.Length == 0)
+                    continue;
+
+                if (instruction.OpCode is not (OpCode.Call or OpCode.CallVoid))
+                    return false;
+                var receiverIndex = instruction.OpCode == OpCode.CallVoid ? 1 : 2;
+                if (instruction.Operands.Count <= receiverIndex
+                    || instruction.Operands[receiverIndex] is not LocalVariable actualReceiver
+                    || !aliases.Contains(actualReceiver)
+                    || receiverUses.Length != 1)
+                    return false;
+
+                if (instruction.Operands[0] is not MethodAnalysisContext called
+                    || called.DeclaringType?.FullName != "COW.GameStartup"
+                    || called.IsStatic)
+                    return false;
+
+                if (called.Name == "get_LocalLanguageCheckFlag"
+                    && (called.UnderlyingPointer & ~1UL) == (localGetter.UnderlyingPointer & ~1UL))
+                    localCalls++;
+                else if (called.Name == "get_RemoteLanguageCheckFlag"
+                    && (called.UnderlyingPointer & ~1UL) == (remoteGetter.UnderlyingPointer & ~1UL))
+                    remoteCalls++;
+                else
+                    return false;
+            }
+
+            // Both methods are used exactly as forwarding-only instance accessors;
+            // their own bodies prove that the receiver is never read.
+            return localCalls == 1 && remoteCalls == 1;
+        }
+
+        if (candidates is not [var call]
+            || startupThis == null
+            || !exactNativeCallSite
+            || call.Operands[1] is not LocalVariable previousReceiver
+            || previousReceiver.Type?.FullName == "COW.GameStartup"
+            || call.Operands[0] is not MethodAnalysisContext checkAndAdjust
+                || !ProvenReceiverFreeCallChain(checkAndAdjust))
+        {
+            Console.Error.WriteLine(
+                $"[FFNOVA_STARTUP_LANGUAGE_RECEIVER_REJECT] method=0x{startGamePointer:X8}; " +
+                $"calls={candidates.Length}; nativeCallSite={exactNativeCallSite}; " +
+                $"this={(startupThis?.ToString() ?? "<missing>")}; " +
+                $"receiver={(candidates.FirstOrDefault()?.Operands.ElementAtOrDefault(1)?.ToString() ?? "<none>")}; " +
+                "receiver-free call-chain proof failed");
+            return 0;
+        }
+
+        call.SetOperand(1, startupThis);
+        DeadCodeEliminator.Run(method);
         Console.Error.WriteLine(
-            $"[FFNOVA_STARTUP_LANGUAGE_RECEIVER_UNRESOLVED] method=0x010E85FC; " +
-            $"calls={candidates.Length}; nativeCall=0x010E8850; receiver={receiver}; " +
-            $"nativeProvenance={(exactNativeReceiverProvenance ? "GameConfig.static_fields+0x2C" : "fingerprint-mismatch")}; " +
-            $"metadataSlot={staticSlotDescription}; " +
-            $"staticStorageLocals={string.Join("|", staticStorageLocals)}; receiverRewrite=skipped");
-
-        return 0;
+            $"[FFNOVA_STARTUP_LANGUAGE_RECEIVER_REWRITE] method=0x{startGamePointer:X8}; " +
+            $"call=0x010E8850; oldReceiver={previousReceiver}; newReceiver={startupThis}; " +
+            "proof=exact native callsite + CheckAndAdjustLanguage this used only by two receiver-free getters");
+        return 1;
     }
 
     private static void RecoverArmV7KnownDirectRuntimeTypeCasts(
