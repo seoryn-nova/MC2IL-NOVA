@@ -619,6 +619,148 @@ internal static class ClassHierarchyTestRecovery
     }
 
     /// <summary>
+    /// Restores the captured GameStartup receiver for StartLauncher's message-box
+    /// callback. The native callback proves the captured receiver is non-null before
+    /// calling CreateUI, while the CreateUI body overwrites r0 before reading it.
+    /// Its unused native receiver register is therefore not a valid CIL object; use
+    /// the exact captured $this field local to preserve the managed call contract.
+    /// </summary>
+    internal static int RecoverArmV7StartLauncherMessageBoxFactoryReceiver(MethodAnalysisContext method)
+    {
+        if (method.AppContext.MetadataVersion != 24.1f
+            || method.AppContext.InstructionSet is not ArmV7InstructionSet
+            || method.RawBytes.Length == 0
+            || (method.UnderlyingPointer & ~1UL) != 0x010EA420UL)
+            return 0;
+
+        var graph = method.ControlFlowGraph!;
+        var instructions = graph.Instructions;
+        var capturedThisDefinitions = instructions.Where(instruction =>
+            instruction is
+            {
+                Index: 33,
+                OpCode: OpCode.Move,
+                Operands: [LocalVariable local, FieldReference field]
+            }
+            && local.Type?.FullName == "COW.GameStartup"
+            && field.Field.Name == "$this").ToArray();
+        var nullChecks = instructions.Where(instruction =>
+            instruction is
+            {
+                Index: 66,
+                OpCode: OpCode.CheckNotEqual,
+                Operands: [LocalVariable condition, LocalVariable receiver, Immediate { Value: 0 }]
+            }).ToArray();
+        var branches = instructions.Where(instruction =>
+            instruction is
+            {
+                Index: 67,
+                OpCode: OpCode.ConditionalJump,
+                Operands: [Block successBlock, LocalVariable condition]
+            }).ToArray();
+        var calls = instructions.Where(instruction =>
+            instruction.Index == 73
+            && instruction.OpCode == OpCode.Call
+            && instruction.Operands.Count >= 6
+            && instruction.Operands[0] is MethodAnalysisContext target
+            && (target.UnderlyingPointer & ~1UL) == 0x010E9904UL
+            && target.Name == "CreateUI"
+            && target.DeclaringType?.FullName == "COW.GameStartup"
+            && !target.IsStatic).ToArray();
+
+        if (capturedThisDefinitions is not [var capturedDefinition]
+            || capturedDefinition.Destination is not LocalVariable capturedThis
+            || nullChecks is not [var nullCheck]
+            || branches is not [var branch]
+            || !ReferenceEquals(nullCheck.Operands[1], capturedThis)
+            || !ReferenceEquals(branch.Operands[1], nullCheck.Destination)
+            || branch.Operands[0] is not Block nonNullBlock
+            || calls is not [var call]
+            || call.Operands[2] is not TypeAnalysisContext
+                { FullName: var previousReceiverType }
+            || !previousReceiverType.Contains("Il2CppStaticFields<GCommon.UIBaseScene>", StringComparison.Ordinal))
+        {
+            Console.Error.WriteLine(
+                $"[FFNOVA_STARTLAUNCHER_MESSAGEBOX_RECEIVER_REJECT] method=0x010EA420; " +
+                $"capturedThis={capturedThisDefinitions.Length}; nullChecks={nullChecks.Length}; " +
+                $"branches={branches.Length}; calls={calls.Length}; " +
+                $"receiver={(calls.FirstOrDefault()?.Operands.ElementAtOrDefault(2)?.ToString() ?? "<none>")}");
+            return 0;
+        }
+
+        var nullCheckBlock = graph.Blocks.SingleOrDefault(block => block.Instructions.Contains(nullCheck));
+        var branchBlock = graph.Blocks.SingleOrDefault(block => block.Instructions.Contains(branch));
+        var callBlock = graph.Blocks.SingleOrDefault(block => block.Instructions.Contains(call));
+        if (nullCheckBlock == null
+            || branchBlock == null
+            || !ReferenceEquals(nullCheckBlock, branchBlock)
+            || branchBlock.Successors.Count != 2
+            || !branchBlock.Successors.Contains(nonNullBlock)
+            || callBlock == null
+            || !graph.Blocks.Contains(nonNullBlock)
+            || !new DominatorInfo(graph).Dominates(nonNullBlock, callBlock))
+        {
+            Console.Error.WriteLine(
+                "[FFNOVA_STARTLAUNCHER_MESSAGEBOX_RECEIVER_REJECT] method=0x010EA420; " +
+                "the captured-$this non-null branch does not dominate the CreateUI call");
+            return 0;
+        }
+
+        var callerNative = ArmV7Utils.Decode(method.AppContext, method.UnderlyingPointer, method.RawBytes);
+        static string Normalize(string operand) =>
+            string.Concat(operand.Where(character => !char.IsWhiteSpace(character))).ToLowerInvariant();
+
+        bool HasInstruction(IReadOnlyList<dynamic> decoded, ulong address, string mnemonic, string operand) =>
+            decoded.Any(instruction =>
+                unchecked((ulong)instruction.Address) == address
+                && string.Equals((string)instruction.Mnemonic, mnemonic, StringComparison.OrdinalIgnoreCase)
+                && Normalize((string)instruction.Operand) == Normalize(operand));
+
+        var callerFingerprint =
+            HasInstruction(callerNative, 0x010EA42CUL, "mov", "r6, r0")
+            && HasInstruction(callerNative, 0x010EA46CUL, "ldr", "r7, [r6, #0xc]")
+            && HasInstruction(callerNative, 0x010EA4A4UL, "cmp", "r7, #0")
+            && HasInstruction(callerNative, 0x010EA4ACUL, "bne", "#0x10ea4b8")
+            && HasInstruction(callerNative, 0x010EA4B8UL, "mov", "r1, r6")
+            && HasInstruction(callerNative, 0x010EA4BCUL, "mov", "r2, r5")
+            && HasInstruction(callerNative, 0x010EA4C0UL, "mov", "r3, r4")
+            && HasInstruction(callerNative, 0x010EA4C4UL, "bl", "#0x10e9904");
+
+        var createUi = (MethodAnalysisContext)call.Operands[0];
+        if (!callerFingerprint
+            || createUi.RawBytes.Length < 16)
+        {
+            Console.Error.WriteLine(
+                $"[FFNOVA_STARTLAUNCHER_MESSAGEBOX_RECEIVER_REJECT] method=0x010EA420; " +
+                $"callerFingerprint={callerFingerprint}; createUiRawBytes={createUi.RawBytes.Length}");
+            return 0;
+        }
+
+        var calleeNative = ArmV7Utils.Decode(
+            createUi.AppContext, createUi.UnderlyingPointer, createUi.RawBytes);
+        var calleeOverwritesR0BeforeAnyManagedUse =
+            HasInstruction(calleeNative, 0x010E9904UL, "push", "{r4, r5, r6, r7, r8, sl, fp, lr}")
+            && HasInstruction(calleeNative, 0x010E9908UL, "add", "fp, sp, #0x18")
+            && HasInstruction(calleeNative, 0x010E990CUL, "sub", "sp, sp, #0x20")
+            && HasInstruction(calleeNative, 0x010E9910UL, "ldr", "r0, [pc, #0x298]");
+
+        if (!calleeOverwritesR0BeforeAnyManagedUse)
+        {
+            Console.Error.WriteLine(
+                "[FFNOVA_STARTLAUNCHER_MESSAGEBOX_RECEIVER_REJECT] method=0x010EA420; " +
+                "CreateUI does not match the verified entry sequence that overwrites unused r0");
+            return 0;
+        }
+
+        call.SetOperand(2, capturedThis);
+        Console.Error.WriteLine(
+            "[FFNOVA_STARTLAUNCHER_MESSAGEBOX_RECEIVER_REWRITE] method=0x010EA420; " +
+            "call=0x010EA4C4; target=0x010E9904; receiver=closure.this.$this; " +
+            "proof=captured-this non-null edge dominates call + exact caller/callee ARM fingerprints");
+        return 1;
+    }
+
+    /// <summary>
     /// Restores the original GameStartup receiver at the one StartGame call where
     /// SSA currently mistakes the incoming r4 receiver for a value derived from
     /// LocLang. The 1.62.2 ARMv7 body copies entry r0 to r4, preserves r4 until
