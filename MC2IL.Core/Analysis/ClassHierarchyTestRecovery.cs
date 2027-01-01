@@ -26,9 +26,14 @@ internal static class ClassHierarchyTestRecovery
                 if (graph.Blocks.Contains(block) && block.BlockType == BlockType.TwoWay)
                     RecoverArmV7Guard(method, graph, block);
 
-            // COWGameEntry.Awake uses a direct Il2CppClass* equality check
-            // before throwing for a failed ShaderVariantCollection cast.
+            // COWGameEntry.Awake and GameStartup startup paths use direct Il2CppClass*
+            // equality checks before throwing for failed sealed runtime casts.
             RecoverArmV7KnownDirectRuntimeTypeCasts(method, graph);
+            // StartLauncher captures a Boolean in a compiler-generated closure. The
+            // ARMv7 native code takes the address of its exact +8 field and reads it
+            // later through a stack/register alias; bind that proven address back to
+            // the metadata-backed field instead of emitting an unsafe pointer read.
+            RecoverArmV7StartLauncherCapturedBoolField(method, graph);
             return;
         }
 
@@ -324,6 +329,99 @@ internal static class ClassHierarchyTestRecovery
             }
     }
 
+    private static void RecoverArmV7StartLauncherCapturedBoolField(
+        MethodAnalysisContext method, ISILControlFlowGraph graph)
+    {
+        const ulong nativeMethodPointer = 0x010E8E08UL;
+        const string closureTypeName = "COW.GameStartup+<StartLauncher>c__AnonStorey2";
+        const int capturedFieldOffset = 8;
+
+        if ((method.UnderlyingPointer & ~1UL) != nativeMethodPointer
+            || method.AppContext.MetadataVersion != 24.1f
+            || method.AppContext.InstructionSet is not ArmV7InstructionSet)
+            return;
+
+        // The same closure local is written through a typed FieldReference by the
+        // original argument capture. Reuse that metadata identity; do not infer a
+        // field from an offset alone.
+        var fieldWrites = graph.Instructions.Where(instruction =>
+            instruction.OpCode == OpCode.Move
+            && instruction.Operands.Count == 2
+            && instruction.Operands[0] is FieldReference fieldReference
+            && fieldReference.Field.Name == "isRestart"
+            && fieldReference.Field.FieldType.FullName == "System.Boolean"
+            && fieldReference.Offset == capturedFieldOffset
+            && fieldReference.Field.BackingData?.FieldOffset == capturedFieldOffset
+            && fieldReference.Local.Type?.FullName == closureTypeName)
+            .ToArray();
+
+        if (fieldWrites.Length != 1
+            || fieldWrites[0].Operands[0] is not FieldReference capturedField)
+        {
+            Console.WriteLine(
+                $"[FFNOVA_STARTLAUNCHER_CAPTURED_FIELD_REJECT] pointer=0x{nativeMethodPointer:X8}; " +
+                $"metadataFieldWrites={fieldWrites.Length}");
+            return;
+        }
+
+        var closure = capturedField.Local;
+        var addressDefinitions = graph.Instructions.Where(instruction =>
+            instruction.OpCode == OpCode.Add
+            && instruction.OperandWidth is null or 32
+            && instruction.Operands.Count == 3
+            && instruction.Operands[0] is LocalVariable
+            && instruction.Operands[1] is LocalVariable receiver
+            && ReferenceEquals(receiver, closure)
+            && instruction.Operands[2] is Immediate { Value: capturedFieldOffset })
+            .ToArray();
+
+        if (addressDefinitions.Length != 1
+            || addressDefinitions[0].Operands[0] is not LocalVariable address)
+        {
+            Console.WriteLine(
+                $"[FFNOVA_STARTLAUNCHER_CAPTURED_FIELD_REJECT] pointer=0x{nativeMethodPointer:X8}; " +
+                $"fieldAddressDefinitions={addressDefinitions.Length}");
+            return;
+        }
+
+        var reads = graph.Instructions.Where(instruction =>
+            ReferenceEquals(LoadBase(instruction, 0, sizeof(byte)), address)
+            && instruction.Destination is LocalVariable destination
+            && destination.Type?.FullName == "System.Boolean")
+            .ToArray();
+        var addressUses = graph.Instructions.Where(instruction =>
+            !ReferenceEquals(instruction, addressDefinitions[0])
+            && DeadCodeEliminator.UsedLocals(instruction).Any(local => ReferenceEquals(local, address)))
+            .ToArray();
+
+        if (reads.Length != 1 || addressUses.Length != 1 || !ReferenceEquals(addressUses[0], reads[0]))
+        {
+            Console.WriteLine(
+                $"[FFNOVA_STARTLAUNCHER_CAPTURED_FIELD_REJECT] pointer=0x{nativeMethodPointer:X8}; " +
+                $"fieldReads={reads.Length}; otherAddressUses={addressUses.Length}");
+            return;
+        }
+
+        // The native code performs ldrb from exactly closure+8 after the closure's
+        // null check and after storing this+isRestart. Replace only this proven byte
+        // read; retain the existing null-failure edge and every surrounding call.
+        var read = reads[0];
+        var destinationLocal = (LocalVariable)read.Destination!;
+        read.OpCode = OpCode.Move;
+        read.SetOperands(destinationLocal, new FieldReference(
+            capturedField.Field, closure, capturedField.Offset, capturedField.Parent));
+        read.MemoryAccessSize = null;
+        read.OperandWidth = null;
+
+        addressDefinitions[0].OpCode = OpCode.Nop;
+        addressDefinitions[0].SetOperands();
+
+        Console.WriteLine(
+            $"[FFNOVA_STARTLAUNCHER_CAPTURED_FIELD_REWRITE] pointer=0x{nativeMethodPointer:X8}; " +
+            $"field={closureTypeName}::isRestart; offset=+0x{capturedFieldOffset:X}; " +
+            "proof=unique metadata-backed store + unique address calculation + unique byte load");
+    }
+
     private static void RecoverArmV7KnownDirectRuntimeTypeCasts(
         MethodAnalysisContext method, ISILControlFlowGraph graph)
     {
@@ -524,6 +622,7 @@ internal static class ClassHierarchyTestRecovery
         var pathBlocks = new List<Block>();
         var helperOperations = new List<Instruction>();
         var visited = new HashSet<Block>();
+        var terminalManagedThrow = false;
         var current = failureBlock;
         while (true)
         {
@@ -587,6 +686,31 @@ internal static class ClassHierarchyTestRecovery
                     }
 
                     helperOperations.Add(instruction);
+
+                    // ThrowHelperRecovery can make the native exception-raiser a
+                    // terminating managed Throw. On the two exact startup casts,
+                    // the native CFG's Throw block points at a shared empty exit
+                    // block; following that synthetic edge falsely treats the
+                    // shared exit's other throwing predecessors as helper side entries.
+                    // Stop at the proven throw terminator, with no cleanup operation
+                    // executed after it on this exceptional path.
+                    if (isOriginalStartupGameObjectCast)
+                    {
+                        var meaningful = current.Instructions
+                            .Where(candidate => candidate.OpCode != OpCode.Nop)
+                            .ToArray();
+                        if (!ReferenceEquals(meaningful.LastOrDefault(), instruction)
+                            || current.Successors is not [var terminal]
+                            || terminal.Successors.Count != 0
+                            || terminal.Instructions.Any(candidate => candidate.OpCode != OpCode.Nop))
+                        {
+                            detail = $"startup cast Throw is not a terminal helper operation: block={current.ID}";
+                            return false;
+                        }
+
+                        terminalManagedThrow = true;
+                        break;
+                    }
                 }
                 else if (instruction.IsCall)
                 {
@@ -617,7 +741,7 @@ internal static class ClassHierarchyTestRecovery
                     break;
             }
 
-            if (helperOperations.Count == 4)
+            if (helperOperations.Count == 4 || terminalManagedThrow)
                 break;
             if (helperOperations.Count > 4)
             {
@@ -628,7 +752,11 @@ internal static class ClassHierarchyTestRecovery
             current = current.Successors[0];
         }
 
-        if (helperOperations.Count != 4)
+        var terminalThrowWithoutCleanup = terminalManagedThrow
+            && isOriginalStartupGameObjectCast
+            && helperOperations.Count == 3
+            && helperOperations[2].OpCode == OpCode.Throw;
+        if (helperOperations.Count != 4 && !terminalThrowWithoutCleanup)
         {
             detail = $"expected four native cast helper operations, found {helperOperations.Count}";
             return false;
@@ -637,7 +765,7 @@ internal static class ClassHierarchyTestRecovery
         var builder = helperOperations[0];
         var factoryOperation = helperOperations[1];
         var raiser = helperOperations[2];
-        var cleanup = helperOperations[3];
+        var cleanup = terminalThrowWithoutCleanup ? null : helperOperations[3];
 
         var preRecoveredRaiser = raiser.OpCode == OpCode.Throw;
         if (!builder.IsCall
@@ -647,9 +775,9 @@ internal static class ClassHierarchyTestRecovery
                 && (!raiser.IsCall
                     || raiser.Operands[0] is not Immediate raiserTarget
                     || (raiserTarget.UnsignedValue & ~1UL) != 0x0078F670))
-            || !cleanup.IsCall
-            || cleanup.Operands[0] is not Immediate cleanupTarget
-            || (cleanupTarget.UnsignedValue & ~1UL) != 0x007CBA24)
+            || (!terminalThrowWithoutCleanup
+                && (cleanup is not { IsCall: true, Operands: [Immediate cleanupTarget, ..] }
+                    || (cleanupTarget.UnsignedValue & ~1UL) != 0x007CBA24)))
         {
             detail = "native cast helper operations did not match builder, exception raiser, and cleanup order";
             return false;
@@ -697,7 +825,7 @@ internal static class ClassHierarchyTestRecovery
                 ? builderStorage
                 : null;
         LocalVariable? cleanupStorage = null;
-        if (cleanup.Operands.Count > 2)
+        if (cleanup != null && cleanup.Operands.Count > 2)
         {
             if (cleanup.Operands[2] is AddressOf { Target: LocalVariable directCleanupStorage })
             {
@@ -717,10 +845,12 @@ internal static class ClassHierarchyTestRecovery
             && cleanupStorage != null && messageStorage != null
             && IsOriginalAwakeMessageStackSlot(cleanupStorage)
             && IsOriginalAwakeMessageStackSlot(messageStorage);
-        var knownStartupStorage = isOriginalStartupGameObjectCast
-            && cleanupStorage != null && messageStorage != null
-            && IsOriginalGameStartupMessageStackSlot(nativeMethodPointer, cleanupStorage)
+        var knownStartupMessageStorage = isOriginalStartupGameObjectCast
+            && messageStorage != null
             && IsOriginalGameStartupMessageStackSlot(nativeMethodPointer, messageStorage);
+        var knownStartupStorage = knownStartupMessageStorage
+            && cleanupStorage != null
+            && IsOriginalGameStartupMessageStackSlot(nativeMethodPointer, cleanupStorage);
         if (messageStorage == null
             || (!preRecoveredFactory
                 && (factoryOperation.Operands.Count <= 2
@@ -731,9 +861,11 @@ internal static class ClassHierarchyTestRecovery
             || (preRecoveredRaiser
                 ? raiser.Operands.Count != 1 || !ReferenceEquals(raiser.Operands[0], factoryResult)
                 : raiser.Operands.Count <= 2 || !ReferenceEquals(raiser.Operands[2], factoryResult))
-            || cleanupStorage == null
-            || !(ReferenceEquals(cleanupStorage, messageStorage)
-                || knownOriginalAwakeStorage || knownStartupStorage)
+            || (terminalThrowWithoutCleanup
+                ? !knownStartupMessageStorage
+                : cleanupStorage == null
+                    || !(ReferenceEquals(cleanupStorage, messageStorage)
+                        || knownOriginalAwakeStorage || knownStartupStorage))
             || (isOriginalAwakeShaderCast || isOriginalStartupGameObjectCast)
                 && !builder.Operands.OfType<TypeAnalysisContext>().Any(factoryTarget =>
                     MetadataResolver.IsSameType(factoryTarget, targetType)))
