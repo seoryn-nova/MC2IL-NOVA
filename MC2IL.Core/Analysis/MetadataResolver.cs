@@ -2851,7 +2851,7 @@ public static class MetadataResolver
         // CLR RunClassConstructor call, executing it on both edges preserves
         // class-init semantics and removes the unverified native class-field read.
         foreach (var call in rewrittenGenericClassInitCalls)
-            if (TryRemoveVerifiedArmV7InitializedFlagGuard(method.ControlFlowGraph!, call))
+            if (TryRemoveVerifiedArmV7InitializedFlagGuard(method.ControlFlowGraph!, call, method))
                 changed = true;
 
         return changed;
@@ -2859,53 +2859,71 @@ public static class MetadataResolver
 
     internal static bool TryRemoveVerifiedArmV7InitializedFlagGuard(
         ISILControlFlowGraph cfg,
-        Instruction classInitCall)
+        Instruction classInitCall,
+        MethodAnalysisContext? method = null)
     {
+        var trace = method != null
+            && (method.FullName.Contains("GCommon.UIBaseController::CreateView", StringComparison.Ordinal)
+                || method.FullName.Contains("COW.GameStartup::StartGame", StringComparison.Ordinal)
+                || method.FullName.Contains("COW.GameStartup::StartLauncher", StringComparison.Ordinal)
+                || method.FullName.Contains("COW.GameStartup::LaunchGame", StringComparison.Ordinal)
+                || method.FullName.Contains("COW.COWGameEntry::Awake", StringComparison.Ordinal));
+
+        bool Reject(string reason)
+        {
+            if (trace)
+                Console.WriteLine($"[ARMV7_HAS_CCTOR_GUARD_REJECT] method={method!.FullName}; reason={reason}; call={classInitCall}");
+            return false;
+        }
+
         if (classInitCall is not
             {
                 OpCode: OpCode.CallVoid,
                 Operands:
                 [
                     RuntimeHelpersRunClassConstructorReference,
-                    TypeAnalysisContext
+                    TypeAnalysisContext representedType
                 ]
             })
-            return false;
+            return Reject($"call-not-lowered-to-managed-runtime-helper; opcode={classInitCall.OpCode}; operands={string.Join(" | ", classInitCall.Operands)}");
+
+        if (representedType is RuntimeClassTypeAnalysisContext runtimeClass && runtimeClass.IsVirtualDispatchOnly)
+            return Reject("represented-type-is-virtual-dispatch-upper-bound");
 
         var slow = cfg.Blocks.FirstOrDefault(block => block.Instructions.Contains(classInitCall));
-        if (slow == null
-            || slow.Predecessors is not [var guard]
-            || slow.Successors is not [var continuation]
-            || slow.Instructions.Any(instruction =>
-                instruction != classInitCall && instruction.OpCode != OpCode.Nop))
-            return false;
+        if (slow == null)
+            return Reject("slow-block-not-found");
+        if (slow.Predecessors is not [var guard])
+            return Reject($"slow-block-predecessors={slow.Predecessors.Count}");
+        if (slow.Successors is not [var continuation])
+            return Reject($"slow-block-successors={slow.Successors.Count}");
+        var extraSlowInstructions = slow.Instructions
+            .Where(instruction => instruction != classInitCall && instruction.OpCode != OpCode.Nop)
+            .ToArray();
+        if (extraSlowInstructions.Length != 0)
+            return Reject($"slow-block-has-extra-operations={string.Join(" | ", extraSlowInstructions.Select(x => x.ToString()))}");
 
         if (guard.Successors.Count != 2
             || !guard.Successors.Contains(slow)
-            || !guard.Successors.Contains(continuation)
-            || guard.Instructions.LastOrDefault() is not
+            || !guard.Successors.Contains(continuation))
+            return Reject($"guard-successors={guard.Successors.Count}; slow={guard.Successors.Contains(slow)}; continuation={guard.Successors.Contains(continuation)}");
+        if (guard.Instructions.LastOrDefault() is not
                 {
                     OpCode: OpCode.ConditionalJump,
                     Operands: [Block branchTarget, LocalVariable predicate]
-                }
-            || !ReferenceEquals(branchTarget, continuation))
-            return false;
+                })
+            return Reject("guard-does-not-end-in-conditional-branch");
+        if (!ReferenceEquals(branchTarget, continuation))
+            return Reject($"branch-target-is-not-slow-continuation; target={branchTarget.ID}; continuation={continuation.ID}");
 
         var definitions = new Dictionary<LocalVariable, Instruction>();
         foreach (var instruction in cfg.Instructions)
             if (instruction.Destination is LocalVariable destination)
                 definitions[destination] = instruction;
 
-        // Only accept the exact Unity 2018 ARMv7 pattern:
-        //   ldrb rX, [same runtime class + 0xBE]
-        //   and  rY, rX, #1
-        //   cmp  rY, #0
-        //   not/conditional lowering whose taken edge means bit 0 is set.
-        // The branch target is the fast continuation; the fall-through block
-        // contains the one verified RunClassConstructor call.
         var predicateLocal = ResolveLocalCopy(predicate, definitions);
         if (!definitions.TryGetValue(predicateLocal, out var predicateDefinition))
-            return false;
+            return Reject($"predicate-definition-not-found; predicate={predicate}; resolved={predicateLocal}");
 
         var inverted = false;
         if (predicateDefinition is
@@ -2917,7 +2935,7 @@ public static class MetadataResolver
             inverted = true;
             var notSourceLocal = ResolveLocalCopy(notSource, definitions);
             if (!definitions.TryGetValue(notSourceLocal, out predicateDefinition))
-                return false;
+                return Reject($"inverted-predicate-source-not-found; source={notSource}");
         }
 
         if (predicateDefinition is not
@@ -2925,19 +2943,20 @@ public static class MetadataResolver
                     OpCode: OpCode.CheckEqual or OpCode.CheckNotEqual,
                     Operands: [_, LocalVariable masked, Immediate { Value: 0 }]
                 } comparison)
-            return false;
+            return Reject($"predicate-is-not-equality-against-zero; definition={predicateDefinition}");
 
         var takenMeansBitSet = comparison.OpCode == OpCode.CheckNotEqual;
         if (inverted)
             takenMeansBitSet = !takenMeansBitSet;
-        if (!takenMeansBitSet
-            || !definitions.TryGetValue((LocalVariable)comparison.Operands[1], out var and)
+        if (!takenMeansBitSet)
+            return Reject($"branch-taken-does-not-mean-has-cctor-bit-set; comparison={comparison.OpCode}; inverted={inverted}");
+        if (!definitions.TryGetValue(ResolveLocalCopy(masked, definitions), out var and)
             || and is not
                 {
                     OpCode: OpCode.And,
                     Operands: [_, LocalVariable flag, Immediate { Value: 1 }]
                 })
-            return false;
+            return Reject($"predicate-mask-is-not-bit-zero; masked={masked}");
 
         var flagLocal = ResolveLocalCopy(flag, definitions);
         if (!definitions.TryGetValue(flagLocal, out var flagLoad)
@@ -2957,17 +2976,20 @@ public static class MetadataResolver
                         }
                     ]
                 })
-            return false;
+            return Reject($"flag-load-is-not-one-byte-Il2CppClass-plus-0xBE; definition={flagLoad}");
 
-        // Turn the conditional fast/slow split into an unconditional slow edge.
-        // The call is the sole non-Nop instruction in that block; after lowering,
-        // it is exactly RuntimeHelpers.RunClassConstructor(Type).
+        // The native has_cctor flag controls only whether the class initializer
+        // should be invoked. A managed RunClassConstructor call is idempotent, so
+        // once the exact type and 0xBE bit test are proven, route both states through
+        // the managed call and eliminate the native Il2CppClass field read.
         var branch = guard.Instructions[^1];
         branch.OpCode = OpCode.Jump;
         branch.SetOperands(slow);
         guard.CalculateBlockType();
         cfg.RemoveEdge(guard, continuation);
         cfg.RemoveUnreachableBlocks();
+        if (trace)
+            Console.WriteLine($"[ARMV7_HAS_CCTOR_GUARD_REMOVED] method={method!.FullName}; type={representedType.FullName}; call={classInitCall}");
         return true;
 
         static LocalVariable ResolveLocalCopy(
@@ -2981,7 +3003,6 @@ public static class MetadataResolver
                 local = source;
             return local;
         }
-
     }
 
     internal static bool TryElideArmV7ClassInitCallBeforeStaticField(
