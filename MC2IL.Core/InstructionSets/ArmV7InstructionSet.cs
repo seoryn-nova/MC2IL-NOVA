@@ -755,6 +755,8 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
                 case ArmInstructionId.ARM_INS_MVN:
                 case ArmInstructionId.ARM_INS_VMOV:
                 case ArmInstructionId.ARM_INS_ADR:
+                    if (id == ArmInstructionId.ARM_INS_VMOV && LiftVmovCoreRegisterPair(instruction))
+                        return;
                     if (ops.Length == 2 && Dest() is { } dst && Read(1) is { } src)
                     {
                         if (dst.Name == "pc")
@@ -1653,6 +1655,50 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
             return true;
         }
 
+        private bool LiftVmovCoreRegisterPair(ArmInstruction instruction)
+        {
+            var operands = instruction.Details.Operands;
+            if (operands.Length != 3
+                || operands.Any(operand => operand.Type != ArmOperandType.Register))
+                return false;
+
+            var firstName = operands[0].Register.Name;
+            var secondName = operands[1].Register.Name;
+            var thirdName = operands[2].Register.Name;
+            var uint64Type = method.AppContext.SystemTypes.SystemUInt64Type;
+
+            // VMOV Dd, Rt, Rt2 transfers the exact 64 register bits from an
+            // even/odd ARM core-register pair into one VFP D register.
+            if (firstName.StartsWith("d", StringComparison.Ordinal)
+                && IsAdjacentCoreRegisterPair(secondName, thirdName))
+            {
+                Add(OpCode.PackInt64, Reg(firstName), uint64Type,
+                    Reg(secondName), Reg(thirdName)).OperandWidth = 64;
+                return true;
+            }
+
+            // Reverse transfer: VMOV Rt, Rt2, Dd extracts the low and high
+            // words without converting the 64-bit payload numerically.
+            if (thirdName.StartsWith("d", StringComparison.Ordinal)
+                && IsAdjacentCoreRegisterPair(firstName, secondName))
+            {
+                Add(OpCode.UnpackParameterWord, Reg(firstName), Reg(thirdName), new Immediate(0)).OperandWidth = 32;
+                Add(OpCode.UnpackParameterWord, Reg(secondName), Reg(thirdName), new Immediate(4)).OperandWidth = 32;
+                return true;
+            }
+
+            return false;
+        }
+
+        private static bool IsAdjacentCoreRegisterPair(string low, string high)
+        {
+            var lowIndex = GetArmRegisterIndex(low);
+            var highIndex = GetArmRegisterIndex(high);
+            return lowIndex is >= 0 and <= 10
+                && lowIndex.Value % 2 == 0
+                && highIndex == lowIndex + 1;
+        }
+
         private bool LiftDoublewordTransfer(ArmInstruction instruction)
         {
             var operands = instruction.Details.Operands;
@@ -1673,7 +1719,7 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
             var memory = operands[2].Memory;
             var baseName = memory.Base?.Name;
             var indexName = memory.Index?.Name;
-            if (baseName is null or "" or "invalid" or "pc"
+            if (baseName is null or "" or "invalid"
                 || indexName is not (null or "" or "invalid"))
                 return false;
             // Capstone reports a neutral scale of 1 on some literal ARMv7
@@ -1681,6 +1727,12 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
             // index, the scale field has no address-generation effect.
 
             var writeBack = instruction.Details.WriteBack;
+            var pcRelative = baseName == "pc";
+            // A32/Thumb LDRD literal forms read two adjacent words from the
+            // architectural PC-relative address. PC writes and register-indexed
+            // forms are not literal loads and remain outside this transform.
+            if (pcRelative && (!load || writeBack))
+                return false;
             var postIndexed = writeBack && operands.Length > 3;
             var postIndexedRegister = postIndexed
                 && operands.Length == 4
@@ -1729,7 +1781,17 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
 
             Register? baseRegister = null;
             IOperand baseAddress;
-            if (baseName == "sp")
+            if (pcRelative)
+            {
+                // ARM state reads PC as instruction+8; Thumb state reads Align(instruction+4, 4).
+                // Converting the literal to a constant address lets metadata/constant resolution
+                // handle the two 32-bit words without fabricating a live PC register.
+                var pc = _thumb
+                    ? (instruction.Address + 4UL) & ~3UL
+                    : instruction.Address + 8UL;
+                baseAddress = new MemoryOperand(addend: checked((long)pc + accessOffset));
+            }
+            else if (baseName == "sp")
             {
                 if (writeBack && !postIndexed)
                 {
