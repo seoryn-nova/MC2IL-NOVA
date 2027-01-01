@@ -1806,13 +1806,13 @@ public static class LocalVariables
                 var equalityHolds = definition.OpCode == OpCode.CheckEqual
                     ? conditionValue
                     : !conditionValue;
-                if (!equalityHolds)
-                    return false;
 
                 if (definition.Operands[2] is Immediate { Value: 0 })
-                    return IsIdentityOfValue(definition.Operands[1], soughtValue, definitions, []);
+                    return equalityHolds
+                        && IsIdentityOfValue(definition.Operands[1], soughtValue, definitions, []);
                 if (definition.Operands[1] is Immediate { Value: 0 })
-                    return IsIdentityOfValue(definition.Operands[2], soughtValue, definitions, []);
+                    return equalityHolds
+                        && IsIdentityOfValue(definition.Operands[2], soughtValue, definitions, []);
 
                 // A canonical Boolean is exactly 0 or 1. Therefore a proven
                 // not-equal-to-one edge also proves the Boolean is zero:
