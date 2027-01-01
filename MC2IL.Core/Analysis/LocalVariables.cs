@@ -1255,9 +1255,12 @@ public static class LocalVariables
             return SetTypeIfUnknown(destination, types.SystemBooleanType);
         }
 
+        static bool IsBooleanType(TypeAnalysisContext? type) =>
+            type?.FullName == "System.Boolean";
+
         if (instruction.OpCode == OpCode.Not)
             return instruction.Operands[1] is LocalVariable { Type: { } sourceType }
-                && sourceType == types.SystemBooleanType
+                && IsBooleanType(sourceType)
                 && SetBooleanType();
 
         if (instruction.OpCode is not (OpCode.And or OpCode.Or or OpCode.Xor)
@@ -1265,9 +1268,9 @@ public static class LocalVariables
             return false;
 
         var leftIsBoolean = instruction.Operands[1] is LocalVariable { Type: { } leftType }
-            && leftType == types.SystemBooleanType;
+            && IsBooleanType(leftType);
         var rightIsBoolean = instruction.Operands[2] is LocalVariable { Type: { } rightType }
-            && rightType == types.SystemBooleanType;
+            && IsBooleanType(rightType);
         if (!leftIsBoolean && !rightIsBoolean)
             return false;
 
