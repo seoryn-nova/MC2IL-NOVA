@@ -59,3 +59,42 @@ public class NullThrowHelperRecoveryTests
 
     private static LocalVariable Local(string name) => new(name, new Register(null, name));
 }
+
+
+    [Test]
+    public void DefersInvalidCastRaiserForExactGameStartupTypedCreateUiBody()
+    {
+        Assert.That(
+            ThrowHelperRecovery.ShouldDeferFreeFire1622CastRaiser(
+                metadataVersion: 24.1f,
+                isArmV7: true,
+                methodPointer: 0x010E9904UL,
+                target: 0x0078F670UL),
+            Is.True);
+    }
+
+    [Test]
+    public void DoesNotDeferOtherGameStartupHelpersOrOtherExceptionTargets()
+    {
+        Assert.That(
+            ThrowHelperRecovery.ShouldDeferFreeFire1622CastRaiser(
+                metadataVersion: 24.1f,
+                isArmV7: true,
+                methodPointer: 0x010E9904UL,
+                target: 0x0078F71CUL),
+            Is.False);
+        Assert.That(
+            ThrowHelperRecovery.ShouldDeferFreeFire1622CastRaiser(
+                metadataVersion: 24.1f,
+                isArmV7: false,
+                methodPointer: 0x010E9904UL,
+                target: 0x0078F670UL),
+            Is.False);
+        Assert.That(
+            ThrowHelperRecovery.ShouldDeferFreeFire1622CastRaiser(
+                metadataVersion: 24.1f,
+                isArmV7: true,
+                methodPointer: 0x010E9908UL,
+                target: 0x0078F670UL),
+            Is.False);
+    }
