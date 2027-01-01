@@ -469,6 +469,12 @@ internal static class ClassHierarchyTestRecovery
 
         var hierarchyLoads = membershipInstructions.Where(instruction =>
             ReferenceEquals(LoadBase(instruction, hierarchyOffset, pointerSize), objectClass)).ToArray();
+        if (hierarchyLoads is not [var hierarchyLoad]
+            || hierarchyLoad.Destination is not LocalVariable hierarchy)
+            return;
+
+        Instruction ancestorLoad;
+        LocalVariable ancestor;
         var scaleLoads = membershipInstructions.Where(instruction =>
             instruction is
             {
@@ -477,32 +483,71 @@ internal static class ClassHierarchyTestRecovery
                 Operands: [LocalVariable scaled, LocalVariable depth, Immediate { Value: 2 }]
             }
             && ReferenceEquals(depth, targetDepth)).ToArray();
-        if (hierarchyLoads is not [var hierarchyLoad]
-            || hierarchyLoad.Destination is not LocalVariable hierarchy
-            || scaleLoads is not [var scaleLoad]
-            || scaleLoad.Destination is not LocalVariable scaled)
-            return;
+        if (scaleLoads is [var scaleLoad]
+            && scaleLoad.Destination is LocalVariable scaled)
+        {
+            var addressAdds = membershipInstructions.Where(instruction =>
+                instruction is
+                {
+                    OpCode: OpCode.Add,
+                    OperandWidth: null or 32,
+                    Operands: [LocalVariable, LocalVariable, LocalVariable]
+                }
+                && (ReferenceEquals(instruction.Operands[1], hierarchy)
+                    && ReferenceEquals(instruction.Operands[2], scaled)
+                    || ReferenceEquals(instruction.Operands[2], hierarchy)
+                    && ReferenceEquals(instruction.Operands[1], scaled))).ToArray();
+            if (addressAdds is not [var addressAdd]
+                || addressAdd.Destination is not LocalVariable ancestorAddress)
+                return;
 
-        var addressAdds = membershipInstructions.Where(instruction =>
-            instruction is
-            {
-                OpCode: OpCode.Add,
-                OperandWidth: null or 32,
-                Operands: [LocalVariable, LocalVariable, LocalVariable]
-            }
-            && (ReferenceEquals(instruction.Operands[1], hierarchy)
-                && ReferenceEquals(instruction.Operands[2], scaled)
-                || ReferenceEquals(instruction.Operands[2], hierarchy)
-                && ReferenceEquals(instruction.Operands[1], scaled))).ToArray();
-        if (addressAdds is not [var addressAdd]
-            || addressAdd.Destination is not LocalVariable ancestorAddress)
-            return;
+            var ancestorLoads = membershipInstructions.Where(instruction =>
+                ReferenceEquals(LoadBase(instruction, -pointerSize, pointerSize), ancestorAddress)).ToArray();
+            if (ancestorLoads is not [var foundAncestorLoad]
+                || foundAncestorLoad.Destination is not LocalVariable foundAncestor)
+                return;
+            ancestorLoad = foundAncestorLoad;
+            ancestor = foundAncestor;
+        }
+        else
+        {
+            // Some Unity 2018.4 generic hierarchy checks encode
+            // typeHierarchy[targetDepth - 1] directly as an indexed
+            // pointer-width load instead of ShiftLeft + Add + LoadBase.
+            var offsetLoads = membershipInstructions.Where(instruction =>
+                instruction is
+                {
+                    OpCode: OpCode.Subtract,
+                    OperandWidth: null or 32,
+                    Operands: [LocalVariable offset, LocalVariable depth, Immediate { Value: 1 }]
+                }
+                && ReferenceEquals(depth, targetDepth)).ToArray();
+            if (offsetLoads is not [var offsetLoad]
+                || offsetLoad.Destination is not LocalVariable offset)
+                return;
 
-        var ancestorLoads = membershipInstructions.Where(instruction =>
-            ReferenceEquals(LoadBase(instruction, -pointerSize, pointerSize), ancestorAddress)).ToArray();
-        if (ancestorLoads is not [var ancestorLoad]
-            || ancestorLoad.Destination is not LocalVariable ancestor)
-            return;
+            var indexedAncestorLoads = membershipInstructions.Where(instruction =>
+                instruction is
+                {
+                    OpCode: OpCode.Move,
+                    MemoryAccessSize: pointerSize,
+                    Operands: [LocalVariable,
+                        MemoryOperand
+                        {
+                            Base: LocalVariable basePointer,
+                            Index: LocalVariable index,
+                            Scale: pointerSize,
+                            Addend: 0
+                        }]
+                }
+                && ReferenceEquals(basePointer, hierarchy)
+                && ReferenceEquals(index, offset)).ToArray();
+            if (indexedAncestorLoads is not [var foundAncestorLoad]
+                || foundAncestorLoad.Destination is not LocalVariable foundAncestor)
+                return;
+            ancestorLoad = foundAncestorLoad;
+            ancestor = foundAncestor;
+        }
 
         var classComparisons = membershipInstructions.Where(instruction =>
             instruction is
