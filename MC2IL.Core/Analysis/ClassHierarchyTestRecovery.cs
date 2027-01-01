@@ -1097,147 +1097,40 @@ internal static class ClassHierarchyTestRecovery
         var startupThis = method.ParameterLocals.SingleOrDefault(local =>
             local.IsThis && local.Type?.FullName == "COW.GameStartup");
 
-        bool AnalyzeOnce(MethodAnalysisContext target)
-        {
-            if (target.ControlFlowGraph == null)
-            {
-                target.EnsureRawBytes();
-                if (target.RawBytes.Length == 0)
-                    return false;
-                target.Analyze();
-            }
-            return target.ControlFlowGraph != null;
-        }
-
-        static HashSet<LocalVariable> GetCopyAliases(MethodAnalysisContext target, LocalVariable root)
-        {
-            var aliases = new HashSet<LocalVariable> { root };
-            var changed = true;
-            while (changed)
-            {
-                changed = false;
-                foreach (var instruction in target.ControlFlowGraph!.Instructions)
-                {
-                    if (instruction is { OpCode: OpCode.Move, Operands: [LocalVariable destination, LocalVariable source] }
-                        && aliases.Contains(source) && aliases.Add(destination))
-                        changed = true;
-                }
-            }
-            return aliases;
-        }
-
-        bool HasNoReceiverUses(MethodAnalysisContext target)
-        {
-            if (target.IsStatic || !AnalyzeOnce(target))
-                return false;
-            var receiver = target.ParameterLocals.SingleOrDefault(local => local.IsThis);
-            if (receiver == null)
-                return !target.ControlFlowGraph!.Instructions.Any(instruction =>
-                    instruction.Operands.Any(operand => operand is LocalVariable local && local.IsThis));
-
-            var aliases = GetCopyAliases(target, receiver);
-            return !target.ControlFlowGraph!.Instructions.Any(instruction =>
-                DeadCodeEliminator.UsedLocals(instruction).Any(aliases.Contains));
-        }
-
-        bool ProvenReceiverFreeCallChain(MethodAnalysisContext target)
+        bool ProvenReceiverFreeNativeBody(MethodAnalysisContext target)
         {
             if ((target.UnderlyingPointer & ~1UL) != targetPointer
                 || target.Name != "CheckAndAdjustLanguage"
                 || target.DeclaringType?.FullName != "COW.GameStartup"
                 || target.IsStatic
-                || !AnalyzeOnce(target))
+                || target.AppContext.InstructionSet is not ArmV7InstructionSet armV7)
                 return false;
 
-            var receiver = target.ParameterLocals.SingleOrDefault(local =>
-                local.IsThis && local.Type?.FullName == "COW.GameStartup");
-            if (receiver == null)
-                return false;
-            var aliases = GetCopyAliases(target, receiver);
-            var localGetter = target.DeclaringType.Methods.SingleOrDefault(candidate =>
-                candidate.Name == "get_LocalLanguageCheckFlag" && !candidate.IsStatic);
-            var remoteGetter = target.DeclaringType.Methods.SingleOrDefault(candidate =>
-                candidate.Name == "get_RemoteLanguageCheckFlag" && !candidate.IsStatic);
-            if (localGetter == null || remoteGetter == null
-                || !HasNoReceiverUses(localGetter)
-                || !HasNoReceiverUses(remoteGetter))
+            // The exact native callee is authoritative here: its incoming R0 is
+            // overwritten on every reachable path before any read or call. This
+            // is stronger and simpler than requiring the bogus receiver to flow
+            // through compiler-generated local aliases in the managed CFG.
+            target.EnsureRawBytes();
+            if (target.RawBytes.Length == 0)
                 return false;
 
-            var localCalls = 0;
-            var remoteCalls = 0;
-            foreach (var instruction in target.ControlFlowGraph!.Instructions)
+            try
             {
-                var receiverUses = DeadCodeEliminator.UsedLocals(instruction)
-                    .Where(aliases.Contains).Distinct().ToArray();
-                if (receiverUses.Length == 0)
-                    continue;
-
-                if (instruction.OpCode is not (OpCode.Call or OpCode.CallVoid))
-                    return false;
-                var receiverIndex = instruction.OpCode == OpCode.CallVoid ? 1 : 2;
-                if (instruction.Operands.Count <= receiverIndex
-                    || instruction.Operands[receiverIndex] is not LocalVariable actualReceiver
-                    || !aliases.Contains(actualReceiver)
-                    || receiverUses.Length != 1)
-                    return false;
-
-                if (instruction.Operands[0] is not MethodAnalysisContext called
-                    || called.DeclaringType?.FullName != "COW.GameStartup"
-                    || called.IsStatic)
-                    return false;
-
-                if (called.Name == "get_LocalLanguageCheckFlag"
-                    && (called.UnderlyingPointer & ~1UL) == (localGetter.UnderlyingPointer & ~1UL))
-                    localCalls++;
-                else if (called.Name == "get_RemoteLanguageCheckFlag"
-                    && (called.UnderlyingPointer & ~1UL) == (remoteGetter.UnderlyingPointer & ~1UL))
-                    remoteCalls++;
-                else
-                    return false;
+                var nativeGraph = new ISILControlFlowGraph(armV7.GetIsilFromMethod(target));
+                var receiverIsUnused = UnusedReceiverRecovery.IgnoresArmV7Receiver(nativeGraph);
+                Console.WriteLine(
+                    $"[FFNOVA_STARTUP_LANGUAGE_CALLEE_PROOF] method=0x{targetPointer:X8}; " +
+                    $"blocks={nativeGraph.Blocks.Count}; entrySuccessors={nativeGraph.EntryBlock.Successors.Count}; " +
+                    $"incomingR0Unused={receiverIsUnused}");
+                return receiverIsUnused;
             }
-
-            // The original native code feeds a byte loaded from a static address
-            // as the local getter's instance receiver. The getter body is receiver-free;
-            // the CheckAndAdjustLanguage this value is separately forwarded to the
-            // remote getter, whose body is also receiver-free.
-            // The method has one local-flag getter call and one remote-flag
-            // getter call. Both are instance methods in metadata, but their bodies
-            // are receiver-free; the native caller does not load a managed this
-            // value before either BL. Keep the exact one-call-per-getter topology.
-            if (localCalls != 1 || remoteCalls != 1)
-                return false;
-
-            var localGetterCalls = target.ControlFlowGraph.Instructions.Where(instruction =>
-                instruction.OpCode == OpCode.Call
-                && instruction.Operands.Count >= 3
-                && (instruction.Operands[0] switch
-                {
-                    MethodAnalysisContext called =>
-                        called.Name == "get_LocalLanguageCheckFlag"
-                        && called.DeclaringType?.FullName == "COW.GameStartup"
-                        && (called.UnderlyingPointer & ~1UL) == (localGetter.UnderlyingPointer & ~1UL),
-                    Immediate immediate =>
-                        (immediate.UnsignedValue & ~1UL) == (localGetter.UnderlyingPointer & ~1UL),
-                    _ => false
-                })).ToArray();
-            if (localGetterCalls is not [var localGetterCall])
-                return false;
-
-            // Repair the one receiver that was lifted from the opaque byte read.
-            // The metadata target is exact and the getter's method body proved that
-            // the receiver is not observed; this removes the spurious native pointer.
-            var previousLocalGetterReceiver = localGetterCall.Operands[2];
-            if (!ReferenceEquals(previousLocalGetterReceiver, receiver))
+            catch (Exception exception)
             {
-                localGetterCall.SetOperand(2, receiver);
-                DeadCodeEliminator.Run(target);
-                Console.Error.WriteLine(
-                    $"[FFNOVA_LANGUAGE_GETTER_RECEIVER_REWRITE] method=0x{targetPointer:X8}; " +
-                    $"getter=0x{localGetter.UnderlyingPointer:X8}; oldReceiver={previousLocalGetterReceiver}; " +
-                    $"newReceiver={receiver}; proof=unique getter target + receiver-free getter body");
+                Console.WriteLine(
+                    $"[FFNOVA_STARTUP_LANGUAGE_CALLEE_PROOF_REJECT] method=0x{targetPointer:X8}; " +
+                    $"reason={exception.GetType().Name}");
+                return false;
             }
-
-            return true;
         }
 
         if (candidates is not [var call]
@@ -1245,14 +1138,14 @@ internal static class ClassHierarchyTestRecovery
             || !exactNativeCallSite
             || call.Operands[1] is not LocalVariable previousReceiver
             || call.Operands[0] is not MethodAnalysisContext checkAndAdjust
-                || !ProvenReceiverFreeCallChain(checkAndAdjust))
+                || !ProvenReceiverFreeNativeBody(checkAndAdjust))
         {
             Console.WriteLine(
                 $"[FFNOVA_STARTUP_LANGUAGE_RECEIVER_REJECT] method=0x{startGamePointer:X8}; " +
                 $"calls={candidates.Length}; nativeCallSite={exactNativeCallSite}; " +
                 $"this={(startupThis?.ToString() ?? "<missing>")}; " +
                 $"receiver={(candidates.FirstOrDefault()?.Operands.ElementAtOrDefault(1)?.ToString() ?? "<none>")}; " +
-                "receiver-free call-chain proof failed");
+                "exact native callee receiver-free proof failed");
             return 0;
         }
 
