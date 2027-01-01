@@ -172,4 +172,58 @@ public class ArmV7ClassInitThunkRecoveryTests
     }
 
 
+    [Test]
+    public void RemovesVerifiedHasCctorGuardForAlreadyLoweredRuntimeHelpersCall()
+    {
+        var representedType = _context.SystemTypes.SystemStringType;
+        var runtimeClass = new RuntimeClassTypeAnalysisContext(representedType, _assembly);
+        var klass = new LocalVariable("klass", new Register(null, "r5"), runtimeClass);
+        var flag = new LocalVariable("flag", new Register(null, "r0"));
+        var masked = new LocalVariable("masked", new Register(null, "r1"));
+        var compare = new LocalVariable("compare", new Register(null, "r2"));
+        var predicate = new LocalVariable("predicate", new Register(null, "r3"));
+
+        var entry = new Block { ID = 0, BlockType = BlockType.Entry };
+        var guard = new Block { ID = 2 };
+        var slow = new Block { ID = 3 };
+        var continuation = new Block { ID = 4 };
+        var exit = new Block { ID = 1, BlockType = BlockType.Exit };
+
+        var flagLoad = new Instruction(1, OpCode.Move, flag,
+            new MemoryOperand(klass, null, 0xBE)) { MemoryAccessSize = 1 };
+        var and = new Instruction(2, OpCode.And, masked, flag, new Immediate(1));
+        var equalZero = new Instruction(3, OpCode.CheckEqual, compare, masked, new Immediate(0));
+        var invert = new Instruction(4, OpCode.Not, predicate, compare);
+        var branch = new Instruction(5, OpCode.ConditionalJump, continuation, predicate);
+        guard.Instructions.AddRange([flagLoad, and, equalZero, invert, branch]);
+
+        var classInitCall = new Instruction(6, OpCode.CallVoid,
+            RuntimeHelpersRunClassConstructorReference.Instance, representedType);
+        slow.Instructions.Add(classInitCall);
+        continuation.Instructions.Add(new Instruction(7, OpCode.Return));
+
+        entry.Successors.Add(guard);
+        guard.Predecessors.Add(entry);
+        guard.Successors.AddRange([slow, continuation]);
+        slow.Predecessors.Add(guard);
+        slow.Successors.Add(continuation);
+        continuation.Predecessors.AddRange([guard, slow]);
+        continuation.Successors.Add(exit);
+        exit.Predecessors.Add(continuation);
+
+        var graph = new ISILControlFlowGraph([new Instruction(0, OpCode.Return)]);
+        graph.EntryBlock = entry;
+        graph.ExitBlock = exit;
+        graph.Blocks = [entry, guard, slow, continuation, exit];
+
+        Assert.That(MetadataResolver.TryRemoveVerifiedArmV7InitializedFlagGuard(
+            graph, classInitCall), Is.True,
+            "A previously lowered, fingerprint-verified class-init call must still be eligible for its exact +0xBE has_cctor guard removal.");
+        Assert.That(branch.OpCode, Is.EqualTo(OpCode.Jump));
+        Assert.That(branch.Operands, Is.EqualTo(new IOperand[] { slow }));
+        Assert.That(guard.Successors, Is.EqualTo(new[] { slow }));
+        Assert.That(continuation.Predecessors, Is.EqualTo(new[] { slow }));
+    }
+
+
 }
