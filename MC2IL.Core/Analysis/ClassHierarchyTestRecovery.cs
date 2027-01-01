@@ -1214,14 +1214,18 @@ internal static class ClassHierarchyTestRecovery
         // The first isinst is the separate UnityEngine.Object -> T resource cast;
         // the second must receive the already-typed T value itself.
         var candidates = graph.Instructions.Where(instruction =>
-            instruction is
-            {
-                OpCode: OpCode.IsInstance,
-                Operands: [LocalVariable result, LocalVariable receiver, TypeAnalysisContext targetType]
-            }
-            && receiver.Type != null
-            && IsSameType(receiver.Type, genericParameter)
-            && IsSameType(targetType, genericParameter)).ToArray();
+        {
+            if (instruction is not
+                {
+                    OpCode: OpCode.IsInstance,
+                    Operands: [LocalVariable, LocalVariable receiver, TypeAnalysisContext targetType]
+                })
+                return false;
+
+            return receiver.Type != null
+                && MetadataResolver.IsSameType(receiver.Type, genericParameter)
+                && MetadataResolver.IsSameType(targetType, genericParameter);
+        }).ToArray();
 
         if (candidates is not [var cast]
             || cast.Operands is not
