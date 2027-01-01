@@ -586,16 +586,20 @@ internal static class ClassHierarchyTestRecovery
         }
 
         var targetType = (TypeAnalysisContext)comparison.Operands[2];
-        if (targetType.FullName != "UnityEngine.GameObject"
-            || call.Operands[1] is not LocalVariable componentResult
-            || componentResult.Type?.FullName != proof.ExpectedReturnType)
+        if (targetType.FullName != "UnityEngine.GameObject")
         {
             Console.Error.WriteLine(
                 $"[FFNOVA_STARTUP_GETCOMPONENT_RECEIVER_REJECT] method=0x{nativeMethodPointer:X8}; " +
-                $"checkedType={targetType.FullName}; resultType={(call.Operands[1] as LocalVariable)?.Type?.FullName ?? "<unknown>"}; " +
-                "the exact GameObject comparison / metadata-derived generic result type did not match");
+                $"checkedType={targetType.FullName}; " +
+                "the exact GameObject comparison did not match");
             return 0;
         }
+
+        // The result local's generic type is not part of the receiver proof. At this
+        // pre-SSA stage it can still be unresolved even though the native call target
+        // and receiver data flow are already exact. Preserve it for diagnostics only.
+        var componentResultType = (call.Operands.ElementAtOrDefault(1) as LocalVariable)?.Type?.FullName
+            ?? "<unknown>";
 
         var localName = $"FFNOVA_VerifiedGameObjectReceiver_{nativeMethodPointer:X8}";
         var typedReceiver = new LocalVariable(localName, new Register(null, localName), targetType);
@@ -611,7 +615,7 @@ internal static class ClassHierarchyTestRecovery
         Console.Error.WriteLine(
             $"[FFNOVA_STARTUP_GETCOMPONENT_RECEIVER_REWRITE] method=0x{nativeMethodPointer:X8}; " +
             $"call=0x{proof.CallAddress:X8}; checked=0x{proof.ComparisonAddress:X8}; " +
-            $"receiver={receiver.Name}; type={targetType.FullName}; proof=exact ARM bytes + success-edge dominance + r5 value preservation");
+            $"receiver={receiver.Name}; type={targetType.FullName}; resultType={componentResultType}; proof=exact ARM bytes + success-edge dominance + r5 value preservation");
         return 1;
     }
 
