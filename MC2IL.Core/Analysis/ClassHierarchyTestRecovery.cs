@@ -371,6 +371,8 @@ internal static class ClassHierarchyTestRecovery
                 { OpCode: OpCode.ConditionalJump, Operands: [Block depthBranchTarget, LocalVariable depthCondition] })
             return;
 
+        var depthBranch = depthInstructions[^1];
+
         bool IsPureRecoveryOperation(Instruction instruction) => instruction.OpCode is
             OpCode.Move or OpCode.Add or OpCode.Subtract or OpCode.ShiftLeft or OpCode.And
             or OpCode.CheckEqual or OpCode.CheckNotEqual or OpCode.CheckLessUnsigned
@@ -629,11 +631,11 @@ internal static class ClassHierarchyTestRecovery
                 new Instruction(-1, OpCode.IsInstance, [matchedType, receiver, targetType]),
                 compareClass,
                 membershipInstructions[^1]
-            ]).ToArray();
+            ]).ToList();
 
         depthBlock.Instructions = keepDepth
             .Concat([new Instruction(-1, OpCode.Jump, [membershipBlock])])
-            .ToArray();
+            .ToList();
         graph.RemoveEdge(depthBlock, depthFailure);
         depthBlock.CalculateBlockType();
 
