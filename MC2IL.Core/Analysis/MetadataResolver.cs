@@ -2905,7 +2905,14 @@ public static class MetadataResolver
                 || method.FullName.Contains("COW.GameStartup::StartGame", StringComparison.Ordinal)
                 || method.FullName.Contains("COW.GameStartup::StartLauncher", StringComparison.Ordinal)
                 || method.FullName.Contains("COW.GameStartup::LaunchGame", StringComparison.Ordinal)
-                || method.FullName.Contains("COW.COWGameEntry::Awake", StringComparison.Ordinal));
+                || method.FullName.Contains("COW.COWGameEntry::Awake", StringComparison.Ordinal)
+                || method.FullName.Contains("COW.COWGameEntry::RefreshConfigData", StringComparison.Ordinal)
+                || method.FullName.Contains("GCommon.ConfigDataManager::GetData", StringComparison.Ordinal)
+                || method.FullName.Contains("GCommon.ConfigDataManager::LoadScriptObject", StringComparison.Ordinal)
+                || method.FullName.Contains("GCommon.ConfigDataManager::LoadCSV", StringComparison.Ordinal)
+                || method.FullName.Contains("GCommon.ConfigDataManager::ReloadCachedConfigs", StringComparison.Ordinal)
+                || method.FullName.Contains("GCommon.ConfigDataManager::LoadCsvText", StringComparison.Ordinal)
+                || method.FullName.Contains("GCommon.ConfigDataManager::ParseCSV", StringComparison.Ordinal));
 
         bool Reject(string reason)
         {
@@ -3204,7 +3211,8 @@ public static class MetadataResolver
         void Trace(string reason, string details)
         {
             if (method?.DeclaringType?.FullName == "GCommon.ConfigDataManager"
-                && method.Name == "ParseCSV")
+                && method.Name is "GetData" or "LoadScriptObject" or "LoadCSV" or "ReloadCachedConfigs"
+                    or "LoadCsvText" or "ParseCSV" or "ParseCSVCapSize")
                 Console.WriteLine(
                     $"[FFNOVA_CLASS_INIT_REWRITE] reason={reason}; represented={representedType?.GetType().Name}:{representedType?.FullName}; {details}");
         }
