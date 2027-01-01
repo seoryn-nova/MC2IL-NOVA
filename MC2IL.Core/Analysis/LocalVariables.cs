@@ -948,14 +948,32 @@ public static class LocalVariables
 
         if (instruction.OperandWidth == 64)
         {
-            TypeAnalysisContext? wideResult = null;
-            if (instruction.OpCode is OpCode.ShiftLeft or OpCode.ShiftRight or OpCode.ShiftRightUnsigned)
-                wideResult = method.AppContext.SystemTypes.SystemInt64Type;
-            else if (instruction is { OpCode: OpCode.Or, Operands: [_, _, Immediate] })
-                wideResult = method.AppContext.SystemTypes.SystemUInt64Type;
+            if (staleReferenceType)
+            {
+                // For an old reference-typed destination, preserve the actual signedness
+                // of the proven 64-bit value operand instead of assuming every wide
+                // shift/OR result is Int64/UInt64.
+                if (instruction.OpCode is OpCode.ShiftLeft or OpCode.ShiftRight or OpCode.ShiftRightUnsigned)
+                {
+                    if (instruction.Operands.Count > 1
+                        && IntegerResultType(instruction.Operands[1], method) is
+                            { FullName: "System.Int64" or "System.UInt64" } shiftedType)
+                        return SetOrRefineType(destination, shiftedType, staleReferenceType);
+                    return false;
+                }
 
-            if (wideResult != null)
-                return SetOrRefineType(destination, wideResult, staleReferenceType);
+                if (instruction is { OpCode: OpCode.Or, Operands: [_, _, Immediate] }
+                    && IntegerResultType(instruction.Operands[1], method) is
+                        { FullName: "System.Int64" or "System.UInt64" } orType)
+                    return SetOrRefineType(destination, orType, staleReferenceType);
+            }
+            else
+            {
+                if (instruction.OpCode is OpCode.ShiftLeft or OpCode.ShiftRight or OpCode.ShiftRightUnsigned)
+                    return SetTypeIfUnknown(destination, method.AppContext.SystemTypes.SystemInt64Type);
+                if (instruction is { OpCode: OpCode.Or, Operands: [_, _, Immediate] })
+                    return SetTypeIfUnknown(destination, method.AppContext.SystemTypes.SystemUInt64Type);
+            }
         }
 
         if (!staleReferenceType)
