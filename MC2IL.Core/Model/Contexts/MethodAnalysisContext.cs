@@ -585,6 +585,14 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         InlinedListAddRecovery.Run(this);
         TraceFfnovaCallTargets("INLINED_LIST_ADD_RECOVERY");
 
+        // The opaque Free Fire 1.62.2 ARMv7 boxing helper can only be rewritten
+        // after metadata handles, value types, and byref stack locals have been
+        // fully recovered. Earlier ResolveCalls runs intentionally leave it raw.
+        var recoveredArmV7BoxCalls = MetadataResolver.ResolveArmV7BoxHelpers(this);
+        if (recoveredArmV7BoxCalls > 0)
+            TraceFfnovaSemantic($"ARMV7_BOX_HELPER_RECOVERY rewritten={recoveredArmV7BoxCalls}");
+        TraceFfnovaCallTargets("ARMV7_BOX_HELPER_RECOVERY");
+
         // Only remove guards once the managed operations that replace their checks are known.
         InlinedFieldGetterRecovery.Run(this);
         InjectedCheckRemover.Run(this);

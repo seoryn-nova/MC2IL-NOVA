@@ -3,6 +3,8 @@ using System.Linq;
 using System.Reflection;
 using Gee.External.Capstone;
 using Gee.External.Capstone.Arm;
+using MC2IL.Core.Analysis;
+using MC2IL.Core.Graphs;
 using MC2IL.Core.InstructionSets;
 using MC2IL.Core.ISIL;
 using MC2IL.Core.Model.Contexts;
@@ -19,6 +21,121 @@ public class ArmV7ClassInitGuardLiftingTests
     {
         MC2ILApi.ResetInternalState();
         _appContext = TestGameLoader.LoadSimple2019Game();
+    }
+
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public void SelectsCorrectClassInitGuardEdgesForBothFlagPolarities(bool trueWhenSet)
+    {
+        var branchTarget = new Block { ID = 10 };
+        var fallThrough = new Block { ID = 11 };
+        var guard = new Block { ID = 9 };
+        guard.Successors.Add(branchTarget);
+        guard.Successors.Add(fallThrough);
+
+        var selected = MetadataInitGuardRemover.TrySelectArmV7ClassInitGuardEdges(
+            guard, branchTarget, trueWhenSet, out var merge, out var finishedCheck);
+
+        Assert.That(selected, Is.True);
+        Assert.That(merge, Is.SameAs(trueWhenSet ? fallThrough : branchTarget));
+        Assert.That(finishedCheck, Is.SameAs(trueWhenSet ? branchTarget : fallThrough));
+        Assert.That(merge, Is.Not.SameAs(finishedCheck));
+    }
+
+    [Test]
+    public void KeepsDirectClassInitMergeLayout()
+    {
+        var guard = new Block { ID = 1 };
+        var finished = new Block { ID = 2 };
+        var slow = new Block { ID = 3 };
+        var merge = new Block { ID = 4 };
+        guard.Successors.Add(finished);
+        guard.Successors.Add(merge);
+        finished.Predecessors.Add(guard);
+        finished.Successors.Add(slow);
+        finished.Successors.Add(merge);
+
+        var selected = MetadataInitGuardRemover.TryResolveArmV7ClassInitConvergence(
+            guard, merge, finished, merge, out var resolvedMerge, out var continuation);
+
+        Assert.That(selected, Is.True);
+        Assert.That(resolvedMerge, Is.SameAs(merge));
+        Assert.That(continuation, Is.Null);
+    }
+
+    [Test]
+    public void AcceptsOnlyNopJumpFastPathTrampolineToFinishedReadyTarget()
+    {
+        var guard = new Block { ID = 1 };
+        var finished = new Block { ID = 2 };
+        var slow = new Block { ID = 3 };
+        var fastPath = new Block { ID = 4 };
+        var merge = new Block { ID = 5 };
+
+        guard.Successors.Add(finished);
+        guard.Successors.Add(fastPath);
+        finished.Predecessors.Add(guard);
+        finished.Successors.Add(slow);
+        finished.Successors.Add(merge);
+        fastPath.Predecessors.Add(guard);
+        fastPath.Successors.Add(merge);
+        fastPath.Instructions.Add(new Instruction(10, OpCode.Nop, []));
+        fastPath.Instructions.Add(new Instruction(11, OpCode.Jump, [merge]));
+
+        var selected = MetadataInitGuardRemover.TryResolveArmV7ClassInitConvergence(
+            guard, fastPath, finished, merge, out var resolvedMerge, out var continuation);
+
+        Assert.That(selected, Is.True);
+        Assert.That(resolvedMerge, Is.SameAs(merge));
+        Assert.That(continuation, Is.SameAs(fastPath));
+    }
+
+    [Test]
+    public void RejectsFastPathTrampolineWithExtraOperationOrAmbiguousPredecessor()
+    {
+        var guard = new Block { ID = 1 };
+        var otherPredecessor = new Block { ID = 6 };
+        var finished = new Block { ID = 2 };
+        var slow = new Block { ID = 3 };
+        var fastPath = new Block { ID = 4 };
+        var merge = new Block { ID = 5 };
+
+        finished.Successors.Add(slow);
+        finished.Successors.Add(merge);
+        fastPath.Predecessors.Add(guard);
+        fastPath.Successors.Add(merge);
+        fastPath.Instructions.Add(new Instruction(10, OpCode.CallVoid, []));
+        fastPath.Instructions.Add(new Instruction(11, OpCode.Jump, [merge]));
+
+        Assert.That(
+            MetadataInitGuardRemover.TryResolveArmV7ClassInitConvergence(
+                guard, fastPath, finished, merge, out _, out _),
+            Is.False);
+
+        fastPath.Instructions.RemoveAt(0);
+        fastPath.Predecessors.Add(otherPredecessor);
+        Assert.That(
+            MetadataInitGuardRemover.TryResolveArmV7ClassInitConvergence(
+                guard, fastPath, finished, merge, out _, out _),
+            Is.False);
+    }
+
+    [Test]
+    public void RejectsClassInitGuardWithAmbiguousBranchTarget()
+    {
+        var branchTarget = new Block { ID = 10 };
+        var other = new Block { ID = 11 };
+        var unrelated = new Block { ID = 12 };
+        var guard = new Block { ID = 9 };
+        guard.Successors.Add(branchTarget);
+        guard.Successors.Add(other);
+        guard.Successors.Add(unrelated);
+
+        var selected = MetadataInitGuardRemover.TrySelectArmV7ClassInitGuardEdges(
+            guard, branchTarget, trueWhenSet: true, out _, out _);
+
+        Assert.That(selected, Is.False);
     }
 
     [Test]

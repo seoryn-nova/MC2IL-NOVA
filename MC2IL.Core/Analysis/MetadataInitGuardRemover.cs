@@ -122,6 +122,7 @@ public static class MetadataInitGuardRemover
                 "GCommon.GameEngine+<LoadGameProcess>c__Iterator3" => method.Name == "MoveNext",
                 "GCommon.GameEngine+<LoadLoadingScene>c__Iterator1" => method.Name == "MoveNext",
                 "GCommon.GameEngine+<LoadPreloadResource>c__Iterator2" => method.Name == "MoveNext",
+                "GCommon.GameEngine+<CleanAssets>c__Iterator0" => method.Name == "MoveNext",
                 _ => false,
             },
             metadataVersion: method.AppContext.MetadataVersion,
@@ -191,38 +192,69 @@ public static class MetadataInitGuardRemover
                 continue;
             }
 
-            var merge = candidateMerge;
             if (!TryGetArmV7HasCctorFlagTest(condition, definitions, hasCctorFlagOffset,
                     allowVerifiedUnity2018HalfwordFlag,
                     out var flagLoad, out var klass, out var trueWhenSet))
             {
+                if (traceTarget)
+                {
+                    var chain = new List<string>();
+                    IOperand current = condition;
+                    var visited = new HashSet<LocalVariable>();
+                    for (var depth = 0; depth < 8 && current is LocalVariable local
+                        && visited.Add(local) && definitions.TryGetValue(local, out var producer); depth++)
+                    {
+                        chain.Add($"{local.Name}:{local.Register} type={local.Type?.GetType().Name}:{local.Type?.FullName} <= {producer}; accessSize={producer.MemoryAccessSize?.ToString() ?? "<null>"}; width={producer.OperandWidth?.ToString() ?? "<null>"}");
+                        if (producer.Operands.Count < 2 || producer.Operands[1] is not LocalVariable next)
+                            break;
+                        current = next;
+                    }
+                    Console.WriteLine(
+                        $"[ARMV7_CCTOR_REJECT] guard={guard.ID}; condition={condition}; "
+                        + $"chain={string.Join(" || ", chain)}");
+                }
                 TraceSkip("has-cctor-test-not-recognized");
                 continue;
             }
-            if (trueWhenSet)
+
+            // The native conditional branch is taken when the tested condition is true.
+            // If has_cctor is set, native code enters the cctor_finished check; when it is
+            // clear, it skips directly to the merge. Both polarities occur in the original
+            // ARMv7 corpus (TST/BEQ and its lifted inverted-boolean form).
+            if (!TrySelectArmV7ClassInitGuardEdges(guard, candidateMerge, trueWhenSet,
+                    out var merge, out var finishedCheck))
             {
-                TraceSkip($"has-cctor-polarity trueWhenSet={trueWhenSet}; width={flagLoad.MemoryAccessSize}");
+                TraceSkip($"has-cctor-guard-edge-selection-failed trueWhenSet={trueWhenSet}");
                 continue;
             }
-
-            var finishedCheck = guard.Successors.First(successor => successor != merge);
             if (finishedCheck.Predecessors is not [var predecessor] || predecessor != guard)
             {
                 TraceSkip($"finished-check-predecessor count={finishedCheck.Predecessors.Count}");
                 continue;
             }
-            if (finishedCheck.Successors.Count != 2 || !finishedCheck.Successors.Contains(merge))
-            {
-                TraceSkip($"finished-check-successors count={finishedCheck.Successors.Count}; contains-merge={finishedCheck.Successors.Contains(merge)}");
-                continue;
-            }
-            if (finishedCheck.Instructions.LastOrDefault() is not
+            if (finishedCheck.Successors.Count != 2
+                || finishedCheck.Instructions.LastOrDefault() is not
                     { OpCode: OpCode.ConditionalJump, Operands: [Block ready, LocalVariable finished] } branch)
             {
-                TraceSkip("finished-check-branch-not-recognized");
+                TraceSkip($"finished-check-successors-or-branch-invalid count={finishedCheck.Successors.Count}");
                 continue;
             }
-            if (ready != merge)
+
+            // Most builds branch directly from the has_cctor guard to the same
+            // merge used by the cctor_finished check. This Unity 2018.4 iterator
+            // instead has a one-block fast-path trampoline: the has_cctor-clear
+            // edge jumps directly to the finished-check's ready target, while
+            // the has_cctor-set edge checks cctor_finished then enters the cctor
+            // slow path. Accept only that exact NOP/JUMP trampoline shape.
+            if (!TryResolveArmV7ClassInitConvergence(
+                    guard, merge, finishedCheck, ready,
+                    out merge, out var fastPathContinuation))
+            {
+                TraceSkip($"finished-check-successors count={finishedCheck.Successors.Count}; "
+                    + $"contains-direct-merge={finishedCheck.Successors.Contains(merge)}; ready={ready.ID}");
+                continue;
+            }
+            if (!finishedCheck.Successors.Contains(merge) || ready != merge)
             {
                 TraceSkip($"finished-check-ready-target={ready.ID}; expected={merge.ID}");
                 continue;
@@ -296,7 +328,7 @@ public static class MetadataInitGuardRemover
 
             if (traceTarget)
                 Console.WriteLine($"[ARMV7_CCTOR_REMOVE] guard={guard.ID}; finished={finishedCheck.ID}; slow={slow.ID}; merge={merge.ID}; flag={flagLoad}; class={klass}");
-            Excise(cfg, guard, finishedCheck, merge, region);
+            Excise(cfg, guard, finishedCheck, merge, region, fastPathContinuation);
             removedGuardCount++;
             discardedLoads.Add(flagLoad);
             if (definitions.TryGetValue(klass, out var reload)
@@ -357,6 +389,76 @@ public static class MetadataInitGuardRemover
         return new HashSet<ulong>(matches.Where(pair => pair.Value.Count >= 1).Select(pair => pair.Key));
     }
 
+    internal static bool TryResolveArmV7ClassInitConvergence(
+        Block guard,
+        Block directFastPath,
+        Block finishedCheck,
+        Block readyTarget,
+        out Block merge,
+        out Block? fastPathContinuation)
+    {
+        merge = null!;
+        fastPathContinuation = null;
+
+        if (finishedCheck.Successors.Count != 2
+            || !finishedCheck.Successors.Contains(readyTarget))
+            return false;
+
+        // Existing layout: both branches already target the same merge.
+        if (ReferenceEquals(directFastPath, readyTarget)
+            && finishedCheck.Successors.Contains(directFastPath))
+        {
+            merge = directFastPath;
+            return true;
+        }
+
+        // Alternate Unity 2018.4 layout observed in Free Fire 1.62.2:
+        // the direct has_cctor-clear edge reaches a dedicated fast-path block
+        // containing no operation other than NOPs and one unconditional jump
+        // to the finished-check's ready target. Retain that block as the guard's
+        // continuation; remove only the cctor-check/slow path after region proof.
+        if (directFastPath == guard || directFastPath == finishedCheck
+            || directFastPath.Predecessors is not [var directPredecessor]
+            || !ReferenceEquals(directPredecessor, guard)
+            || directFastPath.Successors is not [var fastSuccessor]
+            || !ReferenceEquals(fastSuccessor, readyTarget))
+            return false;
+
+        var meaningful = directFastPath.Instructions
+            .Where(instruction => instruction.OpCode != OpCode.Nop)
+            .ToArray();
+        if (meaningful is not [{ OpCode: OpCode.Jump, Operands: [Block target] }]
+            || !ReferenceEquals(target, readyTarget))
+            return false;
+
+        merge = readyTarget;
+        fastPathContinuation = directFastPath;
+        return true;
+    }
+
+    internal static bool TrySelectArmV7ClassInitGuardEdges(
+        Block guard, Block branchTarget, bool trueWhenSet,
+        out Block merge, out Block finishedCheck)
+    {
+        merge = null!;
+        finishedCheck = null!;
+        if (guard.Successors.Count != 2 || !guard.Successors.Contains(branchTarget))
+            return false;
+
+        // branchTarget is taken when the condition is true. The has_cctor bit
+        // being set requires the cctor_finished check, not the initialized fast path.
+        var selectedMerge = trueWhenSet
+            ? guard.Successors.First(successor => !ReferenceEquals(successor, branchTarget))
+            : branchTarget;
+        var selectedFinishedCheck = guard.Successors.First(successor => !ReferenceEquals(successor, selectedMerge));
+        if (ReferenceEquals(selectedMerge, selectedFinishedCheck))
+            return false;
+
+        merge = selectedMerge;
+        finishedCheck = selectedFinishedCheck;
+        return true;
+    }
+
     private static bool TryGetArmV7SlowPath(
         Block guard, Dictionary<LocalVariable, Instruction> definitions,
         long hasCctorFlagOffset, long cctorFinishedOffset, bool allowVerifiedUnity2018HalfwordFlag,
@@ -369,15 +471,15 @@ public static class MetadataInitGuardRemover
 
         if (guard.Successors.Count != 2
             || guard.Instructions.LastOrDefault() is not
-                { OpCode: OpCode.ConditionalJump, Operands: [Block mergeTarget, LocalVariable condition] }
-            || !guard.Successors.Contains(mergeTarget)
+                { OpCode: OpCode.ConditionalJump, Operands: [Block branchTarget, LocalVariable condition] }
+            || !guard.Successors.Contains(branchTarget)
             || !TryGetArmV7HasCctorFlagTest(condition, definitions, hasCctorFlagOffset,
                 allowVerifiedUnity2018HalfwordFlag,
                 out var flagLoad, out var classPointer, out var trueWhenSet)
-            || trueWhenSet)
+            || !TrySelectArmV7ClassInitGuardEdges(
+                guard, branchTarget, trueWhenSet, out var mergeTarget, out var finishedCheck))
             return false;
 
-        var finishedCheck = guard.Successors.First(successor => successor != mergeTarget);
         if (finishedCheck.Predecessors is not [var predecessor] || predecessor != guard
             || finishedCheck.Successors.Count != 2 || !finishedCheck.Successors.Contains(mergeTarget)
             || finishedCheck.Instructions.LastOrDefault() is not
@@ -759,13 +861,56 @@ public static class MetadataInitGuardRemover
             classArgument = voidClassArg;
         }
 
-        if (target != ArmV7ClassInitHelperAddress || classArgument is not LocalVariable classLocal)
+        if (target != ArmV7ClassInitHelperAddress || classArgument == null)
             return false;
 
-        // This exact helper consumes only R0 (Il2CppClass*) and internally checks
-        // both class-init flags. Other register arguments are intentionally ignored,
-        // but the first class argument must resolve to the guard's exact class value.
-        return ReferenceEquals(FollowCopies(classLocal, definitions), FollowCopies(klass, definitions));
+        // The exact helper consumes only R0 (Il2CppClass*) and internally checks
+        // both class-init flags. Depending on the ARMv7 lift stage, that same
+        // R0 value can be represented either as a local register, a RuntimeClass
+        // handle, or the direct typeof(T) metadata operand. Accept only an exact
+        // managed type match with the class pointer tested by the surrounding
+        // has_cctor/cctor_finished guard; unrelated register/stack values are ignored.
+        if (classArgument is LocalVariable classLocal
+            && ReferenceEquals(FollowCopies(classLocal, definitions), FollowCopies(klass, definitions)))
+            return true;
+
+        var argumentType = ResolveArmV7ClassMetadataType(classArgument, definitions, [], 0);
+        var guardedType = ResolveArmV7ClassMetadataType(klass, definitions, [], 0);
+        return argumentType != null && guardedType != null
+            && MetadataResolver.IsSameType(argumentType, guardedType);
+    }
+
+    private static TypeAnalysisContext? ResolveArmV7ClassMetadataType(
+        IOperand operand, Dictionary<LocalVariable, Instruction> definitions,
+        HashSet<LocalVariable> visited, int depth)
+    {
+        if (depth >= 12)
+            return null;
+
+        switch (operand)
+        {
+            case RuntimeClassTypeAnalysisContext runtimeClass:
+                return runtimeClass.RepresentedType;
+
+            case TypeAnalysisContext type when type is not
+                (RuntimeMethodInfoAnalysisContext or RuntimeFieldInfoAnalysisContext
+                    or StaticFieldStorageTypeAnalysisContext):
+                return type;
+
+            case LocalVariable local:
+                if (local.Type is RuntimeClassTypeAnalysisContext localRuntimeClass)
+                    return localRuntimeClass.RepresentedType;
+
+                if (!visited.Add(local) || !definitions.TryGetValue(local, out var definition)
+                    || definition is not { OpCode: OpCode.Move, Operands.Count: 2 })
+                    return null;
+
+                return ResolveArmV7ClassMetadataType(
+                    definition.Operands[1], definitions, visited, depth + 1);
+
+            default:
+                return null;
+        }
     }
 
     private static bool HasArmV7RuntimeMetadataInitializerFingerprint(MethodAnalysisContext method)
