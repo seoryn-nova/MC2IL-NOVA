@@ -1414,8 +1414,6 @@ public static class MetadataResolver
                     && method.FullName == "GCommon.GameEngine::LoadAndRun"
                     && method.Parameters.Count == 4
                     && method.Parameters[0].ParameterType.FullName == "System.Type";
-                var isFfnovaLoadGameProcessMoveNext = method.UnderlyingPointer == 0x01F64B20
-                    && method.FullName == "GCommon.GameEngine+<LoadGameProcess>c__Iterator3::MoveNext";
                 var pendingTypeAddressDefinitions = instructions
                     .Where(candidate => ReferenceEquals(candidate.Destination, local))
                     .ToArray();
@@ -1646,10 +1644,15 @@ public static class MetadataResolver
                             + $"classPointer={pendingTypeClassPointer.Name}; type={pendingTypeField.FieldType.FullName}");
                 }
 
+                // In IL2CPP metadata 24.1 ARMv7, the first pointer-sized word of
+                // every managed object is its Il2CppClass*. Resolve this only for the
+                // exact offset-zero, pointer-width read from a proven managed-reference
+                // base. The exact shape is sufficient across methods; restricting this
+                // to two startup callers left the same raw class-header read unresolved
+                // in lobby controllers, UI models and generic collection code.
                 if (method.AppContext.InstructionSet is ArmV7InstructionSet
                     && method.AppContext.Binary.is32Bit
                     && method.AppContext.MetadataVersion == 24.1f
-                    && (isFfnovaLoadAndRunType || isFfnovaLoadGameProcessMoveNext)
                     && IsArmV7ManagedObjectHeaderRead(instruction, method.AppContext.Binary.PointerSizeBytes)
                     && instruction.Destination is LocalVariable objectHeaderClassPointer
                     && local.Type is { } staticReceiverType
