@@ -478,8 +478,7 @@ internal static class ClassHierarchyTestRecovery
         {
             Immediate immediate => (immediate.UnsignedValue & ~1UL) == 0x02080A88UL,
             MethodAnalysisContext resolved =>
-                (resolved.UnderlyingPointer & ~1UL) == 0x02080A88UL
-                ,
+                (resolved.UnderlyingPointer & ~1UL) == 0x02080A88UL,
             _ => false
         };
 
@@ -791,7 +790,7 @@ internal static class ClassHierarchyTestRecovery
             {
                 Immediate immediate => (immediate.UnsignedValue & ~1UL) == 0x010E8324UL,
                 MethodAnalysisContext resolved =>
-                    (resolved.UnderlyingPointer & ~1UL) == 0x027FA20CUL
+                    (resolved.UnderlyingPointer & ~1UL) == 0x010E8324UL
                     && resolved.Name == "CheckAndAdjustLanguage"
                     && resolved.DeclaringType?.FullName == "COW.GameStartup"
                     && !resolved.IsStatic,
