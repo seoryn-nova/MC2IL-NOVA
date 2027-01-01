@@ -134,8 +134,8 @@ internal static class ClassHierarchyTestRecovery
 
         void Trace(string stage, string detail)
         {
-            if (method.ShouldTraceFfnovaSemantic)
-                Console.Error.WriteLine($"[FFNOVA_ARMV7_CLASS_HIERARCHY] method={method.FullName} block={depthBlock} stage={stage} {detail}");
+            if (method.ShouldTraceFfnovaSemantic || (method.UnderlyingPointer & ~1UL) == 0x01F640F4UL)
+                Console.Error.WriteLine($"[FFNOVA_ARMV7_CLASS_HIERARCHY] method={method.FullName} pointer=0x{(method.UnderlyingPointer & ~1UL):X8} block={depthBlock} stage={stage} {detail}");
         }
 
         var depthInstructions = depthBlock.Instructions.Where(i => i.OpCode != OpCode.Nop).ToArray();
