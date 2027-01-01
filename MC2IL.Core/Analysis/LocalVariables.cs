@@ -821,23 +821,45 @@ public static class LocalVariables
         return definitions;
     }
 
-    private static bool PropagateSelect(Instruction select)
+    internal static bool PropagateSelect(Instruction select)
     {
         if (select.Operands is not [LocalVariable { Type: null } destination, _, var whenTrue, var whenFalse])
             return false;
 
         var trueType = SelectValueType(whenTrue);
         var falseType = SelectValueType(whenFalse);
-        if (trueType != null && falseType != null && trueType != falseType)
+
+        // A conditional select can merge a typed value with an immediate. The immediate
+        // must be representable by the selected managed type; zero is accepted for null
+        // reference paths, while non-zero values are restricted to the exact integral
+        // range (including canonical Boolean 0/1).
+        if (trueType != null && falseType == null && whenFalse is Immediate falseImmediate)
+            return ArePhiImmediatesCompatible(trueType, [falseImmediate])
+                && SetTypeIfUnknown(destination, trueType);
+
+        if (falseType != null && trueType == null && whenTrue is Immediate trueImmediate)
+            return ArePhiImmediatesCompatible(falseType, [trueImmediate])
+                && SetTypeIfUnknown(destination, falseType);
+
+        if (trueType == null || falseType == null)
             return false;
 
-        var resultType = trueType ?? falseType;
-        if (resultType == null
-            || trueType == null && whenTrue is not Immediate { Value: 0 }
-            || falseType == null && whenFalse is not Immediate { Value: 0 })
+        if (ReferenceEquals(trueType, falseType) || MetadataResolver.IsSameType(trueType, falseType))
+            return SetTypeIfUnknown(destination, trueType);
+
+        // Different reference inputs can safely join at their nearest common class base.
+        // Do not merge unrelated value types, pointers, byrefs, or runtime metadata handles.
+        if (!CanJoinReferenceTypes(trueType) || !CanJoinReferenceTypes(falseType))
             return false;
 
-        return SetTypeIfUnknown(destination, resultType);
+        for (var candidate = trueType; candidate != null; candidate = candidate.BaseType)
+        {
+            if (CanJoinReferenceTypes(candidate)
+                && (ReferenceEquals(falseType, candidate) || falseType.IsAssignableTo(candidate)))
+                return SetTypeIfUnknown(destination, candidate);
+        }
+
+        return false;
     }
 
     private static TypeAnalysisContext? SelectValueType(IOperand value) => value switch
