@@ -823,9 +823,22 @@ public static class LocalVariables
 
     internal static bool PropagateSelect(Instruction select)
     {
-        if (select.Operands is not [LocalVariable { Type: null } destination, _, var whenTrue, var whenFalse])
+        if (select.Operands.FirstOrDefault() is not LocalVariable destination)
             return false;
 
+        var staleReferenceType = destination.Type is { } priorType
+            && IsRefinableStaleArithmeticReference(priorType);
+        if (destination.Type != null && !staleReferenceType)
+            return false;
+
+        bool SetSelectedType(TypeAnalysisContext type) =>
+            SetOrRefineType(destination, type, staleReferenceType);
+
+        if (select.Operands.Count != 4)
+            return false;
+
+        var whenTrue = select.Operands[2];
+        var whenFalse = select.Operands[3];
         var trueType = SelectValueType(whenTrue);
         var falseType = SelectValueType(whenFalse);
 
@@ -835,17 +848,17 @@ public static class LocalVariables
         // range (including canonical Boolean 0/1).
         if (trueType != null && falseType == null && whenFalse is Immediate falseImmediate)
             return ArePhiImmediatesCompatible(trueType, [falseImmediate])
-                && SetTypeIfUnknown(destination, trueType);
+                && SetSelectedType(trueType);
 
         if (falseType != null && trueType == null && whenTrue is Immediate trueImmediate)
             return ArePhiImmediatesCompatible(falseType, [trueImmediate])
-                && SetTypeIfUnknown(destination, falseType);
+                && SetSelectedType(falseType);
 
         if (trueType == null || falseType == null)
             return false;
 
         if (ReferenceEquals(trueType, falseType) || MetadataResolver.IsSameType(trueType, falseType))
-            return SetTypeIfUnknown(destination, trueType);
+            return SetSelectedType(trueType);
 
         // Different reference inputs can safely join at their nearest common class base.
         // Do not merge unrelated value types, pointers, byrefs, or runtime metadata handles.
@@ -856,7 +869,7 @@ public static class LocalVariables
         {
             if (CanJoinReferenceTypes(candidate)
                 && (ReferenceEquals(falseType, candidate) || falseType.IsAssignableTo(candidate)))
-                return SetTypeIfUnknown(destination, candidate);
+                return SetSelectedType(candidate);
         }
 
         return false;
@@ -1260,13 +1273,17 @@ public static class LocalVariables
         var (sourceType, destinationType) = NumericConversionTypes.Get(conversion.Kind, types);
 
         var changed = false;
-        if (sourceOperand is LocalVariable source)
-            changed |= SetTypeIfUnknown(source, sourceType);
+        if (sourceOperand is LocalVariable source && sourceType != null)
+        {
+            var staleSourceReference = source.Type is { } priorSourceType
+                && IsRefinableStaleArithmeticReference(priorSourceType);
+            changed |= SetOrRefineType(source, sourceType, staleSourceReference);
+        }
         if (destinationOperand is LocalVariable destination && destinationType != null)
         {
-            var staleReferenceType = destination.Type is { } priorType
-                && IsRefinableStaleArithmeticReference(priorType);
-            changed |= SetOrRefineType(destination, destinationType, staleReferenceType);
+            var staleDestinationReference = destination.Type is { } priorDestinationType
+                && IsRefinableStaleArithmeticReference(priorDestinationType);
+            changed |= SetOrRefineType(destination, destinationType, staleDestinationReference);
         }
         return changed;
     }
