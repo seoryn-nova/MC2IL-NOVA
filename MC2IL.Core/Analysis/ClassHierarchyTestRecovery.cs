@@ -32,6 +32,7 @@ internal static class ClassHierarchyTestRecovery
             // equality checks before throwing for failed sealed runtime casts.
             RecoverArmV7KnownDirectRuntimeTypeCasts(method, graph);
             RecoverArmV7GenericCreateUiInvalidCastFailure(method, graph);
+            RecoverArmV7LoadScriptObjectInvalidCastFailure(method, graph);
             // StartLauncher captures a Boolean in a compiler-generated closure. The
             // ARMv7 native code takes the address of its exact +8 field and reads it
             // later through a stack/register alias; bind that proven address back to
@@ -1178,6 +1179,132 @@ internal static class ClassHierarchyTestRecovery
         return string.Equals(digest, ArmV7GenericCreateUiNativeSha256, StringComparison.Ordinal);
     }
 
+    private const ulong ArmV7LoadScriptObjectNativeMethodPointer = 0x01F13A18;
+    private const int ArmV7LoadScriptObjectNativeMethodLength = 476;
+    private const string ArmV7LoadScriptObjectNativeMethodSha256 =
+        "23A0740A00A7C1EA381DD2FF590EFF59F45E63B1AAEE39C3475A312E83B50F08";
+
+    private static bool MatchesArmV7LoadScriptObjectNativeBody(MethodAnalysisContext method)
+    {
+        if ((method.UnderlyingPointer & ~1UL) != ArmV7LoadScriptObjectNativeMethodPointer
+            || method.RawBytes.Length != ArmV7LoadScriptObjectNativeMethodLength)
+            return false;
+
+        using var sha256 = SHA256.Create();
+        var digest = BitConverter.ToString(sha256.ComputeHash(method.RawBytes.ToArray()))
+            .Replace("-", string.Empty);
+        return string.Equals(digest, ArmV7LoadScriptObjectNativeMethodSha256, StringComparison.Ordinal);
+    }
+
+    private static void RecoverArmV7LoadScriptObjectInvalidCastFailure(
+        MethodAnalysisContext method, ISILControlFlowGraph graph)
+    {
+        if (method.AppContext.MetadataVersion != 24.1f
+            || method.AppContext.InstructionSet is not ArmV7InstructionSet
+            || method.DeclaringType?.FullName != "GCommon.ConfigDataManager"
+            || method.Name != "LoadScriptObject"
+            || method.GenericParameters is not [var genericParameter]
+            || genericParameter.Name != "T"
+            || !MatchesArmV7LoadScriptObjectNativeBody(method))
+            return;
+
+        // MetadataResolver resolves the second native vm_object_is_inst call
+        // from this exact method to isinst T only after proving the generic
+        // class-init helper's R0 pointer, R1 metadata token, and +0xBE flag.
+        // The first isinst is the separate UnityEngine.Object -> T resource cast;
+        // the second must receive the already-typed T value itself.
+        var candidates = graph.Instructions.Where(instruction =>
+            instruction is
+            {
+                OpCode: OpCode.IsInstance,
+                Operands: [LocalVariable result, LocalVariable receiver, TypeAnalysisContext targetType]
+            }
+            && receiver.Type != null
+            && IsSameType(receiver.Type, genericParameter)
+            && IsSameType(targetType, genericParameter)).ToArray();
+
+        if (candidates is not [var cast]
+            || cast.Operands is not
+                [LocalVariable instanceResult, LocalVariable instanceReceiver, TypeAnalysisContext instanceType])
+        {
+            Console.WriteLine(
+                $"[FFNOVA_LOADSCRIPT_OBJECT_CAST_REJECT] method=0x{ArmV7LoadScriptObjectNativeMethodPointer:X8}; " +
+                $"nativeBodyFingerprint=true; genericIsInstances={candidates.Length}");
+            return;
+        }
+
+        var comparisons = graph.Instructions.Where(instruction =>
+            instruction is
+            {
+                OpCode: OpCode.CheckNotEqual,
+                Operands: [LocalVariable condition, LocalVariable value, Immediate { Value: 0 }]
+            }
+            && ReferenceEquals(value, instanceResult)).ToArray();
+
+        if (comparisons is not [var comparison]
+            || comparison.Destination is not LocalVariable comparisonCondition)
+        {
+            Console.WriteLine(
+                $"[FFNOVA_LOADSCRIPT_OBJECT_CAST_REJECT] method=0x{ArmV7LoadScriptObjectNativeMethodPointer:X8}; " +
+                $"nativeBodyFingerprint=true; cast={cast}; comparisons={comparisons.Length}");
+            return;
+        }
+
+        var branchBlocks = graph.Blocks.Where(block =>
+        {
+            var branch = block.Instructions.LastOrDefault(instruction => instruction.OpCode != OpCode.Nop);
+            return block.Instructions.Contains(comparison)
+                && branch is
+                {
+                    OpCode: OpCode.ConditionalJump,
+                    Operands: [Block, LocalVariable condition]
+                }
+                && ReferenceEquals(condition, comparisonCondition)
+                && block.Successors.Count == 2;
+        }).ToArray();
+
+        if (branchBlocks is not [var branchBlock]
+            || branchBlock.Instructions.LastOrDefault(instruction => instruction.OpCode != OpCode.Nop)
+                is not { OpCode: OpCode.ConditionalJump, Operands: [Block successBlock, LocalVariable] }
+            || !branchBlock.Successors.Contains(successBlock))
+        {
+            Console.WriteLine(
+                $"[FFNOVA_LOADSCRIPT_OBJECT_CAST_REJECT] method=0x{ArmV7LoadScriptObjectNativeMethodPointer:X8}; " +
+                $"nativeBodyFingerprint=true; branchBlocks={branchBlocks.Length}");
+            return;
+        }
+
+        var failureBlock = branchBlock.Successors.First(block => !ReferenceEquals(block, successBlock));
+        if (!successBlock.Instructions.Any(instruction =>
+                DeadCodeEliminator.UsedLocals(instruction).Any(local => ReferenceEquals(local, instanceResult)))
+            || failureBlock.Predecessors is not [var predecessor]
+            || !ReferenceEquals(predecessor, branchBlock)
+            || failureBlock.Successors.Count != 1)
+        {
+            Console.WriteLine(
+                $"[FFNOVA_LOADSCRIPT_OBJECT_CAST_REJECT] method=0x{ArmV7LoadScriptObjectNativeMethodPointer:X8}; " +
+                $"successB{successBlock.ID} does not exclusively consume isinst result or failure topology differs");
+            return;
+        }
+
+        if (!TryRewriteArmV7InvalidCastFailure(
+                method, graph, branchBlock, branchBlock, failureBlock, failureBlock,
+                instanceType, out var detail))
+        {
+            Console.WriteLine(
+                $"[FFNOVA_LOADSCRIPT_OBJECT_CAST_REJECT] method=0x{ArmV7LoadScriptObjectNativeMethodPointer:X8}; " +
+                $"type={instanceType.FullName}; {detail}");
+            method.AnalysisWarnings.Add(
+                $"FFNOVA_ARMV7_LOADSCRIPT_OBJECT_CAST_FAILURE_REJECTED Method={method.FullNameWithSignature} {detail}");
+            return;
+        }
+
+        Console.WriteLine(
+            $"[FFNOVA_LOADSCRIPT_OBJECT_CAST_REWRITE] method=0x{ArmV7LoadScriptObjectNativeMethodPointer:X8}; " +
+            $"target={genericParameter.FullName}; receiver={instanceReceiver}; " +
+            $"success=B{successBlock.ID}; failure=B{failureBlock.ID}; nativeBodyFingerprint=true; {detail}");
+    }
+
     private static void RecoverArmV7GenericCreateUiInvalidCastFailure(
         MethodAnalysisContext method, ISILControlFlowGraph graph)
     {
@@ -1431,9 +1558,17 @@ internal static class ClassHierarchyTestRecovery
             && targetType.FullName == "UnityEngine.ShaderVariantCollection";
         var isOriginalStartupGameObjectCast = nativeMethodPointer is 0x010E85FCUL or 0x010E93C4UL or 0x010E9904UL or 0x01F10710UL
             && targetType.FullName == "UnityEngine.GameObject" && targetType.IsSealed;
+        var isOriginalLoadScriptObjectCast = nativeMethodPointer == ArmV7LoadScriptObjectNativeMethodPointer
+            && method.DeclaringType?.FullName == "GCommon.ConfigDataManager"
+            && method.Name == "LoadScriptObject"
+            && method.GenericParameters is [var genericParameter]
+            && genericParameter.Name == "T"
+            && MetadataResolver.IsSameType(targetType, genericParameter)
+            && MatchesArmV7LoadScriptObjectNativeBody(method);
         if (method.AppContext.MetadataVersion != 24.1f
             || method.AppContext.InstructionSet is not ArmV7InstructionSet
-            || !isOriginalLoadPendingGame && !isOriginalAwakeShaderCast && !isOriginalStartupGameObjectCast)
+            || !isOriginalLoadPendingGame && !isOriginalAwakeShaderCast
+                && !isOriginalStartupGameObjectCast && !isOriginalLoadScriptObjectCast)
         {
             detail = "method is not one of the exact supported Free Fire 1.62.2 ARMv7 cast bodies";
             return false;
@@ -1725,6 +1860,10 @@ internal static class ClassHierarchyTestRecovery
         var knownStartupStorage = knownStartupMessageStorage
             && cleanupStorage != null
             && IsOriginalGameStartupMessageStackSlot(nativeMethodPointer, cleanupStorage);
+        var knownLoadScriptObjectStorage = isOriginalLoadScriptObjectCast
+            && messageStorage != null && cleanupStorage != null
+            && IsOriginalLoadScriptObjectMessageStackSlot(messageStorage)
+            && IsOriginalLoadScriptObjectMessageStackSlot(cleanupStorage);
         if (messageStorage == null
             || (!preRecoveredFactory
                 && (factoryOperation.Operands.Count <= 2
@@ -1739,7 +1878,8 @@ internal static class ClassHierarchyTestRecovery
                 ? !knownStartupMessageStorage
                 : cleanupStorage == null
                     || !(ReferenceEquals(cleanupStorage, messageStorage)
-                        || knownOriginalAwakeStorage || knownStartupStorage))
+                        || knownOriginalAwakeStorage || knownStartupStorage
+                        || knownLoadScriptObjectStorage))
             || (isOriginalAwakeShaderCast || isOriginalStartupGameObjectCast)
                 && !builder.Operands.OfType<TypeAnalysisContext>().Any(factoryTarget =>
                     MetadataResolver.IsSameType(factoryTarget, targetType)))
@@ -1852,6 +1992,17 @@ internal static class ClassHierarchyTestRecovery
             && name[(version + 2)..].All(char.IsDigit))
             name = name[..version];
         return string.Equals(name, expectedSlot, StringComparison.Ordinal);
+    }
+
+    private static bool IsOriginalLoadScriptObjectMessageStackSlot(LocalVariable local)
+    {
+        var name = local.Register.Name;
+        var version = name.LastIndexOf("_v", StringComparison.Ordinal);
+        if (version > 0
+            && version + 2 < name.Length
+            && name[(version + 2)..].All(char.IsDigit))
+            name = name[..version];
+        return string.Equals(name, "stack_-1C", StringComparison.Ordinal);
     }
 
     private static bool IsOriginalAwakeMessageStackSlot(LocalVariable local)
