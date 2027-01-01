@@ -240,12 +240,36 @@ public sealed class ElfFile : ElfStyleRelocationsBinary
         if (section == null || section.Size < (ulong)ElfRelEntry.StructSize32Bit || _globalOffset < 0)
             return false;
 
-        var sectionStart = checked((ulong)_globalOffset + section.VirtualAddress);
-        var sectionEnd = checked(sectionStart + section.Size);
-        if (recordWordAddress < sectionStart || recordWordAddress >= sectionEnd)
+        // The original FF 1.62.2 ELF has image-relative PT_LOAD addresses, while
+        // native/decompiler references can contain Android's 0x04000000 load bias.
+        // Match direct ELF VAs first, then the ELF's global offset, and only then the
+        // known Android ARMv7 load-bias candidate used by the independent audit tool.
+        var sectionStarts = new HashSet<ulong> { section.VirtualAddress };
+        if (_globalOffset >= 0)
+            sectionStarts.Add(checked((ulong)_globalOffset + section.VirtualAddress));
+        sectionStarts.Add(checked(0x04000000UL + section.VirtualAddress));
+        if (section.RawAddress != section.VirtualAddress)
+            sectionStarts.Add(checked(0x04000000UL + section.RawAddress));
+
+        ulong relativeOffset = 0;
+        var mapped = false;
+        foreach (var sectionStart in sectionStarts)
+        {
+            if (recordWordAddress < sectionStart)
+                continue;
+
+            var candidateOffset = recordWordAddress - sectionStart;
+            if (candidateOffset >= section.Size)
+                continue;
+
+            relativeOffset = candidateOffset;
+            mapped = true;
+            break;
+        }
+
+        if (!mapped)
             return false;
 
-        var relativeOffset = recordWordAddress - sectionStart;
         var wordOffset = relativeOffset % (ulong)ElfRelEntry.StructSize32Bit;
         // Callers may hold a pointer to r_offset or to r_info, but not an arbitrary
         // byte inside the relocation record.
