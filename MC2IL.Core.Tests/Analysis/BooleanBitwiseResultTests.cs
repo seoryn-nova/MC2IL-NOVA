@@ -21,6 +21,54 @@ public class BooleanBitwiseResultTests
     }
 
     [Test]
+    public void AndBooleanWithLowByteAllOnesRefinesStaleObjectRegister()
+    {
+        var destination = new LocalVariable("result", new Register(null, "result"), Types.SystemObjectType);
+        var flag = new LocalVariable("flag", new Register(null, "flag"), Types.SystemBooleanType);
+        var instruction = new Instruction(0, OpCode.And, destination, flag, new Immediate(255))
+        {
+            OperandWidth = 32
+        };
+
+        var changed = LocalVariables.PropagateBooleanResult(instruction, Types);
+
+        Assert.That(changed, Is.True);
+        Assert.That(destination.Type, Is.SameAs(Types.SystemBooleanType));
+    }
+
+    [Test]
+    public void OrBooleanWithAllOnesDoesNotRefineStaleObjectRegister()
+    {
+        var destination = new LocalVariable("result", new Register(null, "result"), Types.SystemObjectType);
+        var flag = new LocalVariable("flag", new Register(null, "flag"), Types.SystemBooleanType);
+        var instruction = new Instruction(0, OpCode.Or, destination, flag, new Immediate(255))
+        {
+            OperandWidth = 32
+        };
+
+        var changed = LocalVariables.PropagateBooleanResult(instruction, Types);
+
+        Assert.That(changed, Is.False);
+        Assert.That(destination.Type, Is.SameAs(Types.SystemObjectType));
+    }
+
+    [Test]
+    public void NotBooleanRefinesStaleObjectRegister()
+    {
+        var destination = new LocalVariable("result", new Register(null, "result"), Types.SystemObjectType);
+        var flag = new LocalVariable("flag", new Register(null, "flag"), Types.SystemBooleanType);
+        var instruction = new Instruction(0, OpCode.Not, destination, flag)
+        {
+            OperandWidth = 32
+        };
+
+        var changed = LocalVariables.PropagateBooleanResult(instruction, Types);
+
+        Assert.That(changed, Is.True);
+        Assert.That(destination.Type, Is.SameAs(Types.SystemBooleanType));
+    }
+
+    [Test]
     public void AndBooleanWithLowByteAllOnesRemainsBoolean()
     {
         var (changed, destination) = Infer(OpCode.And, Types.SystemBooleanType, 255);
