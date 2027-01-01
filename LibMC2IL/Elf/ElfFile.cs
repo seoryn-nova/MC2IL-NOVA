@@ -265,7 +265,7 @@ public sealed class ElfFile : ElfStyleRelocationsBinary
         return true;
     }
 
-    internal static bool IsArmV7RelativeRelocationInfo(ulong info)
+    public static bool IsArmV7RelativeRelocationInfo(ulong info)
         => (info & 0xFF) == (uint)ElfRelocationType.R_ARM_RELATIVE
             && (info >> 8) == 0;
 
