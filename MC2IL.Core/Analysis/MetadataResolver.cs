@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
 using System.Text;
+using System.Security.Cryptography;
 using MC2IL.Core.Extensions;
 using MC2IL.Core.Graphs;
 using MC2IL.Core.Il2CppApiFunctions;
@@ -3210,7 +3211,100 @@ public static class MetadataResolver
         // an Il2CppClass<T>* handle. Resolve only the represented managed Type; the
         // original native class pointer must never become a managed argument.
         var representedType = ArmV7BoxHelperRecovery.ResolveBoxedType(method, classArgument);
+        representedType ??= TryResolveOriginalLoadScriptObjectGenericClassInitType(method, call);
         return TryRewriteArmV7ClassInitCall(call, method.AppContext, representedType, method);
+    }
+
+    // LoadScriptObject<T> contains a second 0x75B2C8 generic class-init
+    // call where the R0 Il2CppClass pointer is reconstructed from the same
+    // shared-buffer slot as the earlier successful isinst(T). The IL lifter
+    // leaves that R0 local untyped, although R1 still carries Il2CppClass<T>.
+    // Resolve this one exact call only when the original 476-byte ARM body,
+    // helper fingerprint, +0xBE flag read, and the preceding isinst(T) all
+    // agree. Never infer a managed type from an untyped pointer alone.
+    private const ulong ArmV7LoadScriptObjectNativePointer = 0x01F13A18;
+    private const int ArmV7LoadScriptObjectNativeLength = 476;
+    private const string ArmV7LoadScriptObjectNativeSha256 =
+        "23A0740A00A7C1EA381DD2FF590EFF59F45E63B1AAEE39C3475A312E83B50F08";
+
+    private static TypeAnalysisContext? TryResolveOriginalLoadScriptObjectGenericClassInitType(
+        MethodAnalysisContext method, Instruction call)
+    {
+        const ulong genericHelper = 0x0075B2C8;
+        if ((method.UnderlyingPointer & ~1UL) != ArmV7LoadScriptObjectNativePointer
+            || method.DeclaringType?.FullName != "GCommon.ConfigDataManager"
+            || method.Name != "LoadScriptObject"
+            || method.AppContext.MetadataVersion != 24.1f
+            || method.AppContext.InstructionSet is not ArmV7InstructionSet
+            || !method.AppContext.Binary.is32Bit
+            || call is not
+            {
+                OpCode: OpCode.Call,
+                Operands: [Immediate { Value: var target }, LocalVariable,
+                    LocalVariable classPointer, var classMetadata, ..]
+            }
+            || target != (long)genericHelper
+            || classPointer.Type != null
+            || classMetadata is not LocalVariable metadataLocal
+            || metadataLocal.Type is not RuntimeClassTypeAnalysisContext)
+            return null;
+
+        method.EnsureRawBytes();
+        if (method.RawBytes.Length != ArmV7LoadScriptObjectNativeLength)
+            return null;
+
+        using (var sha256 = SHA256.Create())
+        {
+            var digest = BitConverter.ToString(sha256.ComputeHash(method.RawBytes.ToArray()))
+                .Replace("-", string.Empty);
+            if (!string.Equals(digest, ArmV7LoadScriptObjectNativeSha256, StringComparison.Ordinal))
+                return null;
+        }
+
+        if (!MetadataInitGuardRemover.IsVerifiedArmV7ClassInitHelperTarget(
+                method.AppContext, genericHelper))
+            return null;
+
+        if (method.GenericParameters is not [var genericParameter]
+            || genericParameter.Name != "T")
+            return null;
+
+        var metadataType = ArmV7BoxHelperRecovery.UnwrapRuntimeClassType(metadataLocal.Type);
+        if (metadataType == null
+            || !IsSameType(metadataType, genericParameter))
+            return null;
+
+        // Exact +0xBE byte flag read from the same R0 class pointer that is
+        // passed to the generic helper. The helper itself is fingerprinted and
+        // consumes this class pointer in R0; the extra stale R1 operand is
+        // accepted only as matching Il2CppClass<T> metadata evidence.
+        var hasExactInitializedFlag = method.ControlFlowGraph!.Instructions.Any(instruction =>
+            instruction is
+            {
+                OpCode: OpCode.Move,
+                MemoryAccessSize: 1,
+                Operands: [LocalVariable,
+                    MemoryOperand { Base: LocalVariable basePointer, Index: null, Scale: 0, Addend: 0xBE }]
+            }
+            && ReferenceEquals(basePointer, classPointer));
+        if (!hasExactInitializedFlag)
+            return null;
+
+        // The native code uses this same generic class pointer for the prior
+        // UnityEngine.Object isinst(T) success path. Requiring that operation
+        // ties the opaque helper to the managed method type parameter.
+        var hasMatchingIsInstance = method.ControlFlowGraph.Instructions.Any(instruction =>
+            instruction is
+            {
+                OpCode: OpCode.IsInstance,
+                Operands: [LocalVariable, LocalVariable receiver, TypeAnalysisContext checkedType]
+            }
+            && receiver.Type?.FullName == "UnityEngine.Object"
+            && IsSameType(checkedType, genericParameter));
+        if (!hasMatchingIsInstance)
+            return null;
+
+        return genericParameter;
     }
 
     private static bool TryRewriteArmV7ClassInitCall(
