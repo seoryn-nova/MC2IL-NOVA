@@ -2901,6 +2901,7 @@ public static class MetadataResolver
     {
         var trace = method != null
             && (method.FullName.Contains("GCommon.UIBaseController::CreateView", StringComparison.Ordinal)
+                || method.FullName.Contains("GCommon.UIBaseScene::CreateUI", StringComparison.Ordinal)
                 || method.FullName.Contains("COW.GameStartup::StartGame", StringComparison.Ordinal)
                 || method.FullName.Contains("COW.GameStartup::StartLauncher", StringComparison.Ordinal)
                 || method.FullName.Contains("COW.GameStartup::LaunchGame", StringComparison.Ordinal)
@@ -2934,12 +2935,6 @@ public static class MetadataResolver
             return Reject($"slow-block-predecessors={slow.Predecessors.Count}");
         if (slow.Successors is not [var continuation])
             return Reject($"slow-block-successors={slow.Successors.Count}");
-        var extraSlowInstructions = slow.Instructions
-            .Where(instruction => instruction != classInitCall && instruction.OpCode != OpCode.Nop)
-            .ToArray();
-        if (extraSlowInstructions.Length != 0)
-            return Reject($"slow-block-has-extra-operations={string.Join(" | ", extraSlowInstructions.Select(x => x.ToString()))}");
-
         if (guard.Successors.Count != 2
             || !guard.Successors.Contains(slow)
             || !guard.Successors.Contains(continuation))
@@ -3006,7 +3001,7 @@ public static class MetadataResolver
                         LocalVariable,
                         MemoryOperand
                         {
-                            Base: LocalVariable,
+                            Base: LocalVariable classPointer,
                             Index: null,
                             Scale: 0,
                             Addend: 0xBE
@@ -3015,6 +3010,40 @@ public static class MetadataResolver
                 })
             return Reject($"flag-load-is-not-one-byte-Il2CppClass-plus-0xBE; definition={flagLoad}");
 
+        // The original native helper takes Il2CppClass* in r0. Call resolution
+        // replaces that helper with RunClassConstructor(typeof(T)), leaving the
+        // native argument-staging move (mov r0, classPointer) as a now-dead local
+        // copy in the slow block. Permit and remove that one move only when it
+        // copies the exact class pointer tested at +0xBE into r0 and has no other
+        // uses anywhere in the graph. Any load, store, second move, or live value
+        // still rejects the proof.
+        var extraSlowInstructions = slow.Instructions
+            .Where(instruction => instruction != classInitCall && instruction.OpCode != OpCode.Nop)
+            .ToArray();
+        Instruction? deadNativeArgumentMove = null;
+        if (extraSlowInstructions.Length != 0)
+        {
+            if (extraSlowInstructions.Length != 1
+                || extraSlowInstructions[0] is not
+                    {
+                        OpCode: OpCode.Move,
+                        Operands: [LocalVariable destination, LocalVariable source]
+                    }
+                || destination.Register.Number != 0
+                || !ReferenceEquals(
+                    ResolveLocalCopy(source, definitions),
+                    ResolveLocalCopy(classPointer, definitions)))
+                return Reject($"slow-block-has-unverified-setup={string.Join(" | ", extraSlowInstructions.Select(x => x.ToString()))}");
+
+            if (cfg.Instructions.Any(candidate => candidate != extraSlowInstructions[0]
+                && candidate != classInitCall
+                && DeadCodeEliminator.UsedLocals(candidate)
+                    .Any(used => ReferenceEquals(used, destination))))
+                return Reject($"native-class-argument-copy-has-live-use destination={destination}");
+
+            deadNativeArgumentMove = extraSlowInstructions[0];
+        }
+
         // The native has_cctor flag controls only whether the class initializer
         // should be invoked. A managed RunClassConstructor call is idempotent, so
         // once the exact type and 0xBE bit test are proven, route both states through
@@ -3022,11 +3051,14 @@ public static class MetadataResolver
         var branch = guard.Instructions[^1];
         branch.OpCode = OpCode.Jump;
         branch.SetOperands(slow);
+        if (deadNativeArgumentMove != null)
+            slow.Instructions.Remove(deadNativeArgumentMove);
         guard.CalculateBlockType();
         cfg.RemoveEdge(guard, continuation);
         cfg.RemoveUnreachableBlocks();
         if (trace)
-            Console.WriteLine($"[ARMV7_HAS_CCTOR_GUARD_REMOVED] method={method!.FullName}; type={representedType.FullName}; call={classInitCall}");
+            Console.WriteLine($"[ARMV7_HAS_CCTOR_GUARD_REMOVED] method={method!.FullName}; type={representedType.FullName}; " +
+                $"removedNativeArgumentMove={(deadNativeArgumentMove != null)}; call={classInitCall}");
         return true;
 
         static LocalVariable ResolveLocalCopy(
