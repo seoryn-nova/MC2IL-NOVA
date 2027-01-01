@@ -834,11 +834,28 @@ internal static class ClassHierarchyTestRecovery
             ? candidates[0].Operands[1].ToString()
             : "<ambiguous-or-missing>";
 
+        var gameConfig = method.AppContext.Assemblies
+            .SelectMany(assembly => assembly.Types)
+            .SingleOrDefault(type => type.FullName == "COW.GameConfig");
+        var staticSlotFields = gameConfig?.Fields
+            .Where(field => field.IsStatic && field.Offset == 0x5C)
+            .ToArray() ?? [];
+        var staticSlotDescription = staticSlotFields.Length == 0
+            ? "<no unique metadata field at 0x5C>"
+            : string.Join("|", staticSlotFields.Select(field =>
+                $"{field.Name}:{field.FieldType.FullName}@0x{field.Offset:X}"));
+        var staticStorageLocals = method.Locals
+            .Where(local => local.Type is StaticFieldStorageTypeAnalysisContext storage
+                && storage.OwnerType.FullName == "COW.GameConfig")
+            .Select(local => $"{local.Name}:{local.Type!.FullName}")
+            .ToArray();
+
         Console.Error.WriteLine(
             $"[FFNOVA_STARTUP_LANGUAGE_RECEIVER_UNRESOLVED] method=0x010E85FC; " +
             $"calls={candidates.Length}; nativeCall=0x010E8850; receiver={receiver}; " +
             $"nativeProvenance={(exactNativeReceiverProvenance ? "GameConfig.static+0x5C" : "fingerprint-mismatch")}; " +
-            "metadataFieldIdentityAndType=unproven; receiverRewrite=skipped");
+            $"metadataSlot={staticSlotDescription}; " +
+            $"staticStorageLocals={string.Join("|", staticStorageLocals)}; receiverRewrite=skipped");
 
         return 0;
     }
