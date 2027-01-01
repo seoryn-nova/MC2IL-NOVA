@@ -637,7 +637,7 @@ internal static class ClassHierarchyTestRecovery
             instruction.Index == 259
             && instruction.OpCode == OpCode.CallVoid
             && instruction.Operands.Count >= 2
-            && instruction.Operands[0] switch
+            && (instruction.Operands[0] switch
             {
                 Immediate immediate => (immediate.UnsignedValue & ~1UL) == 0x027FA20CUL,
                 MethodAnalysisContext resolved =>
@@ -646,7 +646,7 @@ internal static class ClassHierarchyTestRecovery
                     && resolved.DeclaringType?.FullName == "COW.GameStartup"
                     && !resolved.IsStatic,
                 _ => false
-            }).ToArray();
+            })).ToArray();
 
         if (candidates is not [var call]
             || call.Operands[1] is not LocalVariable previousReceiver
