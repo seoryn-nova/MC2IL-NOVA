@@ -2,7 +2,9 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
+using System.Security.Cryptography;
 using Gee.External.Capstone.Arm;
+using MC2IL.Core.InstructionSets;
 using MC2IL.Core.Logging;
 using MC2IL.Core.Utils;
 
@@ -602,9 +604,72 @@ public class ArmV7KeyFunctionAddresses : BaseKeyFunctionAddresses
             && fileBacked;
     }
 
+    // Exact Unity 2018.4 / metadata 24.1 ARMv7 Object::Box helper used by
+    // the original Free Fire 1.62.2 client. The bytes are XOR-0x1F encoded
+    // in .text; the decoded ARM body consumes Il2CppClass* in r0 and a
+    // pointer to the value in r1, then returns the boxed object in r0.
+    private const ulong FreeFire1622ArmV7ObjectBoxAddress = 0x0079DD8C;
+    private const int FreeFire1622ArmV7ObjectBoxLength = 148;
+    private const string FreeFire1622ArmV7ObjectBoxSha256 =
+        "2795A3EB1D2A76FD1B14939CF09A793A087806AFEC85C3E876A50F0040C0C9C5";
+
+    internal static bool MatchesFreeFire1622ArmV7ObjectBoxFingerprint(
+        float metadataVersion, bool isArmV7, bool isLittleEndian,
+        ulong address, ReadOnlySpan<byte> raw)
+    {
+        if (metadataVersion != 24.1f || !isArmV7 || !isLittleEndian
+            || address != FreeFire1622ArmV7ObjectBoxAddress
+            || raw.Length != FreeFire1622ArmV7ObjectBoxLength)
+            return false;
+
+        Span<byte> decoded = stackalloc byte[FreeFire1622ArmV7ObjectBoxLength];
+        for (var i = 0; i < decoded.Length; i++)
+            decoded[i] = (byte)(raw[i] ^ 0x1F);
+
+        using var sha256 = SHA256.Create();
+        var digest = BitConverter.ToString(sha256.ComputeHash(decoded.ToArray())).Replace("-", string.Empty);
+        return string.Equals(digest, FreeFire1622ArmV7ObjectBoxSha256, StringComparison.Ordinal);
+    }
+
+    private void TryResolveFreeFire1622ArmV7ObjectBox()
+    {
+        if (il2cpp_vm_object_box != 0
+            || _appContext.InstructionSet is not ArmV7InstructionSet
+            || !_appContext.Binary.is32Bit
+            || !_appContext.Binary.IsLittleEndian
+            || _appContext.MetadataVersion != 24.1f
+            || !_appContext.Binary.TryMapVirtualAddressToRaw(
+                FreeFire1622ArmV7ObjectBoxAddress, out var rawOffset))
+            return;
+
+        var binary = _appContext.Binary;
+        if (rawOffset < 0 || rawOffset > binary.RawLength - FreeFire1622ArmV7ObjectBoxLength)
+            return;
+
+        var raw = binary.GetRawBinaryContent().Slice(
+            (int)rawOffset, FreeFire1622ArmV7ObjectBoxLength);
+        if (!MatchesFreeFire1622ArmV7ObjectBoxFingerprint(
+                _appContext.MetadataVersion,
+                isArmV7: true,
+                binary.IsLittleEndian,
+                FreeFire1622ArmV7ObjectBoxAddress,
+                raw))
+            return;
+
+        // KeyFunctionRecovery already lowers il2cpp_vm_object_box to the
+        // managed IL 'box' opcode. Register only after validating the exact
+        // exidx-bounded native body from the pinned game profile.
+        il2cpp_vm_object_box = FreeFire1622ArmV7ObjectBoxAddress;
+        Logger.InfoNewline(
+            $"[FFNOVA_ARMV7_OBJECT_BOX] Resolved il2cpp_vm_object_box=0x{il2cpp_vm_object_box:X}; "
+            + $"length={FreeFire1622ArmV7ObjectBoxLength}; decodedSha256={FreeFire1622ArmV7ObjectBoxSha256}; "
+            + "profile=Unity2018.4/metadata24.1/ARMv7/little-endian.");
+    }
+
     protected override void AttemptInstructionAnalysisAfterThunkResolution()
     {
         base.AttemptInstructionAnalysisAfterThunkResolution();
+        TryResolveFreeFire1622ArmV7ObjectBox();
         if (SzArrayNew != 0 || !_appContext.Binary.is32Bit || _appContext.MetadataVersion != 24.1f)
             return;
 

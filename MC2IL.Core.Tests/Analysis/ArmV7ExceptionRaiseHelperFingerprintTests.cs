@@ -1,0 +1,56 @@
+using System;
+using MC2IL.Core.Analysis;
+using NUnit.Framework;
+
+namespace MC2IL.Core.Tests.Analysis;
+
+public class ArmV7ExceptionRaiseHelperFingerprintTests
+{
+    // Exact 52-byte exidx-bounded body captured from the original Free Fire
+    // 1.62.2 libil2cpp.so in FFNOVA original-game recovery Run #62.
+    private static byte[] OriginalHelperBytes => new byte[] { 0x0F, 0x53, 0x32, 0xF6, 0x17, 0xAF, 0x92, 0xFD, 0x1F, 0x5F, 0xBF, 0xFE, 0xDB, 0xE0, 0xE0, 0xF4, 0x1B, 0x1F, 0xBF, 0xFC, 0x60, 0xA1, 0xE8, 0xF4, 0x0F, 0x0F, 0x80, 0xFA, 0x1F, 0x3F, 0xBF, 0xFC, 0x1F, 0x5F, 0x9F, 0xFA, 0x1E, 0x0F, 0x90, 0xFF, 0x10, 0xFF, 0xBF, 0xFE, 0x63, 0xA1, 0xE8, 0xF5, 0xAF, 0x0F, 0x66, 0x1C };
+
+    [Test]
+    public void AcceptsOnlyThePinnedFreeFire1622ArmV7ExceptionRaiseBody()
+    {
+        Assert.That(
+            ThrowHelperRecovery.MatchesFreeFire1622ArmV7ExceptionRaiseFingerprint(
+                24.1f, true, true, 0x0078F670UL, OriginalHelperBytes),
+            Is.True);
+    }
+
+    [Test]
+    public void RejectsDifferentMetadataVersionArchitectureEndianOrAddress()
+    {
+        var bytes = OriginalHelperBytes;
+
+        Assert.That(
+            ThrowHelperRecovery.MatchesFreeFire1622ArmV7ExceptionRaiseFingerprint(
+                24.0f, true, true, 0x0078F670UL, bytes),
+            Is.False);
+        Assert.That(
+            ThrowHelperRecovery.MatchesFreeFire1622ArmV7ExceptionRaiseFingerprint(
+                24.1f, false, true, 0x0078F670UL, bytes),
+            Is.False);
+        Assert.That(
+            ThrowHelperRecovery.MatchesFreeFire1622ArmV7ExceptionRaiseFingerprint(
+                24.1f, true, false, 0x0078F670UL, bytes),
+            Is.False);
+        Assert.That(
+            ThrowHelperRecovery.MatchesFreeFire1622ArmV7ExceptionRaiseFingerprint(
+                24.1f, true, true, 0x0078F671UL, bytes),
+            Is.False);
+    }
+
+    [Test]
+    public void RejectsAnyChangedNativeByte()
+    {
+        var bytes = OriginalHelperBytes;
+        bytes[17] ^= 0x01;
+
+        Assert.That(
+            ThrowHelperRecovery.MatchesFreeFire1622ArmV7ExceptionRaiseFingerprint(
+                24.1f, true, true, 0x0078F670UL, bytes),
+            Is.False);
+    }
+}
