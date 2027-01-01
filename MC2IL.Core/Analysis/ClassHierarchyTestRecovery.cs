@@ -384,7 +384,7 @@ internal static class ClassHierarchyTestRecovery
             instruction is
             {
                 OpCode: OpCode.Move,
-                Operands: [LocalVariable, TypeAnalysisContext targetType]
+                Operands: [LocalVariable targetClassLocal, TypeAnalysisContext targetType]
             }
             && targetType is
             {
@@ -393,7 +393,9 @@ internal static class ClassHierarchyTestRecovery
                 IsValueType: false,
                 GenericParameters.Count: 0
             }
-            && !targetType.IsDelegate).ToArray();
+            && !targetType.IsDelegate
+            && depthInstructions.Any(candidate =>
+                ReferenceEquals(LoadBase(candidate, hierarchyDepthOffset, 1), targetClassLocal))).ToArray();
 
         var objectClassLoads = depthInstructions.Where(instruction =>
             LoadBase(instruction, 0, pointerSize) != null).ToArray();
@@ -408,8 +410,7 @@ internal static class ClassHierarchyTestRecovery
 
         var receiver = LoadBase(objectClassLoad, 0, pointerSize);
         if (receiver?.Type is not { } receiverType
-            || !IlGenerator.IsManagedReference(receiverType)
-            || !MetadataResolver.IsSameType(objectClassLoad.Operands[0] is LocalVariable ? receiverType : receiverType, receiverType))
+            || !IlGenerator.IsManagedReference(receiverType))
             return;
 
         var targetDepthLoads = depthInstructions.Where(instruction =>
@@ -631,7 +632,7 @@ internal static class ClassHierarchyTestRecovery
             ]).ToArray();
 
         depthBlock.Instructions = keepDepth
-            .Concat([new Instruction(-1, OpCode.Jump, membershipBlock)])
+            .Concat([new Instruction(-1, OpCode.Jump, [membershipBlock])])
             .ToArray();
         graph.RemoveEdge(depthBlock, depthFailure);
         depthBlock.CalculateBlockType();
