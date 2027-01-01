@@ -883,7 +883,7 @@ internal static class ClassHierarchyTestRecovery
 
         bool ProvenReceiverFreeCallChain(MethodAnalysisContext target)
         {
-            if (target.UnderlyingPointer != targetPointer
+            if ((target.UnderlyingPointer & ~1UL) != targetPointer
                 || target.Name != "CheckAndAdjustLanguage"
                 || target.DeclaringType?.FullName != "COW.GameStartup"
                 || target.IsStatic
