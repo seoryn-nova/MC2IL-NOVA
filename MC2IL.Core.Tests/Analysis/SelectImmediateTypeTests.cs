@@ -18,6 +18,38 @@ public class SelectImmediateTypeTests
     }
 
     [Test]
+    public void Int32SelectRefinesStaleObjectDestination()
+    {
+        var destination = new LocalVariable("selected", new Register(null, "selected"), Types.SystemObjectType);
+        var condition = new LocalVariable("condition", new Register(null, "condition"), Types.SystemBooleanType);
+        var integer = new LocalVariable("integer", new Register(null, "integer"), Types.SystemInt32Type);
+        var select = new Instruction(-1, OpCode.Select,
+            destination, condition, integer, new Immediate(1));
+
+        var changed = LocalVariables.PropagateSelect(select);
+
+        Assert.That(changed, Is.True);
+        Assert.That(destination.Type, Is.SameAs(Types.SystemInt32Type));
+    }
+
+    [Test]
+    public void SelectDoesNotRefineSyntheticRuntimeHandleDestination()
+    {
+        var runtimeClass = new RuntimeClassTypeAnalysisContext(
+            Types.SystemObjectType, Types.SystemObjectType.DeclaringAssembly);
+        var destination = new LocalVariable("selected", new Register(null, "selected"), runtimeClass);
+        var condition = new LocalVariable("condition", new Register(null, "condition"), Types.SystemBooleanType);
+        var integer = new LocalVariable("integer", new Register(null, "integer"), Types.SystemInt32Type);
+        var select = new Instruction(-1, OpCode.Select,
+            destination, condition, integer, new Immediate(1));
+
+        var changed = LocalVariables.PropagateSelect(select);
+
+        Assert.That(changed, Is.False);
+        Assert.That(destination.Type, Is.SameAs(runtimeClass));
+    }
+
+    [Test]
     public void BooleanSelectAcceptsZeroFalseBranch()
     {
         var flag = new LocalVariable("flag", new Register(null, "flag"), Types.SystemBooleanType);
