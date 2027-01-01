@@ -675,25 +675,32 @@ public static class LocalVariables
             return true;
 
         if (produced == null || local.Type is not { } inferred
-            || MetadataResolver.IsSameType(inferred, produced))
-            return false;
-
-        // A declared call result is authoritative for the destination local even when ARM
-        // register reuse left an ordinary managed-reference type from an earlier value.
-        // Keep synthetic runtime handles/static storage and pointer bookkeeping untouched:
-        // those are semantic operands, not stale C# reference types.
-        if (IsRefinableStaleArithmeticReference(inferred))
-        {
-            local.Type = produced;
-            return true;
-        }
-
-        if (!CanJoinReferenceTypes(produced) || !CanJoinReferenceTypes(inferred)
+            || MetadataResolver.IsSameType(inferred, produced)
+            || !CanJoinReferenceTypes(produced) || !CanJoinReferenceTypes(inferred)
             || !produced.IsAssignableTo(inferred))
             return false;
 
         // The producer determines the type; a use such as UnityEngine.Object.op_Equality
         // only requires that the value be assignable to its parameter.
+        local.Type = produced;
+        return true;
+    }
+
+    // A managed call writes its declared return type to the destination register. On ARMv7,
+    // that register may previously have carried an unrelated ordinary object reference.
+    // Unlike generic field/use propagation, the resolved call signature is an authoritative
+    // producer contract, so the stale ordinary reference can be replaced. Synthetic runtime
+    // handles and static-storage markers are deliberately not eligible for this refinement.
+    private static bool PropagateCallResultType(LocalVariable local, TypeAnalysisContext? produced)
+    {
+        if (SetTypeIfUnknown(local, produced))
+            return true;
+
+        if (produced == null || local.Type is not { } inferred
+            || MetadataResolver.IsSameType(inferred, produced)
+            || !IsRefinableStaleArithmeticReference(inferred))
+            return false;
+
         local.Type = produced;
         return true;
     }
@@ -2095,7 +2102,7 @@ public static class LocalVariables
 
             var producedType = calledMethod.Name is ".ctor" or ".cctor" ? calledMethod.DeclaringType : calledMethod.ReturnType;
             if (producedType != method.AppContext.SystemTypes.SystemVoidType)
-                changed |= SetTypeIfUnknown(returnValue, producedType);
+                changed |= PropagateCallResultType(returnValue, producedType);
         }
         return changed;
     }
@@ -2136,7 +2143,7 @@ public static class LocalVariables
                 var producedType = calledMethod.Name is ".ctor" or ".cctor" ? calledMethod.DeclaringType : calledMethod.ReturnType;
 
                 if (producedType != calledMethod.AppContext.SystemTypes.SystemVoidType)
-                    changed |= PropagateProducedType(returnValue, producedType);
+                    changed |= PropagateCallResultType(returnValue, producedType);
             }
 
             // Call operands
