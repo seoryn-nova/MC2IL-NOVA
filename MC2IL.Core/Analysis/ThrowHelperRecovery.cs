@@ -24,12 +24,21 @@ public static class ThrowHelperRecovery
     private const ulong FreeFire1622ArmV7ExceptionRaiseAddress = 0x0078F670UL;
     private static readonly byte[] FreeFire1622ArmV7ExceptionRaiseBytes =
         new byte[] { 0x0F, 0x53, 0x32, 0xF6, 0x17, 0xAF, 0x92, 0xFD, 0x1F, 0x5F, 0xBF, 0xFE, 0xDB, 0xE0, 0xE0, 0xF4, 0x1B, 0x1F, 0xBF, 0xFC, 0x60, 0xA1, 0xE8, 0xF4, 0x0F, 0x0F, 0x80, 0xFA, 0x1F, 0x3F, 0xBF, 0xFC, 0x1F, 0x5F, 0x9F, 0xFA, 0x1E, 0x0F, 0x90, 0xFF, 0x10, 0xFF, 0xBF, 0xFE, 0x63, 0xA1, 0xE8, 0xF5, 0xAF, 0x0F, 0x66, 0x1C };
+ 
+    // Free Fire 1.62.2 ARMv7's 72-byte factory reads the literal
+    // "ArrayTypeMismatchException", resolves the class, and returns the new
+    // exception object to the following 0x78F670 raise helper.
+    private const ulong FreeFire1622ArmV7ArrayTypeMismatchFactoryAddress = 0x00790DD8UL;
+    private static readonly byte[] FreeFire1622ArmV7ArrayTypeMismatchFactoryBytes =
+        new byte[] { 0x10, 0x4C, 0x2D, 0xE9, 0x08, 0xB0, 0x8D, 0xE2, 0x18, 0x00, 0x9F, 0xE5, 0x00, 0x40, 0x8F, 0xE0, 0xA0, 0x21, 0x00, 0xEB, 0x10, 0x20, 0x8F, 0xE2, 0x04, 0x10, 0xA0, 0xE1, 0x00, 0x30, 0xA0, 0xE3, 0x10, 0x4C, 0xBD, 0xE8, 0x30, 0xFD, 0xFF, 0xEA, 0x9D, 0xDA, 0xF1, 0x02, 0x41, 0x72, 0x72, 0x61, 0x79, 0x54, 0x79, 0x70, 0x65, 0x4D, 0x69, 0x73, 0x6D, 0x61, 0x74, 0x63, 0x68, 0x45, 0x78, 0x63, 0x65, 0x70, 0x74, 0x69, 0x6F, 0x6E, 0x00, 0x00 };
 
     public static TypeAnalysisContext? GetThrownException(ApplicationAnalysisContext appContext, ulong address)
     {
         if (!appContext.ThrowHelperNamesByAddress.TryGetValue(address, out var name))
         {
-            name = ResolveName(appContext, address, 0, []);
+            name = MatchesFreeFire1622ArmV7ArrayTypeMismatchFactoryHelper(appContext, address)
+                ? "System.ArrayTypeMismatchException"
+                : ResolveName(appContext, address, 0, []);
             appContext.ThrowHelperNamesByAddress.TryAdd(address, name);
         }
 
@@ -83,6 +92,18 @@ public static class ThrowHelperRecovery
         return result;
     }
 
+    internal static bool ShouldDeferFreeFire1622CastRaiser(
+        float metadataVersion, bool isArmV7, ulong methodPointer, ulong target)
+    {
+        var nativeMethodPointer = methodPointer & ~1UL;
+        var isLoadPendingGame = nativeMethodPointer == 0x01F640F4UL;
+        var isCOWGameEntryAwake = nativeMethodPointer == 0x00A11110UL;
+        return metadataVersion == 24.1f
+            && isArmV7
+            && (isLoadPendingGame || isCOWGameEntryAwake)
+            && (target & ~1UL) == FreeFire1622ArmV7ExceptionRaiseAddress;
+    }
+
     internal static bool MatchesFreeFire1622ArmV7ExceptionRaiseFingerprint(
         float metadataVersion, bool isArmV7, bool isLittleEndian, ulong address, byte[] functionBytes)
         => metadataVersion == 24.1f
@@ -90,6 +111,41 @@ public static class ThrowHelperRecovery
             && isLittleEndian
             && address == FreeFire1622ArmV7ExceptionRaiseAddress
             && ByteArraysEqual(functionBytes, FreeFire1622ArmV7ExceptionRaiseBytes);
+
+
+    internal static bool MatchesFreeFire1622ArmV7ArrayTypeMismatchFactoryFingerprint(
+        float metadataVersion, bool isArmV7, bool isLittleEndian, ulong address, byte[] functionBytes)
+        => metadataVersion == 24.1f
+            && isArmV7
+            && isLittleEndian
+            && address == FreeFire1622ArmV7ArrayTypeMismatchFactoryAddress
+            && ByteArraysEqual(functionBytes, FreeFire1622ArmV7ArrayTypeMismatchFactoryBytes);
+
+    private static bool MatchesFreeFire1622ArmV7ArrayTypeMismatchFactoryHelper(
+        ApplicationAnalysisContext appContext, ulong address)
+    {
+        if (appContext.InstructionSet is not ArmV7InstructionSet
+            || appContext.MetadataVersion != 24.1f
+            || !appContext.Binary.IsLittleEndian
+            || address != FreeFire1622ArmV7ArrayTypeMismatchFactoryAddress
+            || !appContext.Binary.TryMapVirtualAddressToRaw(address, out var rawOffset))
+            return false;
+
+        var content = appContext.Binary.GetRawBinaryContent();
+        if (rawOffset < 0 || rawOffset > content.Length - FreeFire1622ArmV7ArrayTypeMismatchFactoryBytes.Length)
+            return false;
+
+        var functionBytes = new byte[FreeFire1622ArmV7ArrayTypeMismatchFactoryBytes.Length];
+        for (var i = 0; i < functionBytes.Length; i++)
+            functionBytes[i] = content[(int)rawOffset + i];
+
+        return MatchesFreeFire1622ArmV7ArrayTypeMismatchFactoryFingerprint(
+            appContext.MetadataVersion,
+            isArmV7: true,
+            appContext.Binary.IsLittleEndian,
+            address,
+            functionBytes);
+    }
 
     private static bool ByteArraysEqual(byte[] left, byte[] right)
     {

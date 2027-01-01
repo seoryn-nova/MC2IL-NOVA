@@ -1122,12 +1122,15 @@ public static class LocalVariables
     }
 
     private static TypeAnalysisContext? IntegerResultType(IOperand operand, MethodAnalysisContext method)
+        => IntegerResultType(operand, method.AppContext.SystemTypes);
+
+    private static TypeAnalysisContext? IntegerResultType(IOperand operand, SystemTypesContext types)
     {
         var type = operand switch
         {
             LocalVariable { Type: { } localType } => localType,
             FieldReference field => field.Field.FieldType,
-            ArrayLength => method.AppContext.SystemTypes.SystemInt32Type,
+            ArrayLength => types.SystemInt32Type,
             _ => null,
         };
 
@@ -1137,10 +1140,10 @@ public static class LocalVariables
         return type?.FullName switch
         {
             "System.Byte" or "System.SByte" or "System.Int16" or "System.UInt16"
-                or "System.Int32" or "System.Char" => method.AppContext.SystemTypes.SystemInt32Type,
-            "System.UInt32" => method.AppContext.SystemTypes.SystemUInt32Type,
-            "System.Int64" => method.AppContext.SystemTypes.SystemInt64Type,
-            "System.UInt64" => method.AppContext.SystemTypes.SystemUInt64Type,
+                or "System.Int32" or "System.Char" => types.SystemInt32Type,
+            "System.UInt32" => types.SystemUInt32Type,
+            "System.Int64" => types.SystemInt64Type,
+            "System.UInt64" => types.SystemUInt64Type,
             _ => null,
         };
     }
@@ -1330,6 +1333,25 @@ public static class LocalVariables
 
         var knownInputs = inputs.Where(input => input.Type != null).ToArray();
 
+        // ARMv7 switch/state values can pass through several untyped register phis before
+        // reaching 32-bit CMP instructions. If every reaching definition is a small immediate
+        // (or another phi with the same proof), and every use is a 32-bit comparison against
+        // a non-zero small immediate, the value is an Int32, not an unknown object reference.
+        if (destination.Type == null && graph != null && method != null
+            && TryInferArmV7ImmediateComparisonPhi(
+                phi, definitions, graph.Instructions, method.AppContext.SystemTypes))
+            return true;
+
+        // A small ARMv7 enum value can be selected into a core register and masked
+        // before being passed to a managed method. This is a scalar I4 value even
+        // when the And destination is already typed as an enum. Do not let the
+        // untyped incoming Phi be emitted as an object local.
+        if (destination.Type == null && method != null
+            && TryInferArmV7ImmediateMaskPhi(
+                phi, definitions, graph?.Instructions ?? [], method.AppContext.SystemTypes,
+                method.AppContext.Binary.is32Bit))
+            return true;
+
         // Forward: require every input to be known. For references, their nearest common class
         // base is a safe join and preserves inherited field/method resolution after a branch.
         if (destination.Type == null)
@@ -1393,6 +1415,194 @@ public static class LocalVariables
         foreach (var input in inputs)
             changed |= SetTypeIfUnknown(input, destinationType);
         return changed;
+    }
+
+    internal static bool TryInferArmV7ImmediateComparisonPhi(
+        Instruction phi,
+        IReadOnlyDictionary<LocalVariable, Instruction?> definitions,
+        IReadOnlyList<Instruction> instructions,
+        SystemTypesContext types)
+    {
+        if (phi.OpCode != OpCode.Phi
+            || phi.Operands.FirstOrDefault() is not LocalVariable destination
+            || destination.Type != null)
+            return false;
+
+        // This inference is intentionally restricted to a switch-like value whose every
+        // direct use is a 32-bit compare. A pointer/reference used for field access, calls,
+        // memory addressing, or arbitrary arithmetic cannot satisfy this condition.
+        var consumers = instructions.Where(instruction => instruction != phi
+            && DeadCodeEliminator.UsedLocals(instruction)
+                .Any(local => ReferenceEquals(local, destination)))
+            .ToArray();
+        if (consumers.Length == 0
+            || consumers.Any(instruction =>
+                instruction.OperandWidth != 32
+                || instruction.OpCode is < OpCode.CheckEqual or > OpCode.CheckLessOrEqualUnsigned))
+            return false;
+
+        var hasNonZeroSwitchConstant = consumers.Any(instruction =>
+            instruction.Operands.Skip(1).OfType<Immediate>()
+                .Any(immediate => immediate.Value is >= -32768 and <= 32767 && immediate.Value != 0));
+        if (!hasNonZeroSwitchConstant)
+            return false;
+
+        var inferredLocals = new HashSet<LocalVariable>();
+        var completed = new HashSet<LocalVariable>();
+        var visiting = new HashSet<LocalVariable>();
+        var constants = new List<long>();
+
+        bool Collect(IOperand operand)
+        {
+            if (operand is Immediate immediate)
+            {
+                if (immediate.Value is < -32768 or > 32767)
+                    return false;
+                constants.Add(immediate.Value);
+                return true;
+            }
+
+            if (operand is not LocalVariable local)
+                return false;
+
+            if (local.Type != null)
+                return local.Type == types.SystemInt32Type;
+
+            if (completed.Contains(local))
+                return true;
+            if (!visiting.Add(local)
+                || !definitions.TryGetValue(local, out var definition)
+                || definition == null
+                || !ReferenceEquals(definition.Destination, local))
+                return false;
+
+            inferredLocals.Add(local);
+            bool valid;
+            if (definition is { OpCode: OpCode.Move, Operands.Count: 2 }
+                && definition.Operands[1] is Immediate moveValue)
+            {
+                valid = Collect(moveValue);
+            }
+            else if (definition is { OpCode: OpCode.Phi, Operands.Count: >= 2 })
+            {
+                valid = definition.Operands.Skip(1).All(Collect);
+            }
+            else
+            {
+                valid = false;
+            }
+
+            visiting.Remove(local);
+            if (valid)
+                completed.Add(local);
+            return valid;
+        }
+
+        if (!phi.Operands.Skip(1).All(Collect)
+            || constants.Count == 0
+            || !constants.Any(value => value != 0))
+            return false;
+
+        // All upstream definitions have been proven to be small scalar constants; type every
+        // node in the chain together so the Phi cannot be split into object-typed copies later.
+        foreach (var local in inferredLocals)
+            local.Type = types.SystemInt32Type;
+        destination.Type = types.SystemInt32Type;
+        return true;
+    }
+
+    internal static bool TryInferArmV7ImmediateMaskPhi(
+        Instruction phi,
+        IReadOnlyDictionary<LocalVariable, Instruction?> definitions,
+        IReadOnlyList<Instruction> instructions,
+        SystemTypesContext types,
+        bool is32Bit)
+    {
+        if (!is32Bit
+            || phi.OpCode != OpCode.Phi
+            || phi.Operands.FirstOrDefault() is not LocalVariable destination
+            || destination.Type != null
+            || phi.Operands.Count < 2)
+            return false;
+
+        var consumers = instructions.Where(instruction => instruction != phi
+            && DeadCodeEliminator.UsedLocals(instruction)
+                .Any(local => ReferenceEquals(local, destination)))
+            .ToArray();
+
+        // Accept only a 32-bit And that masks this exact value by a byte-sized
+        // literal and writes a value whose managed type is integral (including
+        // an enum with an integral underlying type). Any other consumer rejects
+        // the inference, especially calls and memory/field address operations.
+        if (consumers.Length == 0
+            || consumers.Any(instruction =>
+                instruction is not
+                {
+                    OpCode: OpCode.And,
+                    OperandWidth: 32,
+                    Operands: [var result, LocalVariable source, Immediate mask]
+                }
+                || !ReferenceEquals(source, destination)
+                || mask.Value is < 0 or > 255
+                || IntegerResultType(result, types) == null))
+            return false;
+
+        var inferredLocals = new HashSet<LocalVariable>();
+        var completed = new HashSet<LocalVariable>();
+        var visiting = new HashSet<LocalVariable>();
+        var constants = new List<long>();
+
+        bool Collect(IOperand operand)
+        {
+            if (operand is Immediate immediate)
+            {
+                if (immediate.Value is < 0 or > 255)
+                    return false;
+                constants.Add(immediate.Value);
+                return true;
+            }
+
+            if (operand is not LocalVariable local)
+                return false;
+
+            if (local.Type != null)
+                return IntegerResultType(local, types) == types.SystemInt32Type;
+
+            if (completed.Contains(local))
+                return true;
+            if (!visiting.Add(local)
+                || !definitions.TryGetValue(local, out var definition)
+                || definition == null
+                || !ReferenceEquals(definition.Destination, local))
+                return false;
+
+            inferredLocals.Add(local);
+            var valid = false;
+            if (definition is { OpCode: OpCode.Move, Operands.Count: 2 }
+                && definition.Operands[1] is Immediate moveValue)
+            {
+                valid = Collect(moveValue);
+            }
+            else if (definition is { OpCode: OpCode.Phi, Operands.Count: >= 2 })
+            {
+                valid = definition.Operands.Skip(1).All(Collect);
+            }
+
+            visiting.Remove(local);
+            if (valid)
+                completed.Add(local);
+            return valid;
+        }
+
+        if (!phi.Operands.Skip(1).All(Collect)
+            || constants.Count == 0
+            || !constants.Any(value => value != 0))
+            return false;
+
+        foreach (var local in inferredLocals)
+            local.Type = types.SystemInt32Type;
+        destination.Type = types.SystemInt32Type;
+        return true;
     }
 
     // Immediate is stored as a signed 64-bit value, while native 32-bit unsigned constants

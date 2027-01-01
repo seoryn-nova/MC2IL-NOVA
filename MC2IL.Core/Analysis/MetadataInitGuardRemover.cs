@@ -38,6 +38,14 @@ public static class MetadataInitGuardRemover
     private const string ArmV7ClassInitHelperSha256 =
         "34FAAFA921CB7142F51A964665016284212B8E8D30D381FAA88D17E23174B44E";
 
+    // Generic-class initialization wrapper used by the original Free Fire
+    // 1.62.2 codegen path. This 56-byte helper is also XOR-0x1F encoded and
+    // performs metadata initialization before invoking the class cctor.
+    private const ulong ArmV7GenericClassInitHelperAddress = 0x0075B2C8;
+    private const int ArmV7GenericClassInitHelperLength = 56;
+    private const string ArmV7GenericClassInitHelperSha256 =
+        "21F319D94EBAFBEF88B6BD698445740442CB38135DC9411BA18E090FD559A1B0";
+
     // Byte holding Il2CppClass's bitfield, of which bit 0 is initialized_and_no_error.
     // TODO this is almost certainly not correct on every version... but which?
     private const long InitialisedFlagOffset64 = 0x135;
@@ -123,10 +131,30 @@ public static class MetadataInitGuardRemover
                 "GCommon.GameEngine+<LoadLoadingScene>c__Iterator1" => method.Name == "MoveNext",
                 "GCommon.GameEngine+<LoadPreloadResource>c__Iterator2" => method.Name == "MoveNext",
                 "GCommon.GameEngine+<CleanAssets>c__Iterator0" => method.Name == "MoveNext",
+                "GCommon.ConfigDataManager" => method.Name is "GetDataItemKey" or "GetData"
+                    or "ParseCSV" or "ParseCSVCapSize" or "LoadCSV" or "LoadCSVCapSize",
                 _ => false,
             },
             metadataVersion: method.AppContext.MetadataVersion,
             classInitHelperFingerprintVerified: classInitHelperFingerprintVerified);
+
+
+    // Field/type propagation turns the same static storage loads into FieldReferences.
+    // Re-run the narrow ARMv7 cctor guard recognizer once at that point so it can prove
+    // duplicated slow-path reads against the actual managed field identity.
+    internal static bool RemoveVerifiedArmV7CctorGuardsAfterFieldResolution(MethodAnalysisContext method)
+    {
+        if (method.AppContext.MetadataVersion != 24.1f
+            || method.AppContext.InstructionSet is not ArmV7InstructionSet
+            || !method.AppContext.Binary.is32Bit
+            || !HasArmV7ClassInitHelperFingerprint(method))
+            return false;
+
+        var before = method.ControlFlowGraph!.Blocks.Count;
+        RemoveArmV7CctorGuards(method, hasCctorFlagOffset: 0xBF, cctorFinishedOffset: 0x70,
+            classInitHelperFingerprintVerified: true);
+        return method.ControlFlowGraph.Blocks.Count < before;
+    }
 
     private static void RemoveArmV7CctorGuardsCore(
         ISILControlFlowGraph cfg, long hasCctorFlagOffset, long cctorFinishedOffset,
@@ -171,7 +199,26 @@ public static class MetadataInitGuardRemover
             Console.WriteLine($"[ARMV7_CCTOR_TARGETS] validated={string.Join(",", rawClassInitTargets.Select(target => $"0x{target:X}"))}");
 
         var discardedLoads = new HashSet<Instruction>();
-        foreach (var guard in cfg.Blocks.ToArray())
+        // A nested cctor_finished-only guard can be removed before its enclosing
+        // has_cctor guard is visited. Keep the exact class pointer proof so the
+        // outer guard can be collapsed only when both paths now reach the same merge.
+        var verifiedFinishedOnlyClassPointers = new Dictionary<Block, LocalVariable>();
+
+        bool IsRecognizedHasCctorGuard(Block block) =>
+            block.Successors.Count == 2
+            && block.Instructions.LastOrDefault() is
+                { OpCode: OpCode.ConditionalJump, Operands: [_, LocalVariable branchCondition] }
+            && TryGetArmV7HasCctorFlagTest(branchCondition, definitions, hasCctorFlagOffset,
+                allowVerifiedUnity2018HalfwordFlag, out _, out _, out _);
+
+        // Process finished-only guards before has_cctor guards. This makes the
+        // verified continuation proof independent of CFG block enumeration order:
+        // an outer guard must never be visited before its nested finished-only path.
+        var orderedGuards = cfg.Blocks.ToArray()
+            .OrderBy(block => IsRecognizedHasCctorGuard(block) ? 1 : 0)
+            .ThenBy(block => block.ID)
+            .ToArray();
+        foreach (var guard in orderedGuards)
         {
             void TraceSkip(string reason)
             {
@@ -181,6 +228,22 @@ public static class MetadataInitGuardRemover
                 skippedGuardReasons[reason] = skippedGuardReasons.TryGetValue(reason, out var count)
                     ? count + 1
                     : 1;
+
+                // Trace only rejected blocks that actually inspect the verified
+                // has_cctor byte/halfword. These are the remaining raw native
+                // class-pointer paths in COWGameEntry.Awake.
+                var hasClassFlagRead = guard.Instructions.Any(instruction =>
+                    instruction.Operands.OfType<MemoryOperand>().Any(memory =>
+                        memory.Addend == hasCctorFlagOffset
+                        || metadataVersion == 24.1f
+                            && classInitHelperFingerprintVerified
+                            && memory.Addend == hasCctorFlagOffset - 1));
+                if (hasClassFlagRead)
+                    Console.WriteLine(
+                        $"[ARMV7_CCTOR_GUARD_SKIP_DETAIL] guard=B{guard.ID}; reason={reason}; "
+                        + $"pred=[{string.Join(",", guard.Predecessors.Select(block => block.ID))}]; "
+                        + $"succ=[{string.Join(",", guard.Successors.Select(block => block.ID))}]; "
+                        + $"ops={string.Join(" || ", guard.Instructions.Select(instruction => instruction.ToString()))}");
             }
 
             if (guard.Successors.Count != 2
@@ -200,6 +263,11 @@ public static class MetadataInitGuardRemover
                         cfg, guard, condition, definitions, cctorFinishedOffset,
                         rawClassInitTargets, out var finishedOnlyLoad, out var finishedOnlyReason))
                 {
+                    if (finishedOnlyLoad.Operands is [_, MemoryOperand
+                            { Base: LocalVariable initializedClass, Index: null, Scale: 0,
+                                Addend: var initializedOffset }]
+                        && initializedOffset == cctorFinishedOffset)
+                        verifiedFinishedOnlyClassPointers[guard] = initializedClass;
                     if (traceTarget)
                         Console.WriteLine($"[ARMV7_CCTOR_FINISHED_ONLY_REMOVE] guard={guard.ID}; load={finishedOnlyLoad}; reason={finishedOnlyReason}");
                     discardedLoads.Add(finishedOnlyLoad);
@@ -247,6 +315,36 @@ public static class MetadataInitGuardRemover
                 || finishedCheck.Instructions.LastOrDefault() is not
                     { OpCode: OpCode.ConditionalJump, Operands: [Block ready, LocalVariable finished] } branch)
             {
+                if (verifiedFinishedOnlyClassPointers.TryGetValue(finishedCheck, out var initializedClass)
+                    && IsVerifiedArmV7FinishedOnlyContinuation(
+                        guard, finishedCheck, merge, klass, initializedClass, definitions,
+                        cctorFinishedOffset, out var excisionMerge, out var continuation))
+                {
+                    HashSet<Block> finishedOnlyRegion = [finishedCheck];
+                    if (!HasEscapingValues(cfg, finishedOnlyRegion, excisionMerge))
+                    {
+                        if (traceTarget)
+                            Console.WriteLine(
+                                $"[ARMV7_CCTOR_OUTER_GUARD_REMOVE_AFTER_FINISHED_ONLY] guard=B{guard.ID}; "
+                                + $"finished=B{finishedCheck.ID}; merge=B{merge.ID}; class={klass}");
+                        Excise(cfg, guard, finishedCheck, excisionMerge,
+                            finishedOnlyRegion, continuation);
+                        discardedLoads.Add(flagLoad);
+                        removedGuardCount++;
+                        continue;
+                    }
+
+                    TraceSkip($"verified-finished-only-continuation-has-escaping-values finished=B{finishedCheck.ID}");
+                }
+
+                if (traceTarget)
+                    Console.WriteLine(
+                        $"[ARMV7_CCTOR_FINISHED_CHECK_SKIP] guard=B{guard.ID}; condition={condition}; "
+                        + $"trueWhenSet={trueWhenSet}; branchTarget=B{candidateMerge.ID}; selectedMerge=B{merge.ID}; "
+                        + $"finishedCheck=B{finishedCheck.ID}; finishedPred=[{string.Join(",", finishedCheck.Predecessors.Select(block => block.ID))}]; "
+                        + $"finishedSucc=[{string.Join(",", finishedCheck.Successors.Select(block => block.ID))}]; "
+                        + $"finishedTerminator={finishedCheck.Instructions.LastOrDefault()}; "
+                        + $"finishedOps={string.Join(" || ", finishedCheck.Instructions.Select(instruction => instruction.ToString()))}");
                 TraceSkip($"finished-check-successors-or-branch-invalid count={finishedCheck.Successors.Count}");
                 continue;
             }
@@ -314,11 +412,36 @@ public static class MetadataInitGuardRemover
                 classInitHelperFingerprintVerified
                     && IsEquivalentStaticFieldReload(candidate, guard, merge, [slow], definitions, klass);
 
+            // The exact same-field/null-check proof is narrower than generic region
+            // collection. Run it first: generic collection can succeed even when the
+            // path has no remaining Class::Init call, or can later reject on phi
+            // values that this proof explicitly validates and repairs.
+            if (TryRemoveArmV7DuplicateStaticFieldCctorSlowPath(
+                    cfg, guard, finishedCheck, slow, merge, klass, definitions,
+                    classInitHelperFingerprintVerified, flagLoad, discardedLoads, traceTarget,
+                    out var duplicateFieldReason))
+            {
+                removedGuardCount++;
+                if (traceTarget)
+                    Console.WriteLine(
+                        $"[ARMV7_CCTOR_DUPLICATE_STATIC_FIELD_REMOVE] guard=B{guard.ID}; "
+                        + $"finished=B{finishedCheck.ID}; slow=B{slow.ID}; merge=B{merge.ID}; "
+                        + $"class={klass}; proof={duplicateFieldReason}");
+                continue;
+            }
+
             var regionCollected = TryCollectRegion(cfg, finishedCheck, slow, merge, false, null, null, out var region,
                 additionalClassInitCall: IsValidatedRawClassInitCall,
                 additionalRuntimeMemoryLoad: candidate =>
                     IsVerifiedClassInitFinishedRead(candidate)
-                    || IsEquivalentVerifiedStaticFieldsReload(candidate));
+                    || IsEquivalentVerifiedStaticFieldsReload(candidate),
+                diagnostic: detail =>
+                {
+                    if (traceTarget)
+                        Console.WriteLine(
+                            $"[ARMV7_CCTOR_REGION_DIAGNOSTIC] guard=B{guard.ID}; finished=B{finishedCheck.ID}; "
+                            + $"slow=B{slow.ID}; merge=B{merge.ID}; class={klass}; detail={detail}");
+                });
             if (!regionCollected)
             {
                 TraceSkip($"initializer-region-rejected slow={slow.ID}; classInitFingerprint={classInitHelperFingerprintVerified}");
@@ -363,6 +486,148 @@ public static class MetadataInitGuardRemover
         }
     }
 
+    internal static bool IsVerifiedArmV7FinishedOnlyContinuation(
+        Block outerGuard, Block finishedOnlyCheck, Block directFastPath,
+        LocalVariable classPointer, LocalVariable initializedClass,
+        Dictionary<LocalVariable, Instruction> definitions,
+        long cctorFinishedOffset,
+        out Block excisionMerge,
+        out Block? continuation)
+    {
+        excisionMerge = null!;
+        continuation = null;
+
+        // Narrow trace for the real Unity 2018.4 finished-only shape. This
+        // reports which proof clause rejected B176 without weakening any rule.
+        var traceFinishedRead = finishedOnlyCheck.Instructions.Any(instruction =>
+            instruction is { OpCode: OpCode.Move, MemoryAccessSize: 4, Operands:
+                [LocalVariable, MemoryOperand { Index: null, Scale: 0, Addend: var offset }] }
+            && offset == cctorFinishedOffset);
+        bool Reject(string reason)
+        {
+            if (traceFinishedRead)
+                Console.WriteLine(
+                    $"[ARMV7_CCTOR_CONTINUATION_PROOF] reject={reason}; outer=B{outerGuard.ID}; "
+                    + $"finished=B{finishedOnlyCheck.ID}; fast=B{directFastPath.ID}; "
+                    + $"outerPred=[{string.Join(",", outerGuard.Predecessors.Select(x => x.ID))}]; "
+                    + $"outerSucc=[{string.Join(",", outerGuard.Successors.Select(x => x.ID))}]; "
+                    + $"finishedPred=[{string.Join(",", finishedOnlyCheck.Predecessors.Select(x => x.ID))}]; "
+                    + $"finishedSucc=[{string.Join(",", finishedOnlyCheck.Successors.Select(x => x.ID))}]; "
+                    + $"fastPred=[{string.Join(",", directFastPath.Predecessors.Select(x => x.ID))}]; "
+                    + $"fastSucc=[{string.Join(",", directFastPath.Successors.Select(x => x.ID))}]; "
+                    + $"class={classPointer}; initialized={initializedClass}; "
+                    + $"sameClass={ReferenceEquals(FollowCopies(classPointer, definitions), FollowCopies(initializedClass, definitions))}; "
+                    + $"finishedOps={string.Join(" || ", finishedOnlyCheck.Instructions.Select(x => x.ToString()))}; "
+                    + $"fastOps={string.Join(" || ", directFastPath.Instructions.Select(x => x.ToString()))}");
+            return false;
+        }
+
+        if (!ReferenceEquals(
+                FollowCopies(classPointer, definitions),
+                FollowCopies(initializedClass, definitions)))
+            return Reject("class-pointer-mismatch");
+        if (outerGuard.Successors.Count != 2
+            || !outerGuard.Successors.Contains(finishedOnlyCheck)
+            || !outerGuard.Successors.Contains(directFastPath))
+            return Reject("outer-guard-edges");
+        if (finishedOnlyCheck.Predecessors is not [var predecessor]
+            || !ReferenceEquals(predecessor, outerGuard))
+            return Reject("finished-predecessor");
+
+        if (finishedOnlyCheck.Successors is [var directSuccessor]
+            && ReferenceEquals(directSuccessor, directFastPath)
+            && IsArmV7FinishedOnlyJumpBlock(
+                finishedOnlyCheck, directFastPath, classPointer,
+                cctorFinishedOffset, definitions, requireFinishedRead: false))
+        {
+            excisionMerge = directFastPath;
+            if (traceFinishedRead)
+                Console.WriteLine($"[ARMV7_CCTOR_CONTINUATION_PROOF] accept=direct; outer=B{outerGuard.ID}; finished=B{finishedOnlyCheck.ID}");
+            return true;
+        }
+
+        if (!directFastPath.Predecessors.Contains(outerGuard))
+            return Reject("fast-path-does-not-keep-outer-edge");
+        if (directFastPath.Successors is not [var readyTarget])
+            return Reject("fast-path-successor-count");
+        if (finishedOnlyCheck.Successors is not [var finishedTarget]
+            || !ReferenceEquals(finishedTarget, readyTarget))
+            return Reject("finished-and-fast-target-mismatch");
+        if (!IsArmV7UnconditionalJumpTo(directFastPath, readyTarget))
+            return Reject("fast-path-not-unconditional-jump-to-ready");
+        if (!IsArmV7FinishedOnlyJumpBlock(
+                finishedOnlyCheck, readyTarget, classPointer,
+                cctorFinishedOffset, definitions, requireFinishedRead: true))
+            return Reject("finished-block-not-exact-read-and-local-only");
+        
+        excisionMerge = readyTarget;
+        continuation = directFastPath;
+        if (traceFinishedRead)
+            Console.WriteLine(
+                $"[ARMV7_CCTOR_CONTINUATION_PROOF] accept=converged; outer=B{outerGuard.ID}; "
+                + $"finished=B{finishedOnlyCheck.ID}; ready=B{readyTarget.ID}; fast=B{directFastPath.ID}");
+        return true;
+    }
+
+    private static bool IsArmV7UnconditionalJumpTo(Block block, Block target)
+        => block.Instructions.LastOrDefault() is
+            { OpCode: OpCode.Jump, Operands: [Block jumpTarget] }
+            && ReferenceEquals(jumpTarget, target);
+
+    private static bool IsArmV7FinishedOnlyJumpBlock(
+        Block block,
+        Block target,
+        LocalVariable classPointer,
+        long cctorFinishedOffset,
+        Dictionary<LocalVariable, Instruction> definitions,
+        bool requireFinishedRead)
+    {
+        if (block.Instructions.LastOrDefault() is not
+                { OpCode: OpCode.Jump, Operands: [Block jumpTarget] }
+            || !ReferenceEquals(jumpTarget, target))
+            return false;
+
+        var finishedReadCount = 0;
+        for (var i = 0; i < block.Instructions.Count - 1; i++)
+        {
+            var instruction = block.Instructions[i];
+            if (instruction.OpCode == OpCode.Nop)
+                continue;
+
+            // A memory Move is not covered by IsSideEffectFree: recognize the
+            // one proven cctor_finished read first, and reject every other memory
+            // access rather than accidentally treating a load as a local copy.
+            if (instruction is
+                {
+                    OpCode: OpCode.Move,
+                    MemoryAccessSize: 4,
+                    Operands: [LocalVariable, MemoryOperand
+                        {
+                            Base: LocalVariable fieldClass,
+                            Index: null,
+                            Scale: 0,
+                            Addend: var fieldOffset
+                        }]
+                })
+            {
+                if (fieldOffset != cctorFinishedOffset
+                    || !ReferenceEquals(
+                        FollowCopies(fieldClass, definitions),
+                        FollowCopies(classPointer, definitions))
+                    || ++finishedReadCount > 1)
+                    return false;
+
+                continue;
+            }
+
+            if (instruction is { OpCode: OpCode.Move, Operands: [LocalVariable, MemoryOperand] }
+                || !IsSideEffectFree(instruction))
+                return false;
+        }
+
+        return requireFinishedRead ? finishedReadCount == 1 : finishedReadCount <= 1;
+    }
+
     internal static HashSet<ulong> FindArmV7ClassInitTargets(
         ISILControlFlowGraph cfg, Dictionary<LocalVariable, Instruction> definitions,
         long hasCctorFlagOffset, long cctorFinishedOffset,
@@ -399,6 +664,296 @@ public static class MetadataInitGuardRemover
         // exact values tested by the surrounding guard. If several such paths exist,
         // their common target is retained as additional corroboration.
         return new HashSet<ulong>(matches.Where(pair => pair.Value.Count >= 1).Select(pair => pair.Key));
+    }
+
+    private static bool TryRemoveArmV7DuplicateStaticFieldCctorSlowPath(
+        ISILControlFlowGraph cfg,
+        Block guard,
+        Block finishedCheck,
+        Block slow,
+        Block merge,
+        LocalVariable klass,
+        Dictionary<LocalVariable, Instruction> definitions,
+        bool classInitHelperFingerprintVerified,
+        Instruction flagLoad,
+        HashSet<Instruction> discardedLoads,
+        bool traceTarget,
+        out string proof)
+    {
+        proof = string.Empty;
+        bool Reject(string reason)
+        {
+            if (traceTarget)
+                Console.WriteLine($"[ARMV7_DUPLICATE_CCTOR_PROOF_REJECT] {reason}");
+            return false;
+        }
+        if (!classInitHelperFingerprintVerified
+            || klass.Type is not RuntimeClassTypeAnalysisContext runtimeClass
+            || runtimeClass.IsVirtualDispatchOnly
+            || guard.Predecessors is not [var preheader]
+            || !ReferenceEquals(guard.Predecessors[0], preheader)
+            || finishedCheck.Predecessors is not [var finishedPredecessor]
+            || !ReferenceEquals(finishedPredecessor, guard)
+            || slow.Predecessors is not [var slowPredecessor]
+            || !ReferenceEquals(slowPredecessor, finishedCheck)
+            || guard.Successors.Count != 2
+            || !guard.Successors.Contains(merge)
+            || finishedCheck.Successors.Count != 2
+            || !finishedCheck.Successors.Contains(merge)
+            || !merge.Predecessors.Contains(guard)
+            || !merge.Predecessors.Contains(finishedCheck)
+            || !merge.Predecessors.Contains(slow))
+            return Reject("shape/class-pointer/CFG edge preconditions failed");
+
+        // The class initializer is redundant only when a successful ldsfld of the
+        // exact same static field already dominates this guard. The earlier null
+        // check must branch away on null; reaching the cctor guard therefore proves
+        // that the static field access has already completed its managed type init.
+        // Resolve each producer inside its own basic block. Register/stack locals can
+        // have multiple definitions in separate CFG paths before SSA is fully unique;
+        // the global "last definition" map may otherwise select the slow-path reload
+        // instead of the earlier load that the preheader actually null-checks.
+        if (preheader.Instructions.LastOrDefault() is not
+                { OpCode: OpCode.ConditionalJump, Operands: [Block earlierNullPath, LocalVariable earlierCondition] }
+            || !preheader.Successors.Contains(guard)
+            || !preheader.Successors.Contains(earlierNullPath)
+            || preheader.Successors.Count != 2)
+            return Reject("preheader-does-not-split-on-earlier-null");
+
+        var earlierComparison = preheader.Instructions
+            .LastOrDefault(instruction => ReferenceEquals(instruction.Destination, earlierCondition));
+        if (earlierComparison is not
+                { OpCode: OpCode.CheckEqual, Operands: [_, LocalVariable earlierValue, Immediate { Value: 0 }] })
+            return Reject("preheader-null-comparison-not-found-in-same-block");
+
+        var earlierComparisonIndex = preheader.Instructions.IndexOf(earlierComparison);
+        var earlierLoad = preheader.Instructions.Take(earlierComparisonIndex)
+            .LastOrDefault(instruction => ReferenceEquals(instruction.Destination, earlierValue));
+        if (earlierLoad is not
+                { OpCode: OpCode.Move, Operands: [LocalVariable earlierDestination, FieldReference earlierField] })
+            return Reject("preheader-null-value-is-not-loaded-from-a-field-in-same-block");
+        if (!earlierField.Field.IsStatic)
+            return Reject("preheader-field-is-not-static");
+        if (!MetadataResolver.IsSameType(earlierField.Field.DeclaringType, runtimeClass.RepresentedType))
+            return Reject("preheader-field-declaring-type-does-not-match-class-initializer");
+        if (!IsArmV7FalseReturnBlock(earlierNullPath))
+            return Reject("preheader-null-edge-is-not-a-false-return");
+
+        // Do not move the proof across a call, store, or another field read: the
+        // already-completed static load must be the value checked on the edge into
+        // this guard.
+        var earlierLoadIndex = preheader.Instructions.IndexOf(earlierLoad);
+        if (earlierLoadIndex < 0 || earlierComparisonIndex <= earlierLoadIndex)
+            return Reject("preheader-field-load-order-is-invalid");
+        var earlierBranchIndex = preheader.Instructions.Count - 1;
+        if (earlierLoadIndex < 0 || earlierComparisonIndex <= earlierLoadIndex
+            || earlierBranchIndex <= earlierComparisonIndex
+            || preheader.Instructions.Skip(earlierLoadIndex + 1)
+                .Take(earlierBranchIndex - earlierLoadIndex - 1)
+                .Any(instruction => instruction != earlierComparison
+                    && instruction.OpCode != OpCode.Nop
+                    && !IsSideEffectFree(instruction)))
+            return Reject("preheader ordering or side-effect proof failed");
+
+        if (slow.Successors.Count != 2
+            || !slow.Successors.Contains(merge)
+            || slow.Instructions.LastOrDefault() is not
+                { OpCode: OpCode.ConditionalJump, Operands: [Block slowNullPath, LocalVariable slowCondition] }
+            || !slow.Successors.Contains(slowNullPath)
+            || !IsArmV7NullReferenceThrowBlock(slowNullPath))
+            return Reject("slow-path-does-not-preserve-null-throw-edge");
+
+        var slowComparison = slow.Instructions
+            .LastOrDefault(instruction => ReferenceEquals(instruction.Destination, slowCondition));
+        if (slowComparison is not
+                { OpCode: OpCode.CheckEqual, Operands: [_, LocalVariable slowValue, Immediate { Value: 0 }] })
+            return Reject("slow-null-comparison-not-found-in-same-block");
+
+        var slowComparisonIndex = slow.Instructions.IndexOf(slowComparison);
+        var slowLoad = slow.Instructions.Take(slowComparisonIndex)
+            .LastOrDefault(instruction => ReferenceEquals(instruction.Destination, slowValue));
+        if (slowLoad is not
+                { OpCode: OpCode.Move, Operands: [LocalVariable slowDestination, FieldReference slowField] })
+            return Reject("slow-null-value-is-not-loaded-from-a-field-in-same-block");
+        if (!slowField.Field.IsStatic)
+            return Reject("slow-reloaded-field-is-not-static");
+        if (!IsSameArmV7StaticField(earlierField.Field, slowField.Field))
+            return Reject("slow-reloaded-field-does-not-match-preheader-field");
+
+        // The only call in this path must be the fingerprint-verified IL2CPP
+        // Class::Init helper for this exact Il2CppClass*. No managed work or other
+        // memory read may be discarded with it.
+        var initCalls = slow.Instructions.Where(instruction => instruction.IsCall).ToArray();
+        if (initCalls.Length > 1)
+            return Reject("more than one call exists in duplicate cctor slow path");
+
+        Instruction? initCall = null;
+        if (initCalls.Length == 1)
+        {
+            initCall = initCalls[0];
+            if (!IsVerifiedArmV7ClassInitHelperCall(initCall, klass, definitions))
+                return Reject("remaining call is not the verified Class::Init helper for this class");
+        }
+        else if (!classInitHelperFingerprintVerified)
+        {
+            // A missing call is accepted only in the pinned 1.62.2 image where an
+            // earlier exact Class::Init pass may already have replaced this call
+            // with Nop. The same-field load/null-check/phi proof below remains
+            // mandatory; an unverified build may not use the call-free form.
+            return Reject("call-free slow path lacks pinned helper fingerprint");
+        }
+
+        var allowedSlowInstructions = new HashSet<Instruction>
+        {
+            slowLoad, slowComparison, slow.Instructions[^1]
+        };
+        if (initCall != null)
+            allowedSlowInstructions.Add(initCall);
+        if (slow.Instructions.Any(instruction =>
+                !allowedSlowInstructions.Contains(instruction)
+                && instruction.OpCode != OpCode.Nop
+                && !IsSideEffectFree(instruction)))
+            return Reject("slow path contains an observable non-init operation");
+
+        // The merge phi must already carry exactly the first static-field value on
+        // both fast edges, and the reloaded value only on the slow edge. This proves
+        // the slow-path reload/null-check contributes no new managed value.
+        var slowPredecessorIndex = merge.Predecessors.IndexOf(slow);
+        var guardPredecessorIndex = merge.Predecessors.IndexOf(guard);
+        var finishedPredecessorIndex = merge.Predecessors.IndexOf(finishedCheck);
+        if (slowPredecessorIndex < 0 || guardPredecessorIndex < 0 || finishedPredecessorIndex < 0)
+            return Reject("merge predecessor indices are inconsistent");
+
+        var matchingPhiFound = false;
+        foreach (var phi in merge.Instructions.TakeWhile(instruction => instruction.OpCode == OpCode.Phi))
+        {
+            if (phi.Operands.Count != merge.Predecessors.Count + 1)
+                return Reject("merge Phi operand count does not match predecessor count");
+
+            var slowInput = FollowCopies(phi.Operands[slowPredecessorIndex + 1], definitions);
+            if (!ReferenceEquals(slowInput, slowDestination))
+                continue;
+
+            var guardInput = FollowCopies(phi.Operands[guardPredecessorIndex + 1], definitions);
+            var finishedInput = FollowCopies(phi.Operands[finishedPredecessorIndex + 1], definitions);
+            if (!ReferenceEquals(guardInput, earlierDestination)
+                || !ReferenceEquals(finishedInput, earlierDestination))
+                return Reject("merge Phi fast-edge value does not match earlier static field value");
+
+            matchingPhiFound = true;
+        }
+
+        if (!matchingPhiFound)
+            return Reject("no merge Phi carries the slow reload on the slow edge");
+
+        HashSet<Block> region = [finishedCheck, slow];
+        if (HasEscapingValues(cfg, region, merge))
+            return Reject("slow cctor region has escaping values");
+
+        // Excise repairs the merge phi by dropping only the two slow-edge inputs.
+        // The null-return edge behind the first field read remains untouched; the
+        // duplicate slow null-check becomes unreachable with its discarded block.
+        Excise(cfg, guard, finishedCheck, merge, region);
+        cfg.RemoveUnreachableBlocks();
+        discardedLoads.Add(flagLoad);
+        proof = $"earlier static field={earlierField.Field.DeclaringType.FullName}::{earlierField.Field.Name}; "
+            + "same-field phi inputs agree on fast paths; slow path only reloaded the already-checked field";
+        return true;
+    }
+
+    private static bool IsSameArmV7StaticField(
+        FieldAnalysisContext left, FieldAnalysisContext right)
+    {
+        if (ReferenceEquals(left, right))
+            return true;
+
+        // Field resolution can create multiple wrappers for the same IL2CPP
+        // metadata field. The same backing record is definitive even when a
+        // static field has no instance-layout offset (FieldOffset == -1).
+        if (!left.IsStatic || !right.IsStatic
+            || !MetadataResolver.IsSameType(left.DeclaringType, right.DeclaringType))
+            return false;
+
+        if (left.BackingData != null && ReferenceEquals(left.BackingData, right.BackingData))
+            return true;
+
+        // Field tokens are unique within their declaring type/module. When one
+        // wrapper lacks a resolved offset, identity still follows from the
+        // metadata token and declaring type. Compare offsets only when both are
+        // known, to catch inconsistent layout resolution without rejecting
+        // otherwise identical static metadata records.
+        return left.Token != 0
+            && left.Token == right.Token
+            && (left.Offset < 0 || right.Offset < 0 || left.Offset == right.Offset);
+    }
+
+    private static bool IsArmV7FalseReturnBlock(Block block)
+    {
+        var meaningful = block.Instructions.Where(instruction => instruction.OpCode != OpCode.Nop).ToArray();
+        if (meaningful is [{ OpCode: OpCode.Return, Operands: [Immediate { Value: 0 }] }])
+            return true;
+
+        // ARMv7 often materializes "return false" as MOV r0, #0 followed by
+        // restores of callee-saved registers from stack slots and POP {..., pc}.
+        // The lifter represents that epilogue as Moves plus Return r0. Accept only
+        // this exact, side-effect-free shape; calls, stores, branches, and arbitrary
+        // computations still make the null edge ineligible for this proof.
+        if (meaningful.Length < 2
+            || meaningful[^1] is not
+                { OpCode: OpCode.Return, Operands: [LocalVariable returnValue] }
+            || GetArmV7RegisterName(returnValue) != "r0")
+            return false;
+
+        var returnWrites = meaningful.Take(meaningful.Length - 1)
+            .Where(instruction => ReferenceEquals(instruction.Destination, returnValue))
+            .ToArray();
+        if (returnWrites is not
+                [{ OpCode: OpCode.Move, Operands: [LocalVariable returnRegisterDestination, Immediate { Value: 0 }] }]
+            || !ReferenceEquals(returnWrites[0].Destination, returnValue)
+            || !ReferenceEquals(returnRegisterDestination, returnValue))
+            return false;
+
+        foreach (var instruction in meaningful.Take(meaningful.Length - 1))
+        {
+            if (ReferenceEquals(instruction, returnWrites[0]))
+                continue;
+
+            if (instruction is
+                { OpCode: OpCode.Move, Operands: [LocalVariable destination, LocalVariable source] }
+                && IsArmV7CalleeSavedRegister(destination)
+                && GetArmV7RegisterName(source).StartsWith("stack_", StringComparison.Ordinal))
+                continue;
+
+            return false;
+        }
+
+        return true;
+    }
+
+    private static string GetArmV7RegisterName(LocalVariable local)
+    {
+        var name = local.Register.Name;
+        var version = name.IndexOf("_v", StringComparison.Ordinal);
+        return version >= 0 ? name[..version] : name;
+    }
+
+    private static bool IsArmV7CalleeSavedRegister(LocalVariable local)
+    {
+        var name = GetArmV7RegisterName(local);
+        if (name is "sl" or "fp")
+            return true;
+
+        return name.Length is 2 or 3
+            && name[0] == 'r'
+            && int.TryParse(name.Substring(1), out var number)
+            && number is >= 4 and <= 11;
+    }
+
+    private static bool IsArmV7NullReferenceThrowBlock(Block block)
+    {
+        var meaningful = block.Instructions.Where(instruction => instruction.OpCode != OpCode.Nop).ToArray();
+        return meaningful is
+            [{ OpCode: OpCode.Throw, Operands: [TypeAnalysisContext { FullName: "System.NullReferenceException" }] }];
     }
 
     private static bool TryRemoveArmV7FinishedOnlyGuard(
@@ -866,6 +1421,8 @@ public static class MetadataInitGuardRemover
             "COW.UIModelCustomRoom" => method.Name == "InitDefaultCSSettingFromConfig",
             "COW.TDMLikeShopConfigDataManager" => method.Name is "GetTDMLikeConfigName" or "GetShopConfigRes",
             "COW.RoomCreateRuleDataManager" => method.Name is "GetFirstMapConfig" or "GetCSShopWeaponList",
+            "GCommon.ConfigDataManager" => method.Name is "GetDataItemKey" or "GetData"
+                or "ParseCSV" or "ParseCSVCapSize" or "LoadCSV" or "LoadCSVCapSize",
             _ => false,
         };
 
@@ -909,6 +1466,56 @@ public static class MetadataInitGuardRemover
 
         var raw = binary.GetRawBinaryContent().Slice((int)rawOffset, ArmV7ClassInitHelperLength);
         return MatchesArmV7ClassInitHelperFingerprint(raw);
+    }
+
+    internal static bool IsVerifiedArmV7ClassInitHelperTarget(
+        ApplicationAnalysisContext appContext, ulong target)
+    {
+        if (!appContext.Binary.is32Bit
+            || appContext.InstructionSet is not ArmV7InstructionSet
+            || appContext.MetadataVersion != 24.1f)
+            return false;
+
+        var binary = appContext.Binary;
+        if (target == ArmV7ClassInitHelperAddress)
+        {
+            if (!binary.TryMapVirtualAddressToRaw(target, out var rawOffset)
+                || rawOffset < 0
+                || rawOffset > binary.RawLength - ArmV7ClassInitHelperLength)
+                return false;
+
+            var raw = binary.GetRawBinaryContent().Slice(
+                (int)rawOffset, ArmV7ClassInitHelperLength);
+            return MatchesArmV7ClassInitHelperFingerprint(raw);
+        }
+
+        if (target == ArmV7GenericClassInitHelperAddress)
+        {
+            if (!binary.TryMapVirtualAddressToRaw(target, out var rawOffset)
+                || rawOffset < 0
+                || rawOffset > binary.RawLength - ArmV7GenericClassInitHelperLength)
+                return false;
+
+            var raw = binary.GetRawBinaryContent().Slice(
+                (int)rawOffset, ArmV7GenericClassInitHelperLength);
+            return MatchesArmV7GenericClassInitHelperFingerprint(raw);
+        }
+
+        return false;
+    }
+
+    internal static bool MatchesArmV7GenericClassInitHelperFingerprint(ReadOnlySpan<byte> raw)
+    {
+        if (raw.Length != ArmV7GenericClassInitHelperLength)
+            return false;
+
+        Span<byte> decoded = stackalloc byte[ArmV7GenericClassInitHelperLength];
+        for (var i = 0; i < decoded.Length; i++)
+            decoded[i] = (byte)(raw[i] ^ 0x1F);
+
+        using var sha256 = SHA256.Create();
+        var digest = BitConverter.ToString(sha256.ComputeHash(decoded.ToArray())).Replace("-", string.Empty);
+        return string.Equals(digest, ArmV7GenericClassInitHelperSha256, StringComparison.Ordinal);
     }
 
     internal static bool MatchesArmV7ClassInitHelperFingerprint(ReadOnlySpan<byte> raw)

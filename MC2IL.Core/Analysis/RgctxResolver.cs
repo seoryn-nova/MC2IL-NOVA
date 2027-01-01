@@ -58,6 +58,22 @@ public static class RgctxResolver
                 RuntimeClassTypeAnalysisContext { RepresentedType: var owner } when memory.Addend == rgctxOffset
                     => new RgctxTableTypeAnalysisContext(owner, owner.DeclaringAssembly),
 
+                // Metadata may expose a synthetic RGCTX table through an Il2CppClass
+                // handle. Unwrap that handle before resolving the pointer-sized slot.
+                RuntimeClassTypeAnalysisContext
+                {
+                    RepresentedType: RgctxTableTypeAnalysisContext table,
+                    IsVirtualDispatchOnly: false
+                } when memory.Addend % pointerSize == 0
+                    => ResolveWrappedTypeRgctxEntry(table, memory.Addend, pointerSize),
+
+                RuntimeClassTypeAnalysisContext
+                {
+                    RepresentedType: MethodRgctxTableTypeAnalysisContext table,
+                    IsVirtualDispatchOnly: false
+                } when memory.Addend % pointerSize == 0
+                    => ResolveWrappedMethodRgctxEntry(table, memory.Addend, pointerSize),
+
                 // Il2CppClass::element_class is at +0x20 in this Unity 2018.4
                 // ARMv7 layout. Replace the raw class-pointer read with the
                 // represented array element type only when the owner is known
@@ -116,6 +132,33 @@ public static class RgctxResolver
         var resolved = resolve();
         if (resolved != null)
             cache[index] = resolved;
+
+        return resolved;
+    }
+
+    private static TypeAnalysisContext? ResolveWrappedTypeRgctxEntry(
+        RgctxTableTypeAnalysisContext table, long offset, int pointerSize)
+    {
+        var index = (int)(offset / pointerSize);
+        return GetOrResolveEntry(
+            table.ResolvedEntries, index,
+            () => ResolveTypeEntry(table.OwnerType, index));
+    }
+
+    private static TypeAnalysisContext? ResolveWrappedMethodRgctxEntry(
+        MethodRgctxTableTypeAnalysisContext table, long offset, int pointerSize)
+    {
+        var index = (int)(offset / pointerSize);
+        var resolved = GetOrResolveEntry(
+            table.ResolvedEntries, index,
+            () => ResolveMethodEntry(table.OwnerMethod, index));
+
+        if (resolved != null && table.OwnerMethod.ShouldTraceFfnovaSemantic)
+        {
+            System.Console.WriteLine(
+                $"[FFNOVA_WRAPPED_METHOD_RGCTX_ENTRY_RESOLVED] owner={table.OwnerMethod.FullName}; "
+                + $"offset=0x{offset:X}; index={index}; type={resolved.FullName}");
+        }
 
         return resolved;
     }

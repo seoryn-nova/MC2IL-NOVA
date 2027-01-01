@@ -228,4 +228,211 @@ public class MetadataResolverStaticFieldIndexTests
         Assert.That(success, Is.False);
         Assert.That(folded.Scale, Is.EqualTo(2));
     }
+    [Test]
+    public void ResolvesArmV7PcRelativeIndexedGotAddressFromConstantRegister()
+    {
+        var offset = new LocalVariable("gotOffset", new Register(0, "r0"));
+        var definitions = new Dictionary<LocalVariable, Instruction>
+        {
+            [offset] = new Instruction(1, OpCode.Move, offset, new Immediate(0x020C7838))
+        };
+        var memory = new MemoryOperand(
+            indexRegister: offset,
+            addend: 0x01F84C6C,
+            scale: 1);
+
+        var success = MetadataResolver.TryResolveArmV7PcRelativeAddress(
+            memory, definitions, out var effectiveAddress);
+
+        Assert.That(success, Is.True);
+        Assert.That(effectiveAddress, Is.EqualTo(0x0404C4A4));
+    }
+
+    [Test]
+    public void ResolvesArmV7PcRelativeIndexedAddressThroughConstantCopies()
+    {
+        var seed = new LocalVariable("gotOffsetSeed", new Register(0, "r0"));
+        var copied = new LocalVariable("gotOffsetCopy", new Register(1, "r1"));
+        var definitions = new Dictionary<LocalVariable, Instruction>
+        {
+            [seed] = new Instruction(1, OpCode.Move, seed, new Immediate(0x020C7838)),
+            [copied] = new Instruction(2, OpCode.Move, copied, seed)
+        };
+        var memory = new MemoryOperand(
+            indexRegister: copied,
+            addend: 0x01F84C6C,
+            scale: 0);
+
+        Assert.That(MetadataResolver.TryResolveArmV7PcRelativeAddress(
+            memory, definitions, out var effectiveAddress), Is.True);
+        Assert.That(effectiveAddress, Is.EqualTo(0x0404C4A4));
+    }
+
+    [Test]
+    public void RejectsDynamicShiftedNegativeAndOverflowingPcRelativeAddresses()
+    {
+        var dynamic = new LocalVariable("dynamicOffset", new Register(0, "r0"));
+        var constant = new LocalVariable("constantOffset", new Register(1, "r1"));
+        var definitions = new Dictionary<LocalVariable, Instruction>
+        {
+            [constant] = new Instruction(1, OpCode.Move, constant, new Immediate(0x20))
+        };
+
+        Assert.That(MetadataResolver.TryResolveArmV7PcRelativeAddress(
+            new MemoryOperand(indexRegister: dynamic, addend: 0x1000, scale: 1),
+            definitions, out _), Is.False);
+        Assert.That(MetadataResolver.TryResolveArmV7PcRelativeAddress(
+            new MemoryOperand(indexRegister: constant, addend: 0x1000, scale: 2),
+            definitions, out _), Is.False);
+
+        var negative = new LocalVariable("negativeOffset", new Register(2, "r2"));
+        definitions[negative] = new Instruction(2, OpCode.Move, negative, new Immediate(-4));
+        Assert.That(MetadataResolver.TryResolveArmV7PcRelativeAddress(
+            new MemoryOperand(indexRegister: negative, addend: 0x1000, scale: 1),
+            definitions, out _), Is.False);
+
+        var large = new LocalVariable("largeOffset", new Register(3, "r3"));
+        definitions[large] = new Instruction(3, OpCode.Move, large,
+            new Immediate((long)uint.MaxValue));
+        Assert.That(MetadataResolver.TryResolveArmV7PcRelativeAddress(
+            new MemoryOperand(indexRegister: large, addend: 0x1000, scale: 1),
+            definitions, out _), Is.False);
+    }
+
+    [Test]
+    public void ComparesIndependentSzArrayContextsByElementType()
+    {
+        var stringType = _appContext.SystemTypes.SystemStringType;
+        var first = new SzArrayTypeAnalysisContext(stringType);
+        var second = new SzArrayTypeAnalysisContext(stringType);
+        var integers = new SzArrayTypeAnalysisContext(_appContext.SystemTypes.SystemInt32Type);
+
+        Assert.That(first, Is.Not.SameAs(second));
+        Assert.That(MetadataResolver.IsSameType(first, second), Is.True);
+        Assert.That(MetadataResolver.IsSameType(first, integers), Is.False);
+    }
+
+    [Test]
+    public void KeepsRankedArrayContextsIdentityBased()
+    {
+        var stringType = _appContext.SystemTypes.SystemStringType;
+        var rankOneA = new ArrayTypeAnalysisContext(stringType, 1);
+        var rankOneB = new ArrayTypeAnalysisContext(stringType, 1);
+        var rankTwo = new ArrayTypeAnalysisContext(stringType, 2);
+        var integerArray = new ArrayTypeAnalysisContext(_appContext.SystemTypes.SystemInt32Type, 1);
+
+        Assert.That(MetadataResolver.IsSameType(rankOneA, rankOneB), Is.False);
+        Assert.That(MetadataResolver.IsSameType(rankOneA, rankTwo), Is.False);
+        Assert.That(MetadataResolver.IsSameType(rankOneA, integerArray), Is.False);
+        Assert.That(MetadataResolver.IsSameType(
+            rankOneA, new SzArrayTypeAnalysisContext(stringType)), Is.False);
+    }
+
+    [Test]
+    public void KeepsPointerAndByRefWrapperContextsIdentityBased()
+    {
+        var stringType = _appContext.SystemTypes.SystemStringType;
+        var pointerA = new PointerTypeAnalysisContext(stringType);
+        var pointerB = new PointerTypeAnalysisContext(stringType);
+        var pointerToInt = new PointerTypeAnalysisContext(_appContext.SystemTypes.SystemInt32Type);
+        var byRefA = new ByRefTypeAnalysisContext(stringType);
+        var byRefB = new ByRefTypeAnalysisContext(stringType);
+        var byRefToInt = new ByRefTypeAnalysisContext(_appContext.SystemTypes.SystemInt32Type);
+
+        Assert.That(MetadataResolver.IsSameType(pointerA, pointerB), Is.False);
+        Assert.That(MetadataResolver.IsSameType(pointerA, pointerToInt), Is.False);
+        Assert.That(MetadataResolver.IsSameType(byRefA, byRefB), Is.False);
+        Assert.That(MetadataResolver.IsSameType(byRefA, byRefToInt), Is.False);
+        Assert.That(MetadataResolver.IsSameType(pointerA, byRefA), Is.False);
+    }
+
+    [Test]
+    public void ResolvesStaleArmV7IteratorPhiWhenAllUniqueInputsAgree()
+    {
+        var app = _appContext;
+        var systemTypes = app.SystemTypes;
+        var assembly = new AssemblyAnalysisContext(null, app);
+        var iteratorType = new InjectedTypeAnalysisContext(
+            assembly, "GCommon", "<LoadPreloadResource>c__Iterator2",
+            systemTypes.SystemObjectType,
+            System.Reflection.TypeAttributes.Public | System.Reflection.TypeAttributes.Class);
+        var receiver = new LocalVariable("this", new Register(0, "r0"), iteratorType)
+        {
+            IsThis = true
+        };
+        var seed = new LocalVariable("seed", new Register(6, "r6_v0"));
+        var merged = new LocalVariable("merged", new Register(6, "r6_v1"));
+        var loopBack = new LocalVariable("loopBack", new Register(6, "r6_v2"));
+
+        var seedDefinition = new Instruction(1, OpCode.Add, seed, receiver, new Immediate(32))
+        {
+            OperandWidth = 32
+        };
+        var phiDefinition = new Instruction(-1, OpCode.Phi, merged, seed, loopBack);
+        var loopDefinition = new Instruction(2, OpCode.Move, loopBack, merged);
+        var definitions = new Dictionary<LocalVariable, Instruction[]>
+        {
+            [seed] = [seedDefinition],
+            [merged] = [phiDefinition],
+            [loopBack] = [loopDefinition]
+        };
+
+        var resolved = MetadataResolver.TryResolveArmV7ThisAddressFromUniqueDefinitions(
+            merged, definitions, iteratorType, out var resolvedReceiver, out var offset);
+
+        Assert.That(resolved, Is.True);
+        Assert.That(resolvedReceiver, Is.SameAs(receiver));
+        Assert.That(offset, Is.EqualTo(32));
+    }
+
+    [Test]
+    public void RejectsStaleArmV7IteratorPhiWhenInputsDisagreeOrAreAmbiguous()
+    {
+        var app = _appContext;
+        var systemTypes = app.SystemTypes;
+        var assembly = new AssemblyAnalysisContext(null, app);
+        var iteratorType = new InjectedTypeAnalysisContext(
+            assembly, "GCommon", "<LoadPreloadResource>c__Iterator2",
+            systemTypes.SystemObjectType,
+            System.Reflection.TypeAttributes.Public | System.Reflection.TypeAttributes.Class);
+        var receiver = new LocalVariable("this", new Register(0, "r0"), iteratorType)
+        {
+            IsThis = true
+        };
+        var firstSeed = new LocalVariable("firstSeed", new Register(6, "r6_v0"));
+        var differentSeed = new LocalVariable("differentSeed", new Register(6, "r6_v1"));
+        var merged = new LocalVariable("merged", new Register(6, "r6_v2"));
+        var firstDefinition = new Instruction(1, OpCode.Add, firstSeed, receiver, new Immediate(32))
+        {
+            OperandWidth = 32
+        };
+        var differentDefinition = new Instruction(2, OpCode.Add, differentSeed, receiver, new Immediate(52))
+        {
+            OperandWidth = 32
+        };
+        var phiDefinition = new Instruction(-1, OpCode.Phi, merged, firstSeed, differentSeed);
+        var conflictingDefinitions = new Dictionary<LocalVariable, Instruction[]>
+        {
+            [firstSeed] = [firstDefinition],
+            [differentSeed] = [differentDefinition],
+            [merged] = [phiDefinition]
+        };
+
+        Assert.That(
+            MetadataResolver.TryResolveArmV7ThisAddressFromUniqueDefinitions(
+                merged, conflictingDefinitions, iteratorType, out _, out _),
+            Is.False);
+
+        var ambiguousDefinitions = new Dictionary<LocalVariable, Instruction[]>
+        {
+            [firstSeed] = [firstDefinition, differentDefinition],
+            [differentSeed] = [differentDefinition],
+            [merged] = [phiDefinition]
+        };
+        Assert.That(
+            MetadataResolver.TryResolveArmV7ThisAddressFromUniqueDefinitions(
+                merged, ambiguousDefinitions, iteratorType, out _, out _),
+            Is.False);
+    }
+
 }

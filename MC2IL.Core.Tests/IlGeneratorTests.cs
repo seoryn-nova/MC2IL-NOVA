@@ -24,6 +24,187 @@ public class IlGeneratorTests
         TestGameLoader.LoadSimple2019Game();
     }
 
+    [Test]
+    public void RuntimeHelpersClassInitReferenceEmitsLdtokenAndExternalCall()
+    {
+        var appContext = MC2ILApi.CurrentAppContext!;
+        var systemTypes = appContext.SystemTypes;
+        var ownerContext = new InjectedTypeAnalysisContext(
+            systemTypes.SystemObjectType.DeclaringAssembly,
+            "Tests", "ExternalClassInit", systemTypes.SystemObjectType,
+            ReflectionTypeAttributes.Public);
+        var callerContext = new InjectedMethodAnalysisContext(
+            ownerContext, "InitializeStringType", systemTypes.SystemVoidType,
+            ReflectionMethodAttributes.Public | ReflectionMethodAttributes.Static, []);
+        callerContext.ControlFlowGraph = new ISILControlFlowGraph([
+            new Instruction(0, OpCode.CallVoid,
+                RuntimeHelpersRunClassConstructorReference.Instance, systemTypes.SystemStringType),
+            new Instruction(1, OpCode.Return)
+        ]);
+        callerContext.Locals = [];
+        callerContext.ParameterLocals = [];
+        callerContext.AnalysisWarnings = [];
+
+        var module = new ModuleDefinition("ExternalClassInit.dll",
+            new AssemblyReference("mscorlib", new Version(4, 0, 0, 0)));
+        var objectDefinition = new TypeDefinition("System", "Object",
+            TypeAttributes.Public | TypeAttributes.Class);
+        var stringDefinition = new TypeDefinition("System", "String",
+            TypeAttributes.Public | TypeAttributes.Sealed | TypeAttributes.Class, objectDefinition);
+        var ownerDefinition = new TypeDefinition("Tests", "ExternalClassInit",
+            TypeAttributes.Public | TypeAttributes.Class, objectDefinition);
+        module.TopLevelTypes.Add(objectDefinition);
+        module.TopLevelTypes.Add(stringDefinition);
+        module.TopLevelTypes.Add(ownerDefinition);
+        systemTypes.SystemObjectType.PutExtraData("AsmResolverType", objectDefinition);
+        systemTypes.SystemStringType.PutExtraData("AsmResolverType", stringDefinition);
+        ownerContext.PutExtraData("AsmResolverType", ownerDefinition);
+
+        var callerDefinition = new MethodDefinition("InitializeStringType",
+            MethodAttributes.Public | MethodAttributes.Static,
+            MethodSignature.CreateStatic(module.CorLibTypeFactory.Void));
+        ownerDefinition.Methods.Add(callerDefinition);
+        callerContext.PutExtraData("AsmResolverMethod", callerDefinition);
+
+        IlGenerator.GenerateIl(callerContext, callerDefinition);
+
+        var body = callerDefinition.CilMethodBody!;
+        Assert.That(body.Instructions.Any(instruction => instruction.OpCode == CilOpCodes.Ldtoken
+            && instruction.Operand?.ToString()?.Contains("String", StringComparison.Ordinal) == true), Is.True,
+            "The represented managed type must become a RuntimeTypeHandle via ldtoken.");
+        Assert.That(body.Instructions.Any(instruction => instruction.OpCode == CilOpCodes.Call
+            && instruction.Operand?.ToString()?.Contains("RunClassConstructor", StringComparison.Ordinal) == true), Is.True,
+            "The call must target the real external RuntimeHelpers MemberReference.");
+        Assert.That(body.Instructions.Any(instruction => instruction.OpCode == CilOpCodes.Ldnull), Is.False);
+        Assert.That(body.ComputeMaxStack(), Is.GreaterThanOrEqualTo(1));
+    }
+
+    [Test]
+    public void IsInstanceUnwrapsRuntimeClassTargetAndEmitsManagedReferenceLocal()
+    {
+        var appContext = MC2ILApi.CurrentAppContext!;
+        var systemTypes = appContext.SystemTypes;
+        var ownerContext = new InjectedTypeAnalysisContext(
+            systemTypes.SystemObjectType.DeclaringAssembly,
+            "Tests", "RuntimeClassIsInstance", systemTypes.SystemObjectType,
+            ReflectionTypeAttributes.Public);
+        var callerContext = new InjectedMethodAnalysisContext(
+            ownerContext, "EmitRuntimeClassIsInstance", systemTypes.SystemVoidType,
+            ReflectionMethodAttributes.Public | ReflectionMethodAttributes.Static, []);
+
+        var source = new LocalVariable("source", new Register(null, "r1"), systemTypes.SystemObjectType);
+        var runtimeClass = new RuntimeClassTypeAnalysisContext(
+            systemTypes.SystemStringType, systemTypes.SystemObjectType.DeclaringAssembly);
+        var result = new LocalVariable("result", new Register(null, "r0"), runtimeClass);
+        var isInstance = new Instruction(1, OpCode.IsInstance, result, source, runtimeClass);
+        callerContext.ControlFlowGraph = new ISILControlFlowGraph([
+            new Instruction(0, OpCode.Move, source, new StringLiteral("DPI: ")),
+            isInstance,
+            new Instruction(2, OpCode.Return)
+        ]);
+        callerContext.Locals = [source, result];
+        callerContext.ParameterLocals = [];
+        callerContext.AnalysisWarnings = [];
+
+        var module = new ModuleDefinition("RuntimeClassIsInstance.dll",
+            new AssemblyReference("mscorlib", new Version(4, 0, 0, 0)));
+        // The minimal test-game metadata has no populated AsmResolver definitions for
+        // these imported core types. Supply them explicitly so local signatures can be
+        // emitted through the same type-definition path used by the real output builder.
+        var objectDefinition = new TypeDefinition("System", "Object",
+            TypeAttributes.Public | TypeAttributes.Class);
+        var stringDefinition = new TypeDefinition("System", "String",
+            TypeAttributes.Public | TypeAttributes.Sealed | TypeAttributes.Class,
+            objectDefinition);
+        module.TopLevelTypes.Add(objectDefinition);
+        module.TopLevelTypes.Add(stringDefinition);
+        systemTypes.SystemObjectType.PutExtraData("AsmResolverType", objectDefinition);
+        systemTypes.SystemStringType.PutExtraData("AsmResolverType", stringDefinition);
+
+        var ownerDefinition = new TypeDefinition("Tests", "RuntimeClassIsInstance",
+            TypeAttributes.Public | TypeAttributes.Class, objectDefinition);
+        module.TopLevelTypes.Add(ownerDefinition);
+        ownerContext.PutExtraData("AsmResolverType", ownerDefinition);
+
+        var callerDefinition = new MethodDefinition("EmitRuntimeClassIsInstance",
+            MethodAttributes.Public | MethodAttributes.Static,
+            MethodSignature.CreateStatic(module.CorLibTypeFactory.Void));
+        ownerDefinition.Methods.Add(callerDefinition);
+        callerContext.PutExtraData("AsmResolverMethod", callerDefinition);
+
+        IlGenerator.GenerateIl(callerContext, callerDefinition);
+
+        Assert.That(isInstance.Operands[2], Is.SameAs(systemTypes.SystemStringType),
+            "CIL isinst must target the represented managed type, not Il2CppClass/System.IntPtr.");
+        Assert.That(result.Type, Is.SameAs(systemTypes.SystemStringType),
+            "the isinst result local must have an object-reference signature.");
+
+        var body = callerDefinition.CilMethodBody!;
+        var isinst = body.Instructions.Single(instruction => instruction.OpCode == CilOpCodes.Isinst);
+        Assert.That(isinst.Operand?.ToString(), Does.Contain("String"));
+        Assert.That(body.LocalVariables.Any(local => local.VariableType.FullName == "System.String"), Is.True,
+            "the result local must be emitted as System.String, not native int.");
+        Assert.That(body.ComputeMaxStack(), Is.GreaterThanOrEqualTo(1));
+    }
+
+    [Test]
+    public void CSharpIlGenerationPrunesDetachedBlocksBeforeEmittingNativeMemoryReads()
+    {
+        var appContext = MC2ILApi.CurrentAppContext!;
+        var systemTypes = appContext.SystemTypes;
+        var ownerContext = new InjectedTypeAnalysisContext(
+            systemTypes.SystemObjectType.DeclaringAssembly,
+            "Tests", "ReachableOnlyCil", systemTypes.SystemObjectType,
+            ReflectionTypeAttributes.Public);
+        var callerContext = new InjectedMethodAnalysisContext(
+            ownerContext, "EmitReachableOnly", systemTypes.SystemVoidType,
+            ReflectionMethodAttributes.Public | ReflectionMethodAttributes.Static, []);
+
+        var graph = new ISILControlFlowGraph([
+            new Instruction(0, OpCode.Return)
+        ]);
+
+        var unreachablePointer = new LocalVariable(
+            "unreachablePointer", new Register(null, "unreachablePointer"));
+        var detached = new Block { ID = 100 };
+        detached.Instructions.Add(new Instruction(100, OpCode.Move, unreachablePointer,
+            new MemoryOperand(null, addend: 0))
+        {
+            OperandWidth = 32,
+            MemoryAccessSize = 4
+        });
+        detached.Instructions.Add(new Instruction(101, OpCode.Return, unreachablePointer));
+        graph.Blocks.Add(detached);
+
+        callerContext.ControlFlowGraph = graph;
+        callerContext.Locals = [];
+        callerContext.ParameterLocals = [];
+        callerContext.AnalysisWarnings = [];
+
+        var module = new ModuleDefinition("ReachableOnlyCil.dll",
+            new AssemblyReference("mscorlib", new Version(4, 0, 0, 0)));
+        var ownerDefinition = new TypeDefinition("Tests", "ReachableOnlyCil",
+            TypeAttributes.Public | TypeAttributes.Class,
+            module.CorLibTypeFactory.Object.ToTypeDefOrRef());
+        module.TopLevelTypes.Add(ownerDefinition);
+        ownerContext.PutExtraData("AsmResolverType", ownerDefinition);
+
+        var callerDefinition = new MethodDefinition("EmitReachableOnly",
+            MethodAttributes.Public | MethodAttributes.Static,
+            MethodSignature.CreateStatic(module.CorLibTypeFactory.Void));
+        ownerDefinition.Methods.Add(callerDefinition);
+        callerContext.PutExtraData("AsmResolverMethod", callerDefinition);
+
+        IlGenerator.GenerateIl(callerContext, callerDefinition);
+
+        Assert.That(graph.Blocks, Does.Not.Contain(detached),
+            "A detached block containing a zero-base native load must be pruned before CIL is emitted.");
+        Assert.That(callerDefinition.CilMethodBody!.Instructions.Any(
+            instruction => instruction.OpCode == CilOpCodes.Ret), Is.True);
+        Assert.That(callerDefinition.CilMethodBody.Instructions.Any(
+            instruction => instruction.OpCode == CilOpCodes.Ldobj), Is.False);
+    }
+
     [TestCase("System.Int64")]
     [TestCase("System.UInt64")]
     [TestCase("System.Double")]
@@ -88,6 +269,70 @@ public class IlGeneratorTests
             && instruction.Operand?.ToString()?.Contains("Int64BitsToDouble", StringComparison.Ordinal) == true);
         Assert.That(bitReinterpretCall != null, Is.EqualTo(returnTypeName == "System.Double"));
         Assert.That(callerDefinition.CilMethodBody.ComputeMaxStack(), Is.GreaterThanOrEqualTo(2));
+    }
+
+    [TestCase("System.Int64", 0, false)]
+    [TestCase("System.Int64", 4, true)]
+    [TestCase("System.UInt64", 0, false)]
+    [TestCase("System.UInt64", 4, true)]
+    public void ArmV7UnpackParameterWordUsesTyped64BitLaneExtraction(
+        string sourceTypeName, int byteOffset, bool expectsHighWordShift)
+    {
+        var appContext = MC2ILApi.CurrentAppContext!;
+        var sourceType = appContext.AllTypes.Single(type => type.FullName == sourceTypeName);
+        var int32Type = appContext.SystemTypes.SystemInt32Type;
+        var systemObject = appContext.SystemTypes.SystemObjectType;
+        var systemVoid = appContext.SystemTypes.SystemVoidType;
+
+        var callerContext = new InjectedMethodAnalysisContext(
+            systemObject, "UnpackArmV7PairWord", int32Type,
+            ReflectionMethodAttributes.Public | ReflectionMethodAttributes.Static,
+            [sourceType]);
+        var source = new LocalVariable("source", new Register(null, "source"), sourceType);
+        var result = new LocalVariable("result", new Register(null, "result"), int32Type);
+        callerContext.ControlFlowGraph = new ISILControlFlowGraph([
+            new Instruction(0, OpCode.UnpackParameterWord, result, source, new Immediate(byteOffset)),
+            new Instruction(1, OpCode.Return, result)
+        ]);
+        callerContext.Locals = [source, result];
+        callerContext.ParameterLocals = [source];
+        callerContext.AnalysisWarnings = [];
+
+        var module = new ModuleDefinition("ArmV7UnpackPair.dll",
+            new AssemblyReference("mscorlib", new Version(4, 0, 0, 0)));
+        var sourceTypeDefinition = new TypeDefinition(
+            "System", sourceTypeName.Substring("System.".Length),
+            TypeAttributes.Public | TypeAttributes.Sealed);
+        var int32Definition = new TypeDefinition(
+            "System", "Int32", TypeAttributes.Public | TypeAttributes.Sealed);
+        var ownerDefinition = new TypeDefinition(
+            "Tests", "ArmV7UnpackPair", TypeAttributes.Public | TypeAttributes.Class);
+        module.TopLevelTypes.Add(sourceTypeDefinition);
+        module.TopLevelTypes.Add(int32Definition);
+        module.TopLevelTypes.Add(ownerDefinition);
+        sourceType.PutExtraData("AsmResolverType", sourceTypeDefinition);
+        int32Type.PutExtraData("AsmResolverType", int32Definition);
+        systemObject.PutExtraData("AsmResolverType", ownerDefinition);
+
+        var callerDefinition = new MethodDefinition(
+            "UnpackArmV7PairWord", MethodAttributes.Public | MethodAttributes.Static,
+            MethodSignature.CreateStatic(
+                module.CorLibTypeFactory.Int32,
+                [sourceTypeDefinition.ToTypeSignature()]));
+        ownerDefinition.Methods.Add(callerDefinition);
+
+        IlGenerator.GenerateIl(callerContext, callerDefinition);
+
+        var il = callerDefinition.CilMethodBody!.Instructions;
+        Assert.That(il.Any(instruction => instruction.OpCode == CilOpCodes.Ldind_I4), Is.False,
+            "a scalar 64-bit lane must not be read through a pointer to the managed local");
+        Assert.That(il.Any(instruction => instruction.OpCode == CilOpCodes.Conv_I4), Is.True);
+        Assert.That(il.Any(instruction => instruction.OpCode == CilOpCodes.Shr_Un),
+            Is.EqualTo(expectsHighWordShift));
+        Assert.That(il.Any(instruction => instruction.OpCode == CilOpCodes.Ldarga
+            || instruction.OpCode == CilOpCodes.Ldarga_S), Is.False,
+            "scalar lane extraction should use the parameter value, not its address");
+        Assert.That(callerDefinition.CilMethodBody.ComputeMaxStack(), Is.GreaterThanOrEqualTo(1));
     }
 
     [Test]
@@ -697,6 +942,78 @@ public class IlGeneratorTests
     }
 
     [Test]
+    public void RuntimeClassOperandPassedAsRuntimeTypeHandleEmitsLdtokenOfRepresentedType()
+    {
+        var app = MC2ILApi.CurrentAppContext!;
+        var systemTypes = app.SystemTypes;
+        var mscorlib = app.GetAssemblyByName("mscorlib")!;
+        var runtimeTypeHandle = mscorlib.GetTypeByFullName("System.RuntimeTypeHandle")!;
+        var representedType = systemTypes.SystemObjectType;
+        var systemType = systemTypes.SystemTypeType;
+        var systemVoid = systemTypes.SystemVoidType;
+        var runtimeClass = new RuntimeClassTypeAnalysisContext(representedType, app.Assemblies[0]);
+
+        var module = new ModuleDefinition("RuntimeClassTypeHandleArgument.dll",
+            new AssemblyReference("mscorlib", new Version(4, 0, 0, 0)));
+        var objectDefinition = new TypeDefinition("System", "Object", TypeAttributes.Public | TypeAttributes.Class);
+        var typeDefinition = new TypeDefinition("System", "Type",
+            TypeAttributes.Public | TypeAttributes.Class, objectDefinition);
+        var runtimeTypeHandleDefinition = new TypeDefinition("System", "RuntimeTypeHandle",
+            TypeAttributes.Public | TypeAttributes.Sealed,
+            module.CorLibTypeFactory.CorLibScope.CreateTypeReference("System", "ValueType"));
+        var callerTypeDefinition = new TypeDefinition("Tests", "RuntimeClassTypeHandleArgument",
+            TypeAttributes.Public | TypeAttributes.Class, objectDefinition);
+        module.TopLevelTypes.Add(objectDefinition);
+        module.TopLevelTypes.Add(typeDefinition);
+        module.TopLevelTypes.Add(runtimeTypeHandleDefinition);
+        module.TopLevelTypes.Add(callerTypeDefinition);
+
+        representedType.PutExtraData("AsmResolverType", objectDefinition);
+        systemType.PutExtraData("AsmResolverType", typeDefinition);
+        runtimeTypeHandle.PutExtraData("AsmResolverType", runtimeTypeHandleDefinition);
+
+        var targetDefinition = new MethodDefinition(
+            "GetTypeFromHandle",
+            MethodAttributes.Public | MethodAttributes.Static,
+            MethodSignature.CreateStatic(typeDefinition.ToTypeSignature(),
+                [runtimeTypeHandleDefinition.ToTypeSignature()]));
+        typeDefinition.Methods.Add(targetDefinition);
+
+        var targetContext = new InjectedMethodAnalysisContext(
+            systemType, "GetTypeFromHandle", systemType,
+            ReflectionMethodAttributes.Public | ReflectionMethodAttributes.Static,
+            [runtimeTypeHandle]);
+        targetContext.PutExtraData("AsmResolverMethod", targetDefinition);
+
+        var callerDefinition = new MethodDefinition(
+            "Invoke",
+            MethodAttributes.Public | MethodAttributes.Static,
+            MethodSignature.CreateStatic(typeDefinition.ToTypeSignature()));
+        callerTypeDefinition.Methods.Add(callerDefinition);
+        var caller = new InjectedMethodAnalysisContext(
+            systemTypes.SystemObjectType, "Invoke", systemType,
+            ReflectionMethodAttributes.Public | ReflectionMethodAttributes.Static, []);
+        var result = new LocalVariable("result", new Register(null, "r0"), systemType);
+        caller.ControlFlowGraph = new ISILControlFlowGraph([
+            new Instruction(0, OpCode.Call, targetContext, result, runtimeClass),
+            new Instruction(1, OpCode.Return, result)
+        ]);
+        caller.Locals = [result];
+        caller.ParameterLocals = [];
+        caller.AnalysisWarnings = [];
+
+        IlGenerator.GenerateIl(caller, callerDefinition);
+
+        var generated = callerDefinition.CilMethodBody!.Instructions;
+        Assert.That(generated.Count(instruction => instruction.OpCode == CilOpCodes.Ldtoken), Is.EqualTo(1));
+        Assert.That(generated.Any(instruction => instruction.OpCode == CilOpCodes.Ldc_I4_0), Is.False);
+        Assert.That(generated.Count(instruction => instruction.OpCode == CilOpCodes.Call), Is.EqualTo(1));
+        Assert.That(generated.Any(instruction => instruction.OpCode == CilOpCodes.Call
+            && ReferenceEquals(instruction.Operand, targetDefinition)), Is.True);
+        Assert.That(callerDefinition.CilMethodBody.ComputeMaxStack(), Is.GreaterThanOrEqualTo(1));
+    }
+
+    [Test]
     public void TypeOperandPassedAsSystemTypeStillMaterializesTypeObject()
     {
         var app = MC2ILApi.CurrentAppContext!;
@@ -757,6 +1074,288 @@ public class IlGeneratorTests
         Assert.That(il.Any(instruction => instruction.OpCode == CilOpCodes.Call
             && ReferenceEquals(instruction.Operand, targetDefinition)), Is.True);
         Assert.That(callerDefinition.CilMethodBody.ComputeMaxStack(), Is.GreaterThanOrEqualTo(1));
+    }
+
+    [Test]
+    public void AddressOfArrayValueTypeElementLoadsTheElementValue()
+    {
+        var app = MC2ILApi.CurrentAppContext!;
+        var systemTypes = app.SystemTypes;
+        var valueTypeBase = app.AllTypes.Single(type => type.FullName == "System.ValueType");
+        var resourceId = new InjectedTypeAnalysisContext(
+            systemTypes.SystemObjectType.DeclaringAssembly,
+            "Tests", "ResourceID", valueTypeBase,
+            ReflectionTypeAttributes.Public | ReflectionTypeAttributes.Sealed);
+        var resourceIdArray = resourceId.MakeSzArrayType();
+
+        var module = new ModuleDefinition("ArrayValueTypeByValue.dll",
+            new AssemblyReference("mscorlib", new Version(4, 0, 0, 0)));
+        var resourceIdDefinition = new TypeDefinition(
+            "Tests", "ResourceID",
+            TypeAttributes.Public | TypeAttributes.Sealed | TypeAttributes.SequentialLayout,
+            module.CorLibTypeFactory.CorLibScope.CreateTypeReference("System", "ValueType"));
+        var callerTypeDefinition = new TypeDefinition(
+            "Tests", "ArrayValueTypeReader",
+            TypeAttributes.Public | TypeAttributes.Class);
+        module.TopLevelTypes.Add(resourceIdDefinition);
+        module.TopLevelTypes.Add(callerTypeDefinition);
+        var int32Definition = new TypeDefinition(
+            "System", "Int32", TypeAttributes.Public | TypeAttributes.Sealed);
+        module.TopLevelTypes.Add(int32Definition);
+        systemTypes.SystemInt32Type.PutExtraData("AsmResolverType", int32Definition);
+        resourceId.PutExtraData("AsmResolverType", resourceIdDefinition);
+
+        var caller = new InjectedMethodAnalysisContext(
+            systemTypes.SystemObjectType, "ReadArrayElement", resourceId,
+            ReflectionMethodAttributes.Public | ReflectionMethodAttributes.Static, []);
+        var array = new LocalVariable("items", new Register(null, "r0"), resourceIdArray);
+        var index = new LocalVariable("index", new Register(null, "r1"), systemTypes.SystemInt32Type);
+        var result = new LocalVariable("result", new Register(null, "r2"), resourceId);
+        caller.ControlFlowGraph = new ISILControlFlowGraph([
+            new Instruction(0, OpCode.Move, result, new AddressOf(new ArrayAccess(array, index)))
+                { OperandWidth = 32 },
+            new Instruction(1, OpCode.Return, result)
+        ]);
+        caller.Locals = [array, index, result];
+        caller.ParameterLocals = [];
+        caller.AnalysisWarnings = [];
+
+        var callerDefinition = new MethodDefinition(
+            "ReadArrayElement",
+            MethodAttributes.Public | MethodAttributes.Static,
+            MethodSignature.CreateStatic(resourceIdDefinition.ToTypeSignature()));
+        callerTypeDefinition.Methods.Add(callerDefinition);
+
+        IlGenerator.GenerateIl(caller, callerDefinition);
+
+        var il = callerDefinition.CilMethodBody!.Instructions;
+        Assert.That(il.Any(instruction => instruction.OpCode == CilOpCodes.Ldelema), Is.True,
+            "the array slot address is needed to read a value-type element");
+        Assert.That(il.Any(instruction => instruction.OpCode == CilOpCodes.Ldobj
+            && ReferenceEquals(instruction.Operand, resourceIdDefinition)), Is.True,
+            "a by-value ResourceID must be materialized from the element address");
+        Assert.That(il.Any(instruction => instruction.OpCode == CilOpCodes.Conv_U4), Is.False,
+            "the element value must not be narrowed back to an integer pointer");
+        Assert.That(callerDefinition.CilMethodBody.ComputeMaxStack(), Is.GreaterThanOrEqualTo(1));
+    }
+
+    [Test]
+    public void AddressOfArrayValueTypeElementRemainsAnAddressForByRefParameter()
+    {
+        var app = MC2ILApi.CurrentAppContext!;
+        var systemTypes = app.SystemTypes;
+        var valueTypeBase = app.AllTypes.Single(type => type.FullName == "System.ValueType");
+        var resourceId = new InjectedTypeAnalysisContext(
+            systemTypes.SystemObjectType.DeclaringAssembly,
+            "Tests", "ResourceIDByRef",
+            valueTypeBase,
+            ReflectionTypeAttributes.Public | ReflectionTypeAttributes.Sealed);
+        var resourceIdArray = resourceId.MakeSzArrayType();
+        var resourceIdByRef = resourceId.MakeByReferenceType();
+
+        var module = new ModuleDefinition("ArrayValueTypeByRef.dll",
+            new AssemblyReference("mscorlib", new Version(4, 0, 0, 0)));
+        var resourceIdDefinition = new TypeDefinition(
+            "Tests", "ResourceIDByRef",
+            TypeAttributes.Public | TypeAttributes.Sealed | TypeAttributes.SequentialLayout,
+            module.CorLibTypeFactory.CorLibScope.CreateTypeReference("System", "ValueType"));
+        var callerTypeDefinition = new TypeDefinition(
+            "Tests", "ArrayValueTypeByRefCaller",
+            TypeAttributes.Public | TypeAttributes.Class);
+        module.TopLevelTypes.Add(resourceIdDefinition);
+        module.TopLevelTypes.Add(callerTypeDefinition);
+        var int32Definition = new TypeDefinition(
+            "System", "Int32", TypeAttributes.Public | TypeAttributes.Sealed);
+        module.TopLevelTypes.Add(int32Definition);
+        systemTypes.SystemInt32Type.PutExtraData("AsmResolverType", int32Definition);
+        resourceId.PutExtraData("AsmResolverType", resourceIdDefinition);
+
+        var target = new InjectedMethodAnalysisContext(
+            systemTypes.SystemObjectType, "ConsumeByRef", systemTypes.SystemVoidType,
+            ReflectionMethodAttributes.Public | ReflectionMethodAttributes.Static,
+            [resourceIdByRef]);
+        var targetDefinition = new MethodDefinition(
+            "ConsumeByRef",
+            MethodAttributes.Public | MethodAttributes.Static,
+            MethodSignature.CreateStatic(module.CorLibTypeFactory.Void,
+                [new ByReferenceTypeSignature(resourceIdDefinition.ToTypeSignature())]));
+        callerTypeDefinition.Methods.Add(targetDefinition);
+        target.PutExtraData("AsmResolverMethod", targetDefinition);
+
+        var caller = new InjectedMethodAnalysisContext(
+            systemTypes.SystemObjectType, "CallByRef", systemTypes.SystemVoidType,
+            ReflectionMethodAttributes.Public | ReflectionMethodAttributes.Static, []);
+        var array = new LocalVariable("items", new Register(null, "r0"), resourceIdArray);
+        var index = new LocalVariable("index", new Register(null, "r1"), systemTypes.SystemInt32Type);
+        caller.ControlFlowGraph = new ISILControlFlowGraph([
+            new Instruction(0, OpCode.CallVoid, target, new AddressOf(new ArrayAccess(array, index))),
+            new Instruction(1, OpCode.Return)
+        ]);
+        caller.Locals = [array, index];
+        caller.ParameterLocals = [];
+        caller.AnalysisWarnings = [];
+
+        var callerDefinition = new MethodDefinition(
+            "CallByRef",
+            MethodAttributes.Public | MethodAttributes.Static,
+            MethodSignature.CreateStatic(module.CorLibTypeFactory.Void));
+        callerTypeDefinition.Methods.Add(callerDefinition);
+
+        IlGenerator.GenerateIl(caller, callerDefinition);
+
+        var il = callerDefinition.CilMethodBody!.Instructions;
+        Assert.That(il.Any(instruction => instruction.OpCode == CilOpCodes.Ldelema), Is.True,
+            "a ref ResourceID argument must receive the element address");
+        Assert.That(il.Any(instruction => instruction.OpCode == CilOpCodes.Ldobj), Is.False,
+            "a ref ResourceID argument must not be dereferenced before the call");
+        Assert.That(il.Any(instruction => instruction.OpCode == CilOpCodes.Call
+            && ReferenceEquals(instruction.Operand, targetDefinition)), Is.True);
+        Assert.That(callerDefinition.CilMethodBody.ComputeMaxStack(), Is.GreaterThanOrEqualTo(1));
+    }
+
+    [Test]
+    public void ArmV7IteratorFieldAddressesSurviveStackSlotMoveAliases()
+    {
+        var app = MC2ILApi.CurrentAppContext!;
+        var systemTypes = app.SystemTypes;
+        var systemObject = systemTypes.SystemObjectType;
+        var systemVoid = systemTypes.SystemVoidType;
+        var systemInt32 = systemTypes.SystemInt32Type;
+
+        var caller = new InjectedMethodAnalysisContext(
+            systemObject, "RecoverIteratorAddresses", systemVoid,
+            ReflectionMethodAttributes.Public, []);
+        var self = new LocalVariable("this", new Register(null, "r0"), systemObject) { IsThis = true };
+        var firstAddress = new LocalVariable("firstAddress", new Register(null, "r1"));
+        var secondAddress = new LocalVariable("secondAddress", new Register(null, "r2"));
+        var stackSlot = new LocalVariable("stackSlot", new Register(null, "stack_-2C"));
+        var mergedAddress = new LocalVariable("mergedAddress", new Register(null, "r3"));
+        var derivedAddress = new LocalVariable("derivedAddress", new Register(null, "r4"));
+        var firstValue = new LocalVariable("firstValue", new Register(null, "r5"), systemInt32);
+        var secondValue = new LocalVariable("secondValue", new Register(null, "r6"), systemInt32);
+        var unusedObjectOffset = new LocalVariable("unusedObjectOffset", new Register(null, "r7"));
+        var externalObject = new LocalVariable("externalObject", new Register(null, "r8"), systemObject);
+        var mixedAlias = new LocalVariable("mixedAlias", new Register(null, "r9"));
+        var mixedValue = new LocalVariable("mixedValue", new Register(null, "r10"), systemInt32);
+
+        caller.ControlFlowGraph = new ISILControlFlowGraph([
+            new Instruction(0, OpCode.Add, firstAddress, self, Imm(52)),
+            new Instruction(1, OpCode.Add, secondAddress, self, Imm(32)),
+            new Instruction(2, OpCode.Move, stackSlot, firstAddress),
+            new Instruction(3, OpCode.Move, stackSlot, secondAddress),
+            new Instruction(4, OpCode.Move, firstAddress, stackSlot),
+            new Instruction(5, OpCode.Move, secondAddress, stackSlot),
+            new Instruction(6, OpCode.Move, mergedAddress, stackSlot),
+            new Instruction(7, OpCode.Add, derivedAddress, mergedAddress, Imm(4)),
+            new Instruction(8, OpCode.Move, firstValue, new MemoryOperand(mergedAddress)),
+            new Instruction(9, OpCode.Move, secondValue, new MemoryOperand(derivedAddress)),
+            new Instruction(10, OpCode.Add, unusedObjectOffset, self, Imm(16)),
+            new Instruction(11, OpCode.Add, mixedAlias, self, Imm(24)),
+            new Instruction(12, OpCode.Move, mixedAlias, externalObject),
+            new Instruction(13, OpCode.Move, mixedValue, new MemoryOperand(mixedAlias)),
+            new Instruction(14, OpCode.Return)
+        ]);
+        caller.Locals = [
+            self, derivedAddress, firstAddress, secondAddress, stackSlot,
+            mergedAddress, firstValue, secondValue, unusedObjectOffset,
+            externalObject, mixedAlias, mixedValue
+        ];
+        caller.ParameterLocals = [self];
+        caller.AnalysisWarnings = [];
+
+        var module = new ModuleDefinition("ArmV7IteratorAliases.dll",
+            new AssemblyReference("mscorlib", new Version(4, 0, 0, 0)));
+        var objectDefinition = new TypeDefinition("System", "Object",
+            TypeAttributes.Public | TypeAttributes.Class);
+        var callerType = new TypeDefinition("Tests", "ArmV7IteratorAliases",
+            TypeAttributes.Public | TypeAttributes.Class, objectDefinition);
+        module.TopLevelTypes.Add(objectDefinition);
+        module.TopLevelTypes.Add(callerType);
+        systemObject.PutExtraData("AsmResolverType", objectDefinition);
+        var int32Definition = new TypeDefinition("System", "Int32",
+            TypeAttributes.Public | TypeAttributes.Sealed);
+        var intPtrDefinition = new TypeDefinition("System", "IntPtr",
+            TypeAttributes.Public | TypeAttributes.Sealed);
+        module.TopLevelTypes.Add(int32Definition);
+        module.TopLevelTypes.Add(intPtrDefinition);
+        systemInt32.PutExtraData("AsmResolverType", int32Definition);
+        systemTypes.SystemIntPtrType.PutExtraData("AsmResolverType", intPtrDefinition);
+        var methodDefinition = new MethodDefinition(
+            "RecoverIteratorAddresses",
+            MethodAttributes.Public,
+            MethodSignature.CreateInstance(module.CorLibTypeFactory.Void));
+        callerType.Methods.Add(methodDefinition);
+
+        IlGenerator.GenerateIl(caller, methodDefinition);
+
+        var locals = methodDefinition.CilMethodBody!.LocalVariables;
+        Assert.That(locals[caller.Locals.IndexOf(firstAddress)].VariableType.FullName,
+            Is.EqualTo("System.IntPtr"));
+        Assert.That(locals[caller.Locals.IndexOf(secondAddress)].VariableType.FullName,
+            Is.EqualTo("System.IntPtr"));
+        Assert.That(locals[caller.Locals.IndexOf(stackSlot)].VariableType.FullName,
+            Is.EqualTo("System.IntPtr"));
+        Assert.That(locals[caller.Locals.IndexOf(mergedAddress)].VariableType.FullName,
+            Is.EqualTo("System.IntPtr"));
+        Assert.That(locals[caller.Locals.IndexOf(derivedAddress)].VariableType.FullName,
+            Is.EqualTo("System.IntPtr"));
+        Assert.That(locals[caller.Locals.IndexOf(unusedObjectOffset)].VariableType.FullName,
+            Is.EqualTo("System.Object"),
+            "object-plus-constant without a proven native-memory use must not be reclassified");
+        Assert.That(locals[caller.Locals.IndexOf(mixedAlias)].VariableType.FullName,
+            Is.EqualTo("System.Object"),
+            "a candidate whose Move alias is also defined by an external managed-object value must not be reclassified");
+        Assert.That(methodDefinition.CilMethodBody.ComputeMaxStack(), Is.GreaterThanOrEqualTo(1));
+    }
+
+    [Test]
+    public void UnknownIntegerArithmeticResultKeepsItsScalarStackCategory()
+    {
+        var app = MC2ILApi.CurrentAppContext!;
+        var systemTypes = app.SystemTypes;
+        var systemObject = systemTypes.SystemObjectType;
+        var systemUInt32 = systemTypes.SystemUInt32Type;
+
+        var caller = new InjectedMethodAnalysisContext(
+            systemObject, "IncrementNativeCounter", systemUInt32,
+            ReflectionMethodAttributes.Public | ReflectionMethodAttributes.Static, []);
+        var source = new LocalVariable("counter", new Register(null, "r0"), systemUInt32);
+        var result = new LocalVariable("nextCounter", new Register(null, "r1"));
+        caller.ControlFlowGraph = new ISILControlFlowGraph([
+            new Instruction(0, OpCode.Move, result, Imm(0)),
+            new Instruction(1, OpCode.Add, result, source, Imm(1)),
+            new Instruction(2, OpCode.Return, result)
+        ]);
+        caller.Locals = [source, result];
+        caller.ParameterLocals = [];
+        caller.AnalysisWarnings = [];
+
+        var module = new ModuleDefinition("ArmV7IntegerArithmetic.dll",
+            new AssemblyReference("mscorlib", new Version(4, 0, 0, 0)));
+        var objectDefinition = new TypeDefinition("System", "Object",
+            TypeAttributes.Public | TypeAttributes.Class);
+        var uint32Definition = new TypeDefinition("System", "UInt32",
+            TypeAttributes.Public | TypeAttributes.Sealed);
+        var callerType = new TypeDefinition("Tests", "ArmV7IntegerArithmetic",
+            TypeAttributes.Public | TypeAttributes.Abstract | TypeAttributes.Sealed);
+        module.TopLevelTypes.Add(objectDefinition);
+        module.TopLevelTypes.Add(uint32Definition);
+        module.TopLevelTypes.Add(callerType);
+        systemObject.PutExtraData("AsmResolverType", objectDefinition);
+        systemUInt32.PutExtraData("AsmResolverType", uint32Definition);
+        var methodDefinition = new MethodDefinition(
+            "IncrementNativeCounter",
+            MethodAttributes.Public | MethodAttributes.Static,
+            MethodSignature.CreateStatic(module.CorLibTypeFactory.UInt32));
+        callerType.Methods.Add(methodDefinition);
+
+        IlGenerator.GenerateIl(caller, methodDefinition);
+
+        Assert.That(methodDefinition.CilMethodBody!.LocalVariables[1].VariableType.FullName,
+            Is.EqualTo("System.UInt32"));
+        Assert.That(methodDefinition.CilMethodBody.Instructions[^1].OpCode,
+            Is.EqualTo(CilOpCodes.Ret));
+        Assert.That(methodDefinition.CilMethodBody.ComputeMaxStack(), Is.GreaterThanOrEqualTo(1));
     }
 
     [Test]

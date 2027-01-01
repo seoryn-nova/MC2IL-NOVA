@@ -1,5 +1,7 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
+using System.Reflection;
 using MC2IL.Core.Analysis;
 using MC2IL.Core.Model.Contexts;
 using MC2IL.Core.ISIL;
@@ -30,6 +32,56 @@ public class MethodInfoArgumentSelectionTests
         _caller = methods[0];
         _callee = methods[1];
         Assert.That(_callee, Is.Not.SameAs(_caller));
+    }
+
+    [Test]
+    public void RecognizesOnlyTheExactZeroOffsetMethodPointerReadFromRuntimeMethodInfo()
+    {
+        var methodInfoType = new RuntimeMethodInfoAnalysisContext(_callee, _assembly);
+        var methodInfoLocal = new LocalVariable(
+            "methodInfo", new Register(null, "r0"), methodInfoType);
+        var entryLocal = new LocalVariable(
+            "entry", new Register(null, "r1"), _context.SystemTypes.SystemUInt32Type);
+        var entryRead = new Instruction(1, OpCode.Move, entryLocal,
+            new MemoryOperand(methodInfoLocal));
+        var definitions = new Dictionary<LocalVariable, Instruction>
+        {
+            [entryLocal] = entryRead
+        };
+
+        Assert.That(MetadataResolver.TryGetRuntimeMethodPointerLoad(
+            entryLocal, new MemoryOperand(methodInfoLocal), definitions, 4,
+            out var recognized), Is.True);
+        Assert.That(recognized, Is.SameAs(entryRead));
+    }
+
+    [Test]
+    public void DoesNotTreatMethodInfoInvokerOrAnotherMetadataBaseAsMethodPointerRead()
+    {
+        var methodInfoType = new RuntimeMethodInfoAnalysisContext(_callee, _assembly);
+        var methodInfoLocal = new LocalVariable(
+            "methodInfo", new Register(null, "r0"), methodInfoType);
+        var otherMethodInfoLocal = new LocalVariable(
+            "otherMethodInfo", new Register(null, "r2"), methodInfoType);
+        var entryLocal = new LocalVariable(
+            "entry", new Register(null, "r1"), _context.SystemTypes.SystemUInt32Type);
+        var invokerRead = new Instruction(2, OpCode.Move, entryLocal,
+            new MemoryOperand(methodInfoLocal, addend: 8));
+        var definitions = new Dictionary<LocalVariable, Instruction>
+        {
+            [entryLocal] = invokerRead
+        };
+
+        Assert.That(MetadataResolver.TryGetRuntimeMethodPointerLoad(
+            entryLocal, new MemoryOperand(methodInfoLocal, addend: 8),
+            definitions, 4, out _), Is.False);
+
+        var wrongBaseRead = new Instruction(3, OpCode.Move, entryLocal,
+            new MemoryOperand(otherMethodInfoLocal));
+        definitions[entryLocal] = wrongBaseRead;
+        Assert.That(MetadataResolver.TryGetRuntimeMethodPointerLoad(
+            entryLocal, new MemoryOperand(methodInfoLocal), definitions, 4,
+            out _), Is.False);
     }
 
     [Test]
@@ -136,6 +188,69 @@ public class MethodInfoArgumentSelectionTests
 
 
     [Test]
+    public void MethodInfoCandidateMustMatchKnownNativeCallTarget()
+    {
+        var methods = _context.Assemblies
+            .SelectMany(assembly => assembly.Types)
+            .SelectMany(type => type.Methods)
+            .Where(method => method.UnderlyingPointer != 0)
+            .GroupBy(method => method.UnderlyingPointer)
+            .Select(group => group.First())
+            .Take(2)
+            .ToArray();
+        Assert.That(methods, Has.Length.EqualTo(2));
+        Assert.That(methods[0].UnderlyingPointer, Is.Not.EqualTo(methods[1].UnderlyingPointer));
+
+        Assert.That(
+            MetadataResolver.IsMethodInfoCandidateCompatibleWithNativeTarget(
+                _context, new Immediate(checked((long)methods[0].UnderlyingPointer)), methods[0]),
+            Is.True);
+        Assert.That(
+            MetadataResolver.IsMethodInfoCandidateCompatibleWithNativeTarget(
+                _context, new Immediate(checked((long)methods[0].UnderlyingPointer)), methods[1]),
+            Is.False);
+    }
+
+    [Test]
+    public void RejectsZeroPointerStaleMethodInfoWhenNativeAddressIsIndexedToOtherGenericFamily()
+    {
+        var targetCandidate = _context.Assemblies
+            .SelectMany(assembly => assembly.Types)
+            .SelectMany(type => type.Methods)
+            .First(method => method.UnderlyingPointer != 0);
+        var targetAddress = targetCandidate.UnderlyingPointer;
+        Assert.That(_context.MethodsByAddress.TryGetValue(targetAddress, out var indexed), Is.True);
+        Assert.That(indexed, Does.Contain(targetCandidate));
+
+        var stale = new InjectedMethodAnalysisContext(
+            _context.SystemTypes.SystemObjectType,
+            "UnindexedStaleGenericCandidate",
+            _context.SystemTypes.SystemVoidType,
+            MethodAttributes.Public | MethodAttributes.Static,
+            []);
+        Assert.That(stale.UnderlyingPointer, Is.Zero);
+
+        Assert.That(
+            MetadataResolver.IsMethodInfoCandidateCompatibleWithNativeTarget(
+                _context, new Immediate(checked((long)targetAddress)), targetCandidate),
+            Is.True);
+        Assert.That(
+            MetadataResolver.IsMethodInfoCandidateCompatibleWithNativeTarget(
+                _context, new Immediate(checked((long)targetAddress)), stale),
+            Is.False,
+            "a stale MethodInfo from a different method family must not resolve a known native call target");
+
+        var unindexedAddress = 0x7F0F0F0FUL;
+        while (_context.MethodsByAddress.ContainsKey(unindexedAddress))
+            unindexedAddress += 4;
+        Assert.That(
+            MetadataResolver.IsMethodInfoCandidateCompatibleWithNativeTarget(
+                _context, new Immediate(checked((long)unindexedAddress)), stale),
+            Is.True,
+            "unindexed shared generic bodies may still use the ABI-proven hidden MethodInfo slot");
+    }
+
+    [Test]
     public void RejectsMethodInfoWhenItsReturnTypeConflictsWithCallDestination()
     {
         var booleanMethod = _assembly.Types
@@ -158,6 +273,46 @@ public class MethodInfoArgumentSelectionTests
         Assert.That(
             MetadataResolver.IsMethodInfoCompatibleWithCallResult(incompatibleCall, booleanMethod),
             Is.False);
+    }
+
+    [Test]
+    public void RefinesBooleanResultFromClosedGenericReferenceReturnMethodInfo()
+    {
+        var genericMethod = _context.Assemblies
+            .SelectMany(assembly => assembly.Types)
+            .SelectMany(type => type.Methods)
+            .First(method => method.DeclaringType?.GenericParameters.Count > 0
+                && method.GenericParameters.Count == 0
+                && method.DefaultReturnType is GenericParameterTypeAnalysisContext);
+
+        var concrete = new ConcreteGenericMethodAnalysisContext(
+            genericMethod,
+            genericMethod.DeclaringType!.GenericParameters
+                .Select(_ => _context.SystemTypes.SystemObjectType),
+            Array.Empty<TypeAnalysisContext>());
+        var wrongResult = new LocalVariable(
+            "wrongResult", new Register(null, "r0"),
+            _context.SystemTypes.SystemBooleanType);
+        var call = new Instruction(24, OpCode.Call, concrete, wrongResult);
+
+        Assert.That(MetadataResolver.IsMethodInfoCompatibleWithCallResult(call, concrete), Is.False);
+        Assert.That(MetadataResolver.TryRefineConcreteGenericCallResultType(call, concrete), Is.True);
+        Assert.That(wrongResult.Type, Is.SameAs(concrete.ReturnType));
+        Assert.That(wrongResult.Type, Is.Not.SameAs(_context.SystemTypes.SystemBooleanType));
+    }
+
+    [Test]
+    public void DoesNotRefineNonGenericReturnTypeMismatch()
+    {
+        var booleanMethod = _assembly.Types
+            .SelectMany(type => type.Methods)
+            .First(method => method.ReturnType?.FullName == "System.Boolean");
+        var actualResult = new LocalVariable(
+            "actualResult", new Register(null, "r0"), _context.SystemTypes.SystemObjectType);
+        var call = new Instruction(25, OpCode.Call, booleanMethod, actualResult);
+
+        Assert.That(MetadataResolver.TryRefineConcreteGenericCallResultType(call, booleanMethod), Is.False);
+        Assert.That(actualResult.Type, Is.SameAs(_context.SystemTypes.SystemObjectType));
     }
 
     [Test]

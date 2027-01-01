@@ -22,6 +22,10 @@ public static class MetadataResolver
     private static bool IsFfnovaFieldTraceTarget(MethodAnalysisContext method)
         => method.AppContext.Binary.is32Bit && method.FullName is
             "COW.COWGameEntry::Awake"
+            or "GCommon.GameEngine::LoadAndRun"
+            or "GCommon.GameEngine+<LoadGameProcess>c__Iterator3::MoveNext"
+            or "GCommon.ResourceManager::GetResource"
+            or "GCommon.UIBaseController::CreateView"
             or "COW.COWGameEntry::RefreshConfigData"
             or "COW.RoomCreateRuleDataManager::GetFirstMapConfig"
             or "COW.RoomCreateRuleDataManager::GetCSShopWeaponList"
@@ -221,7 +225,8 @@ public static class MetadataResolver
         // For pre-v27 metadata, GOT entries can hold the address of a BSS metadata
         // usage slot. The following Move dereferences that BSS slot to obtain its
         // TypeInfo / MethodInfo / FieldInfo value; preserve that provenance.
-        var ffnovaMetadataUsageSlotLocals = FindFfnovaMetadataUsageSlotLocals(method, instructions);
+        var ffnovaMetadataUsageSlotLocals = FindFfnovaMetadataUsageSlotLocals(
+            method, instructions, out var ffnovaMetadataUsageSlotAddressLoads);
 
         foreach (var instruction in instructions)
         {
@@ -233,6 +238,13 @@ public static class MetadataResolver
 
         foreach (var instruction in instructions)
         {
+            // A PC-relative indexed GOT load has already been resolved against the exact
+            // loaded game image and replaced with its proven BSS metadata-slot address.
+            // Keep it as an integer address here; the following pointer-sized dereference
+            // is the operation that materializes the symbolic Type/MethodInfo/FieldInfo.
+            if (ffnovaMetadataUsageSlotAddressLoads.Contains(instruction))
+                continue;
+
             for (var i = 0; i < instruction.Operands.Count; i++)
             {
                 // The operand-zero slot of a Move is its destination, not a memory load.
@@ -663,26 +675,52 @@ public static class MetadataResolver
     }
 
     private static Dictionary<LocalVariable, MetadataUsage> FindFfnovaMetadataUsageSlotLocals(
-        MethodAnalysisContext method, List<Instruction> instructions)
+        MethodAnalysisContext method,
+        List<Instruction> instructions,
+        out HashSet<Instruction> resolvedPcRelativeAddressLoads)
     {
         var slots = new Dictionary<LocalVariable, MetadataUsage>();
+        resolvedPcRelativeAddressLoads = [];
         var app = method.AppContext;
         var libContext = app.LibMC2ILContext;
         var binary = app.Binary;
-        if (!binary.is32Bit || app.MetadataVersion != 24.1f)
+        if (!binary.is32Bit || app.MetadataVersion != 24.1f
+            || app.InstructionSet is not ArmV7InstructionSet
+            || binary.PointerSizeBytes != 4)
             return slots;
 
+        var immediateDefinitions = BuildFieldAccessDefinitionMap(instructions);
         foreach (var instruction in instructions)
         {
             if (instruction is not
                 {
                     OpCode: OpCode.Move,
-                    Operands: [LocalVariable destination,
-                        MemoryOperand { Base: null, Index: null, Scale: 0, Addend: > 0 } absoluteSlot]
+                    Operands: [LocalVariable destination, var source]
                 })
                 continue;
 
-            var gotAddress = unchecked((ulong)absoluteSlot.Addend);
+            ulong gotAddress;
+            var isPcRelativeIndexedLoad = false;
+            if (source is MemoryOperand
+                {
+                    Base: null,
+                    Index: null,
+                    Scale: 0,
+                    Addend: > 0
+                } absoluteSlot)
+            {
+                gotAddress = unchecked((ulong)absoluteSlot.Addend);
+            }
+            else if (source is MemoryOperand pcRelativeSlot
+                && TryResolveArmV7PcRelativeAddress(method, pcRelativeSlot, immediateDefinitions, out gotAddress))
+            {
+                isPcRelativeIndexedLoad = true;
+            }
+            else
+            {
+                continue;
+            }
+
             // A direct metadata-usage address is already the value slot; only
             // record the pointer provenance when the GOT indirection is required.
             if (ResolveMetadataGlobalAtAddress(libContext, gotAddress, followIndirection: false) is not null
@@ -701,8 +739,23 @@ public static class MetadataResolver
                 continue;
 
             slots[destination] = usage;
-            TraceFfnovaFieldResolution(method,
-                $"METADATA_USAGE_SLOT local={destination.Name}; got=0x{gotAddress:X}; slot=0x{usageSlotAddress:X}; usageType={usage.Type}; rawValue=0x{usage.RawValue:X}");
+            if (isPcRelativeIndexedLoad)
+            {
+                // Replace the load of the GOT pointer with its verified image value.
+                // The next [destination] load is retained as the metadata dereference
+                // and is converted below using the validated usage provenance.
+                instruction.SetOperand(1, new Immediate(unchecked((long)usageSlotAddress)));
+                resolvedPcRelativeAddressLoads.Add(instruction);
+                TraceFfnovaFieldResolution(method,
+                    $"PC_RELATIVE_METADATA_SLOT local={destination.Name}; got=0x{gotAddress:X}; "
+                    + $"slot=0x{usageSlotAddress:X}; usageType={usage.Type}; rawValue=0x{usage.RawValue:X}");
+            }
+            else
+            {
+                TraceFfnovaFieldResolution(method,
+                    $"METADATA_USAGE_SLOT local={destination.Name}; got=0x{gotAddress:X}; "
+                    + $"slot=0x{usageSlotAddress:X}; usageType={usage.Type}; rawValue=0x{usage.RawValue:X}");
+            }
         }
 
         // Preserve provenance through simple SSA copies.
@@ -729,6 +782,111 @@ public static class MetadataResolver
         return slots;
     }
 
+    internal static bool TryResolveArmV7PcRelativeAddress(
+        MethodAnalysisContext method,
+        MemoryOperand memory,
+        IReadOnlyDictionary<LocalVariable, Instruction> definitions,
+        out ulong effectiveAddress)
+    {
+        effectiveAddress = 0;
+        if (memory.Base != null
+            || memory.Index is not LocalVariable index
+            || memory.Addend <= 0
+            || memory.Scale is < 0 or > 1)
+            return false;
+
+        if (TryResolveImmediateOperand(index, definitions, out var indexValue))
+            return TryResolveArmV7PcRelativeAddress(memory, definitions, out effectiveAddress);
+
+        // Clang frequently materializes the PC-relative GOT index with a literal-pool
+        // LDR rather than MOV immediate. Read that 32-bit literal from the original
+        // ELF image, then let FindFfnovaMetadataUsageSlotLocals validate the computed
+        // GOT entry against the actual metadata usage registry before accepting it.
+        if (!TryResolveArmV7LiteralPoolWord(method, index, definitions, out indexValue)
+            || indexValue < 0)
+            return false;
+
+        try
+        {
+            var address = checked(memory.Addend + indexValue);
+            if (address <= 0 || address > uint.MaxValue)
+                return false;
+
+            effectiveAddress = (uint)address;
+            TraceFfnovaFieldResolution(method,
+                $"PC_RELATIVE_LITERAL_INDEX local={index.Name}; value=0x{indexValue:X}; "
+                + $"base=0x{memory.Addend:X}; effective=0x{effectiveAddress:X}");
+            return true;
+        }
+        catch (OverflowException)
+        {
+            return false;
+        }
+    }
+
+    private static bool TryResolveArmV7LiteralPoolWord(
+        MethodAnalysisContext method,
+        LocalVariable local,
+        IReadOnlyDictionary<LocalVariable, Instruction> definitions,
+        out long value)
+    {
+        value = 0;
+        if (!definitions.TryGetValue(local, out var definition)
+            || definition is not
+            {
+                OpCode: OpCode.Move,
+                MemoryAccessSize: 4,
+                Operands: [LocalVariable, MemoryOperand
+                    { Base: null, Index: null, Scale: 0, Addend: > 0 } literal]
+            })
+            return false;
+
+        var binary = method.AppContext.Binary;
+        var literalAddress = unchecked((ulong)literal.Addend);
+        if (!binary.TryMapVirtualAddressToRaw(literalAddress, out var raw)
+            || raw < 0
+            || raw > binary.RawLength - sizeof(uint))
+            return false;
+
+        var literalValue = binary.ReadPointerAtVirtualAddress(literalAddress);
+        if (literalValue > uint.MaxValue)
+            return false;
+
+        value = (long)literalValue;
+        return true;
+    }
+
+    internal static bool TryResolveArmV7PcRelativeAddress(
+        MemoryOperand memory,
+        IReadOnlyDictionary<LocalVariable, Instruction> immediateDefinitions,
+        out ulong effectiveAddress)
+    {
+        effectiveAddress = 0;
+        if (memory.Base != null
+            || memory.Index is not LocalVariable index
+            || memory.Addend <= 0
+            || memory.Scale is < 0 or > 1
+            || !TryResolveImmediateOperand(index, immediateDefinitions, out var indexValue)
+            || indexValue < 0)
+            return false;
+
+        try
+        {
+            // With an index register and no LSL shift, ARM uses a scale of one.
+            // Capstone/ISIL may represent the unshifted form as either 0 or 1.
+            var address = checked(memory.Addend + indexValue);
+            if (address <= 0 || address > uint.MaxValue)
+                return false;
+
+            effectiveAddress = (uint)address;
+            return true;
+        }
+        catch (OverflowException)
+        {
+            return false;
+        }
+    }
+
     private static bool TryResolveFfnovaMetadataUsageSlotValue(
         MethodAnalysisContext method, MetadataUsage usage, out IOperand resolvedOperand)
     {
@@ -740,9 +898,21 @@ public static class MetadataResolver
         switch (usage.Type)
         {
             case MetadataUsageType.Type:
-            case MetadataUsageType.TypeInfo:
+                // Type usage is an Il2CppType* and represents a managed type descriptor.
                 resolvedOperand = app.ResolveIl2CppType(usage.AsType());
                 return true;
+
+            case MetadataUsageType.TypeInfo:
+            {
+                // TypeInfo usage is an Il2CppClass*, not an Il2CppType*. Keep that
+                // distinction so ARMv7 cctor guards and interface-offset reads can
+                // reason about the runtime class handle without treating it as an
+                // ordinary managed object.
+                var representedType = app.ResolveIl2CppType(usage.AsType());
+                resolvedOperand = new RuntimeClassTypeAnalysisContext(
+                    representedType, method.DeclaringType!.DeclaringAssembly);
+                return true;
+            }
 
             case MetadataUsageType.StringLiteral:
                 resolvedOperand = new StringLiteral(usage.AsLiteral());
@@ -1024,6 +1194,148 @@ public static class MetadataResolver
         Dictionary<LocalVariable, (LocalVariable Base, long Offset)>? fieldAddresses = null;
         Dictionary<LocalVariable, Instruction>? fieldAccessDefinitions = null;
         Dictionary<LocalVariable, Instruction>? uniqueFieldAccessDefinitions = null;
+        Dictionary<LocalVariable, Instruction[]>? iteratorFieldAddressDefinitions = null;
+        Dictionary<Instruction, (Block Block, int Index)>? iteratorInstructionLocations = null;
+
+        // A loop/branch Phi can merge two valid addresses of different fields in
+        // the same iterator type (for example this+0x20 and this+0x34, both
+        // ResourceID[]). The per-use resolver below correctly refuses to call
+        // that one unique address. Convert the load itself into a value Phi,
+        // resolving each incoming address on its own predecessor edge.
+        if (method.Name == "MoveNext"
+            && method.DeclaringType is { } iteratorPhiOwner
+            && IteratorFactoryRecovery.IsIteratorType(iteratorPhiOwner)
+            && method.AppContext.InstructionSet is ArmV7InstructionSet
+            && method.AppContext.Binary.is32Bit
+            && method.AppContext.MetadataVersion == 24.1f)
+        {
+            changed |= ResolveArmV7IteratorPhiFieldLoads(
+                method, instructions,
+                iteratorFieldAddressDefinitions ??= BuildFieldAddressDefinitionMap(instructions),
+                iteratorInstructionLocations ??= BuildInstructionLocationMap(method.ControlFlowGraph!));
+        }
+
+        // ARMv7 iterator state machines sometimes pass addresses of their own
+        // fields directly as ref/out call arguments. Those are not MemoryOperands,
+        // so the memory-field pass above cannot turn them into managed field refs.
+        // Rewrite only when the callee's ByRef<T> signature, this-relative reaching
+        // definition, unique metadata field offset, and unboxed field size all agree.
+        if (method.Name == "MoveNext"
+            && method.DeclaringType is { } iteratorDeclaringType
+            && IteratorFactoryRecovery.IsIteratorType(iteratorDeclaringType)
+            && method.AppContext.InstructionSet is ArmV7InstructionSet
+            && method.AppContext.Binary.is32Bit
+            && method.AppContext.MetadataVersion == 24.1f)
+        {
+            var addressDefinitions = BuildFieldAddressDefinitionMap(instructions);
+            var instructionLocations = BuildInstructionLocationMap(method.ControlFlowGraph!);
+            foreach (var call in instructions)
+            {
+                if (call.OpCode is not (OpCode.Call or OpCode.CallVoid)
+                    || call.Operands.Count == 0
+                    || call.Operands[0] is not MethodAnalysisContext targetMethod
+                    || !instructionLocations.TryGetValue(call, out var callLocation))
+                    continue;
+
+                var firstArgumentIndex = call.OpCode == OpCode.Call
+                    ? targetMethod.IsStatic ? 2 : 3
+                    : targetMethod.IsStatic ? 1 : 2;
+
+                for (var parameterIndex = 0;
+                     parameterIndex < targetMethod.Parameters.Count
+                        && firstArgumentIndex + parameterIndex < call.Operands.Count;
+                     parameterIndex++)
+                {
+                    if (targetMethod.Parameters[parameterIndex].ParameterType
+                            is not ByRefTypeAnalysisContext { ElementType: { } parameterElementType }
+                        || call.Operands[firstArgumentIndex + parameterIndex]
+                            is not LocalVariable addressLocal)
+                        continue;
+
+                    var carrierCompatible = IsCompatibleArmV7ByRefAddressCarrier(
+                        addressLocal.Type, parameterElementType);
+                    LocalVariable receiver = null!;
+                    long fieldOffset = 0;
+                    var addressResolved = carrierCompatible && TryResolveArmV7ThisAddressAtUse(
+                        addressLocal, callLocation.Block, callLocation.Index,
+                        instructionLocations, addressDefinitions, iteratorDeclaringType,
+                        new HashSet<(LocalVariable Local, Block Block, int BeforeIndex)>(),
+                        0, out receiver, out fieldOffset);
+
+                    FieldAnalysisContext? field = null;
+                    if (addressResolved && receiver != null && fieldOffset is >= 0 and <= int.MaxValue)
+                        field = FindUniqueInstanceFieldAtOffset(iteratorDeclaringType, (int)fieldOffset);
+
+                    var fieldTypeMatches = field != null
+                        && IsSameType(field.FieldType, parameterElementType);
+                    if (method.ShouldTraceFfnovaSemantic
+                        && iteratorDeclaringType.FullName.Contains("<LoadGameProcess>c__Iterator3", StringComparison.Ordinal)
+                        && targetMethod.Name == "IsResourceUseAB")
+                    {
+                        var reason = !carrierCompatible ? "byref-carrier-type-mismatch"
+                            : !addressResolved ? "this-relative-address-unresolved"
+                            : receiver == null ? "receiver-null"
+                            : fieldOffset is < 0 or > int.MaxValue ? "field-offset-out-of-range"
+                            : field == null ? "no-unique-field-at-offset"
+                            : !fieldTypeMatches ? "field-type-mismatch"
+                            : "field-type-and-address-proven";
+                        Console.Error.WriteLine(
+                            $"[FFNOVA_LOADGAMEPROCESS_BYREF_DIAG] method={method.FullName}; call={call.Index}; "
+                            + $"callee={targetMethod.FullName}; parameter={parameterIndex}; "
+                            + $"operand={addressLocal.Name}; register={addressLocal.Register.Name}; "
+                            + $"carrierType={addressLocal.Type?.FullName ?? "<unknown>"}; "
+                            + $"expectedElement={parameterElementType.FullName}; compatible={carrierCompatible}; "
+                            + $"addressResolved={addressResolved}; receiver={receiver?.Name ?? "<none>"}; "
+                            + $"fieldOffset=0x{fieldOffset:X}; field={field?.DeclaringType.FullName + "::" + field?.Name ?? "<none>"}; "
+                            + $"fieldType={field?.FieldType.FullName ?? "<none>"}; reason={reason}");
+                    }
+
+                    if (!addressResolved || receiver == null || field == null || !fieldTypeMatches)
+                        continue;
+
+                    long fieldSize;
+                    long expectedSize;
+                    try
+                    {
+                        var pointerSize = method.AppContext.Binary.PointerSizeBytes;
+                        fieldSize = GetArmV7ByRefFieldStorageSize(field.FieldType, pointerSize);
+                        expectedSize = GetArmV7ByRefFieldStorageSize(parameterElementType, pointerSize);
+                    }
+                    catch (Exception exception)
+                    {
+                        if (method.ShouldTraceFfnovaSemantic
+                            && iteratorDeclaringType.FullName.Contains("<LoadGameProcess>c__Iterator3", StringComparison.Ordinal)
+                            && targetMethod.Name == "IsResourceUseAB")
+                            Console.Error.WriteLine(
+                                $"[FFNOVA_LOADGAMEPROCESS_BYREF_SIZE_ERROR] method={method.FullName}; "
+                                + $"call={call.Index}; field={field.Name}; type={field.FieldType.FullName}; "
+                                + $"error={exception.GetType().Name}:{exception.Message}");
+                        continue;
+                    }
+
+                    if (fieldSize <= 0 || fieldSize != expectedSize)
+                    {
+                        if (method.ShouldTraceFfnovaSemantic
+                            && iteratorDeclaringType.FullName.Contains("<LoadGameProcess>c__Iterator3", StringComparison.Ordinal)
+                            && targetMethod.Name == "IsResourceUseAB")
+                            Console.Error.WriteLine(
+                                $"[FFNOVA_LOADGAMEPROCESS_BYREF_SIZE_MISMATCH] method={method.FullName}; "
+                                + $"call={call.Index}; field={field.Name}; fieldSize={fieldSize}; expectedSize={expectedSize}");
+                        continue;
+                    }
+
+                    call.SetOperand(
+                        firstArgumentIndex + parameterIndex,
+                        new AddressOf(new FieldReference(field, receiver, field.Offset)));
+                    if (method.ShouldTraceFfnovaSemantic)
+                        Console.Error.WriteLine(
+                            $"[FFNOVA_ITERATOR_BYREF_FIELD_ARGUMENT] method={method.FullName}; "
+                            + $"call={call.Index}; callee={targetMethod.FullName}; parameter={parameterIndex}; "
+                            + $"receiver={receiver.Name}; field={field.DeclaringType.FullName}::{field.Name}; "
+                            + $"offset=0x{fieldOffset:X}; elementType={field.FieldType.FullName}; size={fieldSize}");
+                }
+            }
+        }
 
         foreach (var instruction in instructions)
         {
@@ -1038,7 +1350,23 @@ public static class MetadataResolver
                 // deciding whether this access can be represented as a managed field.
                 if (traceFfnova)
                     TraceFfnovaFieldResolution(method,
-                        $"MEM operand={i}; instruction={instruction}; base={memory.Base?.ToString() ?? "<absolute>"}; addend=0x{memory.Addend:X}; index={memory.Index?.ToString() ?? "<none>"}; scale={memory.Scale}; accessSize={instruction.MemoryAccessSize?.ToString() ?? "<unknown>"}; operandWidth={instruction.OperandWidth?.ToString() ?? "<unknown>"}");
+                        $"MEM operand={i}; instruction={instruction}; native={(instruction.NativeAddress is { } memoryOperandNativeAddress ? $"0x{memoryOperandNativeAddress:X8}" : "<none>")}; base={memory.Base?.ToString() ?? "<absolute>"}; baseType={(memory.Base as LocalVariable)?.Type?.FullName ?? "<unknown>"}; baseContext={(memory.Base as LocalVariable)?.Type?.GetType().Name ?? "<none>"}; addend=0x{memory.Addend:X}; index={memory.Index?.ToString() ?? "<none>"}; scale={memory.Scale}; accessSize={instruction.MemoryAccessSize?.ToString() ?? "<unknown>"}; operandWidth={instruction.OperandWidth?.ToString() ?? "<unknown>"}; destinationType={(instruction.Destination as LocalVariable)?.Type?.FullName ?? "<unknown>"}; destinationContext={(instruction.Destination as LocalVariable)?.Type?.GetType().Name ?? "<none>"}");
+                    if (method.FullName == "GCommon.GameEngine::LoadAndRun"
+                        && method.UnderlyingPointer == 0x01F639E8
+                        && memory.Addend == 0
+                        && memory.Base is LocalVariable { Register.Name: "r6" or "r6_v8" } headerReceiver)
+                    {
+                        var headerMatches = IsArmV7ManagedObjectHeaderRead(
+                            instruction, method.AppContext.Binary.PointerSizeBytes);
+                        TraceFfnovaFieldResolution(method,
+                            $"OBJECT_HEADER_PROBE native={(instruction.NativeAddress is { } native ? $"0x{native:X8}" : "<none>")}; "
+                            + $"instruction={instruction}; base={headerReceiver.Name}; baseType={headerReceiver.Type?.FullName ?? "<unknown>"}; "
+                            + $"baseContext={headerReceiver.Type?.GetType().Name ?? "<none>"}; "
+                            + $"accessSize={instruction.MemoryAccessSize?.ToString() ?? "<unknown>"}; "
+                            + $"operandWidth={instruction.OperandWidth?.ToString() ?? "<unknown>"}; "
+                            + $"destinationType={(instruction.Destination as LocalVariable)?.Type?.FullName ?? "<unknown>"}; "
+                            + $"headerShapeMatches={headerMatches}; isManagedReference={headerReceiver.Type != null && IlGenerator.IsManagedReference(headerReceiver.Type)}");
+                    }
 
                 // ARMv7 IL2CPP static fields are often addressed as
                 // [Il2CppClass::static_fields + constantRegister]. Fold that register
@@ -1074,6 +1402,276 @@ public static class MetadataResolver
                 if (traceFfnova)
                     TraceFfnovaFieldResolution(method,
                         $"BASE local={local.Name}; type={local.Type?.FullName ?? "<unknown>"}; typeContext={local.Type?.GetType().Name ?? "<null>"}");
+
+                // In Free Fire 1.62.2 LoadAndRun(Type) and
+                // LoadGameProcess::MoveNext, IL2CPP reads the first pointer-sized
+                // word of a managed receiver to obtain its actual Il2CppClass*.
+                // Resolve the following vtable method/MethodInfo pair against the
+                // receiver's static type only; concrete runtime subtypes can vary,
+                // so the managed call must preserve virtual dispatch.
+                var isFfnovaLoadAndRunType = method.UnderlyingPointer == 0x01F639E8
+                    && method.FullName == "GCommon.GameEngine::LoadAndRun"
+                    && method.Parameters.Count == 4
+                    && method.Parameters[0].ParameterType.FullName == "System.Type";
+                var isFfnovaLoadGameProcessMoveNext = method.UnderlyingPointer == 0x01F64B20
+                    && method.FullName == "GCommon.GameEngine+<LoadGameProcess>c__Iterator3::MoveNext";
+                var pendingTypeAddressDefinitions = instructions
+                    .Where(candidate => ReferenceEquals(candidate.Destination, local))
+                    .ToArray();
+                var pendingTypeAddressIsProven = pendingTypeAddressDefinitions.Length > 0
+                    && pendingTypeAddressDefinitions.All(candidate =>
+                        candidate is { OpCode: OpCode.Add, Operands: [LocalVariable destination,
+                            LocalVariable candidateReceiver, Immediate addressOffset] }
+                        && ReferenceEquals(destination, local)
+                        && candidateReceiver.IsThis
+                        && candidateReceiver.Type?.FullName == method.DeclaringType!.FullName
+                        && addressOffset.Value == 0x18);
+                if (traceFfnova && isFfnovaLoadAndRunType && instruction.Index == 310)
+                    TraceFfnovaFieldResolution(method,
+                        $"PENDING_TYPE_FOLD_PROBE use={instruction}; base={local.Name}; "
+                        + $"definitions={pendingTypeAddressDefinitions.Length}; "
+                        + $"allThisPlus18={pendingTypeAddressIsProven}; "
+                        + $"defs={string.Join(" || ", pendingTypeAddressDefinitions.Select(candidate => candidate.ToString()))}; "
+                        + $"receiverFacts={string.Join(" || ", pendingTypeAddressDefinitions.Select(candidate => string.Join(",", candidate.Operands.OfType<LocalVariable>().Skip(1).Select(receiver => $"{receiver.Name}:isThis={receiver.IsThis}:type={receiver.Type?.FullName ?? "<null>"}"))))}");
+                if (traceFfnova && isFfnovaLoadAndRunType && instruction.Index == 310)
+                {
+                    var tracedLocals = new HashSet<LocalVariable>();
+                    void TracePendingTypeDefinitions(LocalVariable current, int depth)
+                    {
+                        if (depth > 5 || !tracedLocals.Add(current))
+                            return;
+                        var definitions = instructions
+                            .Where(candidate => ReferenceEquals(candidate.Destination, current))
+                            .ToArray();
+                        TraceFfnovaFieldResolution(method,
+                            $"PENDING_TYPE_DEF_TREE depth={depth}; local={current.Name}; "
+                            + $"register={current.Register}; type={current.Type?.FullName ?? "<null>"}; "
+                            + $"isThis={current.IsThis}; count={definitions.Length}");
+                        foreach (var definition in definitions)
+                        {
+                            TraceFfnovaFieldResolution(method,
+                                $"PENDING_TYPE_DEF_TREE_INSTRUCTION depth={depth}; local={current.Name}; "
+                                + $"index={definition.Index}; opcode={definition.OpCode}; "
+                                + $"operandWidth={definition.OperandWidth?.ToString() ?? "<null>"}; "
+                                + $"access={definition.MemoryAccessSize?.ToString() ?? "<null>"}; "
+                                + $"instruction={definition}");
+                            foreach (var source in definition.Sources.OfType<LocalVariable>())
+                                TracePendingTypeDefinitions(source, depth + 1);
+                            foreach (var source in definition.Operands.OfType<MemoryOperand>()
+                                         .SelectMany(operand => new[] { operand.Base, operand.Index })
+                                         .OfType<LocalVariable>())
+                                TracePendingTypeDefinitions(source, depth + 1);
+                        }
+                    }
+                    TracePendingTypeDefinitions(local, 0);
+                    var phiLocations = BuildInstructionLocationMap(method.ControlFlowGraph!);
+                    var pendingNodes = new HashSet<LocalVariable>();
+                    void TracePendingPhiEdges(LocalVariable current, int depth)
+                    {
+                        if (depth > 5 || !pendingNodes.Add(current))
+                            return;
+                        foreach (var definition in instructions.Where(candidate =>
+                                     ReferenceEquals(candidate.Destination, current)))
+                        {
+                            if (definition.OpCode == OpCode.Phi
+                                && phiLocations.TryGetValue(definition, out var phiLocation))
+                            {
+                                var block = phiLocation.Block;
+                                TraceFfnovaFieldResolution(method,
+                                    $"PENDING_TYPE_PHI_BLOCK local={current.Name}; phiIndex={phiLocation.Index}; "
+                                    + $"block=B{block.ID}; predecessors=[{string.Join(",", block.Predecessors.Select(p => p.ID))}]; "
+                                    + $"successors=[{string.Join(",", block.Successors.Select(p => p.ID))}]; "
+                                    + $"operandCount={definition.Operands.Count}");
+                                for (var predecessorIndex = 0;
+                                     predecessorIndex < block.Predecessors.Count;
+                                     predecessorIndex++)
+                                {
+                                    var predecessor = block.Predecessors[predecessorIndex];
+                                    var incoming = predecessorIndex + 1 < definition.Operands.Count
+                                        ? definition.Operands[predecessorIndex + 1] : null;
+                                    TraceFfnovaFieldResolution(method,
+                                        $"PENDING_TYPE_PHI_EDGE phiLocal={current.Name}; slot={predecessorIndex}; "
+                                        + $"pred=B{predecessor.ID}; succ=[{string.Join(",", predecessor.Successors.Select(p => p.ID))}]; "
+                                        + $"terminator={predecessor.Instructions.LastOrDefault()}; incoming={incoming}; "
+                                        + $"recent=[{string.Join(" || ", predecessor.Instructions.Skip(Math.Max(0, predecessor.Instructions.Count - 5)).Select(x => x.ToString()))}]");
+                                    if (incoming is LocalVariable incomingLocal)
+                                        TracePendingPhiEdges(incomingLocal, depth + 1);
+                                }
+                            }
+                            else
+                            {
+                                foreach (var source in definition.Sources.OfType<LocalVariable>())
+                                    TracePendingPhiEdges(source, depth + 1);
+                            }
+                        }
+                    }
+                    TracePendingPhiEdges(local, 0);
+                    foreach (var blockId in new[] { 9, 10, 21, 23, 62, 79, 80, 85 })
+                    {
+                        var block = method.ControlFlowGraph!.Blocks.FirstOrDefault(candidate => candidate.ID == blockId);
+                        if (block == null)
+                            continue;
+                        TraceFfnovaFieldResolution(method,
+                            $"PENDING_TYPE_CFG_BLOCK id=B{block.ID}; predecessors=[{string.Join(",", block.Predecessors.Select(p => p.ID))}]; "
+                            + $"successors=[{string.Join(",", block.Successors.Select(p => p.ID))}]; "
+                            + $"instructionCount={block.Instructions.Count}");
+                        foreach (var blockInstruction in block.Instructions)
+                            TraceFfnovaFieldResolution(method,
+                                $"PENDING_TYPE_CFG_INSTRUCTION block=B{block.ID}; index={block.Instructions.IndexOf(blockInstruction)}; "
+                                + $"instruction={blockInstruction}");
+                    }
+                    var pendingUseBlock = phiLocations.TryGetValue(instruction, out var pendingUseLocation)
+                        ? pendingUseLocation.Block : null;
+                    var earlyReturnBlock = method.ControlFlowGraph!.Blocks.FirstOrDefault(candidate => candidate.ID == 62);
+                    if (earlyReturnBlock != null && pendingUseBlock != null)
+                    {
+                        var pendingQueue = new Queue<Block>();
+                        var pendingPrevious = new Dictionary<Block, Block?>();
+                        pendingQueue.Enqueue(earlyReturnBlock);
+                        pendingPrevious[earlyReturnBlock] = null;
+                        while (pendingQueue.Count > 0 && pendingPrevious.Count < 96)
+                        {
+                            var currentBlock = pendingQueue.Dequeue();
+                            foreach (var successor in currentBlock.Successors)
+                            {
+                                if (pendingPrevious.ContainsKey(successor))
+                                    continue;
+                                pendingPrevious[successor] = currentBlock;
+                                pendingQueue.Enqueue(successor);
+                            }
+                        }
+
+                        var targetReachableFromEarlyReturn = pendingPrevious.ContainsKey(pendingUseBlock);
+                        var path = new List<int>();
+                        if (targetReachableFromEarlyReturn)
+                        {
+                            for (Block? current = pendingUseBlock; current != null; current = pendingPrevious[current])
+                                path.Add(current.ID);
+                            path.Reverse();
+                        }
+                        TraceFfnovaFieldResolution(method,
+                            $"PENDING_TYPE_EARLY_RETURN_REACHABILITY start=B{earlyReturnBlock.ID}; "
+                            + $"target=B{pendingUseBlock.ID}; reachable={targetReachableFromEarlyReturn}; "
+                            + $"visited={pendingPrevious.Count}; path={(path.Count == 0 ? "<none>" : string.Join("->", path))}");
+                        foreach (var block in pendingPrevious.Keys.OrderBy(candidate => candidate.ID))
+                        {
+                            TraceFfnovaFieldResolution(method,
+                                $"PENDING_TYPE_EARLY_RETURN_BLOCK id=B{block.ID}; "
+                                + $"predecessors=[{string.Join(",", block.Predecessors.Select(p => p.ID))}]; "
+                                + $"successors=[{string.Join(",", block.Successors.Select(p => p.ID))}]; "
+                                + $"last={block.Instructions.LastOrDefault()}");
+                        }
+                    }
+                }
+                // The SceneChange branch materializes the same stack local from
+                // this + 0x18 in mutually exclusive paths, then loads it at ISIL 310.
+                // Fold only if every definition of that local proves the same field address.
+                if (isFfnovaLoadAndRunType
+                    && method.AppContext.InstructionSet is ArmV7InstructionSet
+                    && method.AppContext.MetadataVersion == 24.1f
+                    && method.AppContext.Binary.PointerSizeBytes == 4
+                    && instruction.Index == 310
+                    && instruction.MemoryAccessSize == 4
+                    && instruction.OperandWidth == 32
+                    && pendingTypeAddressIsProven
+                    && instruction is { OpCode: OpCode.Move, Operands: [LocalVariable _, MemoryOperand
+                        { Index: null, Scale: 0, Addend: 0 }] }
+                    && FindUniqueInstanceFieldAtOffset(method.DeclaringType!, 0x18) is
+                        { Name: "m_PendingGameType", IsStatic: false, FieldType.FullName: "System.Type" } pendingTypeValueField)
+                {
+                    var addressDefinition = pendingTypeAddressDefinitions[0];
+                    var fieldOwner = (LocalVariable)addressDefinition.Operands[1];
+                    memory.Base = fieldOwner;
+                    memory.Addend = 0x18;
+                    instruction.SetOperand(i, memory);
+                    local = fieldOwner;
+                    if (method.ShouldTraceFfnovaSemantic)
+                        Console.Error.WriteLine(
+                            $"[FFNOVA_LOAD_AND_RUN_PENDING_TYPE_VALUE_FOLD] method={method.FullName}; "
+                            + $"addressIndex=86; loadIndex={instruction.Index}; receiver={fieldOwner.Name}; "
+                            + $"field={pendingTypeValueField.DeclaringType.FullName}::{pendingTypeValueField.Name}@0x{pendingTypeValueField.Offset:X}; "
+                            + $"type={pendingTypeValueField.FieldType.FullName}");
+                }
+
+                // The Free Fire 1.62.2 LoadAndRun(Type) path reads the header of
+                // m_PendingGameType at this exact ARM address. The preceding native
+                // sequence loads r6 from this+0x18 only on the non-null branch;
+                // the SSA register alias at the header read is not reliably typed.
+                // Use the field metadata and exact ISIL/native instruction pair to
+                // type only this use, rather than globally typing every r6 alias.
+                if (method.FullName == "GCommon.GameEngine::LoadAndRun"
+                    && method.UnderlyingPointer == 0x01F639E8
+                    && method.AppContext.InstructionSet is ArmV7InstructionSet
+                    && method.AppContext.MetadataVersion == 24.1f
+                    && method.AppContext.Binary.PointerSizeBytes == 4
+                    // The ISIL instruction does not retain NativeAddress, so the exact
+                    // 1.62.2 ARM mapping is guarded by its stable instruction index (108)
+                    // and the matching r6 field load at index 85 instead.
+                    && instruction.Index == 108
+                    && instruction is { OpCode: OpCode.Move, Operands: [LocalVariable pendingTypeClassPointer, MemoryOperand
+                        { Base: LocalVariable receiver, Index: null, Scale: 0, Addend: 0 }] }
+                    && receiver.Register.Name.StartsWith("r6", StringComparison.Ordinal)
+                    && (instruction.MemoryAccessSize == 4 || instruction.OperandWidth == 32)
+                    && FindUniqueInstanceFieldAtOffset(method.DeclaringType!, 0x18) is
+                        { Name: "m_PendingGameType", IsStatic: false, FieldType.FullName: "System.Type" } pendingTypeField
+                    && instructions.Any(candidate => candidate.Index == 85
+                        && candidate is { OpCode: OpCode.Move, Operands: [LocalVariable fieldValue, MemoryOperand
+                            { Index: null, Scale: 0, Addend: 0x18 }] }
+                        && fieldValue.Register.Name.StartsWith("r6", StringComparison.Ordinal)))
+                {
+                    if (receiver.Type == null
+                        || receiver.Type is RuntimeClassTypeAnalysisContext
+                        || receiver.Type.FullName is "System.IntPtr" or "System.UIntPtr" or "System.Object")
+                    {
+                        receiver.Type = pendingTypeField.FieldType;
+                        changed = true;
+                    }
+
+                    if (pendingTypeClassPointer.Type is not RuntimeClassTypeAnalysisContext runtimeClass
+                        || !runtimeClass.IsVirtualDispatchOnly
+                        || !ReferenceEquals(runtimeClass.RepresentedType, pendingTypeField.FieldType))
+                    {
+                        pendingTypeClassPointer.Type = new RuntimeClassTypeAnalysisContext(
+                            pendingTypeField.FieldType, method.DeclaringType!.DeclaringAssembly,
+                            isVirtualDispatchOnly: true);
+                        changed = true;
+                    }
+
+                    if (method.ShouldTraceFfnovaSemantic)
+                        Console.Error.WriteLine(
+                            $"[FFNOVA_PENDING_GAME_TYPE_HEADER_PROVEN] method={method.FullName}; "
+                            + $"native=0x01F63AA0; isilIndex={instruction.Index}; receiver={receiver.Name}; "
+                            + $"field={pendingTypeField.DeclaringType.FullName}::{pendingTypeField.Name}@0x{pendingTypeField.Offset:X}; "
+                            + $"classPointer={pendingTypeClassPointer.Name}; type={pendingTypeField.FieldType.FullName}");
+                }
+
+                if (method.AppContext.InstructionSet is ArmV7InstructionSet
+                    && method.AppContext.Binary.is32Bit
+                    && method.AppContext.MetadataVersion == 24.1f
+                    && (isFfnovaLoadAndRunType || isFfnovaLoadGameProcessMoveNext)
+                    && IsArmV7ManagedObjectHeaderRead(instruction, method.AppContext.Binary.PointerSizeBytes)
+                    && instruction.Destination is LocalVariable objectHeaderClassPointer
+                    && local.Type is { } staticReceiverType
+                    && IlGenerator.IsManagedReference(staticReceiverType)
+                    && method.DeclaringType is { } callerType)
+                {
+                    if (objectHeaderClassPointer.Type is not RuntimeClassTypeAnalysisContext currentRuntimeClass
+                        || !currentRuntimeClass.IsVirtualDispatchOnly
+                        || !ReferenceEquals(currentRuntimeClass.RepresentedType, staticReceiverType))
+                    {
+                        objectHeaderClassPointer.Type = new RuntimeClassTypeAnalysisContext(
+                            staticReceiverType, callerType.DeclaringAssembly, isVirtualDispatchOnly: true);
+                        // ResolveTypesAndFields runs virtual dispatch before field offsets.
+                        // Mark this type change so its fixpoint performs another dispatch pass.
+                        changed = true;
+                        if (method.ShouldTraceFfnovaSemantic)
+                            Console.WriteLine(
+                                $"[FFNOVA_OBJECT_HEADER_VTABLE_TYPE] method={method.FullName}; "
+                                + $"classPointer={objectHeaderClassPointer.Name}; staticReceiver={staticReceiverType.FullName}; "
+                                + $"native=0x{method.UnderlyingPointer:X8}");
+                    }
+                    continue;
+                }
 
                 // ARM64 often computes the base of an inline struct once, then loads
                 // several fields through it. Recover the original object and byte offset.
@@ -1115,6 +1713,29 @@ public static class MetadataResolver
                             TraceFfnovaFieldResolution(method, "SKIP ARMv7 static address fold due to offset overflow");
                         }
                     }
+                    else if (TryResolveArmV7IteratorFieldAddress(
+                                 method, instruction, local, memory.Addend, instruction.MemoryAccessSize,
+                                 iteratorFieldAddressDefinitions ??= BuildFieldAddressDefinitionMap(instructions),
+                                 iteratorInstructionLocations ??= BuildInstructionLocationMap(method.ControlFlowGraph!),
+                                 out var iteratorReceiver, out var iteratorFieldOffset))
+                    {
+                        try
+                        {
+                            memory.Base = iteratorReceiver;
+                            memory.Addend = checked(memory.Addend + iteratorFieldOffset);
+                            instruction.SetOperand(i, memory);
+                            local = iteratorReceiver;
+                            if (traceFfnova)
+                                TraceFfnovaFieldResolution(method,
+                                    $"ARMV7_ITERATOR_FIELD_FOLD receiver={iteratorReceiver.Name}; "
+                                    + $"offset=0x{iteratorFieldOffset:X}; memory={memory}");
+                        }
+                        catch (OverflowException)
+                        {
+                            TraceFfnovaFieldResolution(method,
+                                "SKIP ARMv7 iterator field-address fold due to offset overflow");
+                        }
+                    }
                     else if (TryResolveArmV7LoadGameProcessFieldAddress(
                                  method, local,
                                  uniqueFieldAccessDefinitions ??= BuildUniqueFieldAccessDefinitionMap(instructions),
@@ -1128,16 +1749,59 @@ public static class MetadataResolver
                             local = sceneListReceiver;
                             if (traceFfnova)
                                 TraceFfnovaFieldResolution(method,
-                                    $"ARMV7_ITERATOR_FIELD_FOLD receiver={sceneListReceiver.Name}; "
+                                    $"ARMV7_ITERATOR_SCENE_LIST_FOLD receiver={sceneListReceiver.Name}; "
                                     + $"offset=0x{sceneListOffset:X}; memory={memory}");
                         }
                         catch (OverflowException)
                         {
                             TraceFfnovaFieldResolution(method,
-                                "SKIP ARMv7 iterator scene-list address fold due to offset overflow");
+                                "SKIP ARMv7 legacy scene-list address fold due to offset overflow");
+                        }
+                    }
+                    else if (TryResolveArmV7LoadAndRunFieldAddress(
+                                 method, instruction, local,
+                                 iteratorFieldAddressDefinitions ??= BuildFieldAddressDefinitionMap(instructions),
+                                 iteratorInstructionLocations ??= BuildInstructionLocationMap(method.ControlFlowGraph!),
+                                 out var gameEngineReceiver, out var gameEngineOffset))
+                    {
+                        try
+                        {
+                            memory.Base = gameEngineReceiver;
+                            memory.Addend = checked(memory.Addend + gameEngineOffset);
+                            instruction.SetOperand(i, memory);
+                            local = gameEngineReceiver;
+                            changed = true;
+                            if (traceFfnova)
+                                TraceFfnovaFieldResolution(method,
+                                    $"ARMV7_LOAD_AND_RUN_PENDING_TYPE_FOLD receiver={gameEngineReceiver.Name}; "
+                                    + $"offset=0x{gameEngineOffset:X}; memory={memory}");
+                        }
+                        catch (OverflowException)
+                        {
+                            TraceFfnovaFieldResolution(method,
+                                "SKIP ARMv7 LoadAndRun pending-type address fold due to offset overflow");
                         }
                     }
                 }
+
+                    if (local.Type == null
+                        && method.AppContext.InstructionSet is ArmV7InstructionSet
+                        && method.AppContext.MetadataVersion == 24.1f
+                        && method.Name == "MoveNext"
+                        && method.DeclaringType is { } valueOwnerIteratorType
+                        && IteratorFactoryRecovery.IsIteratorType(valueOwnerIteratorType)
+                        && TryInferArmV7IteratorFieldValueType(
+                            local, instruction,
+                            iteratorFieldAddressDefinitions ??= BuildFieldAddressDefinitionMap(instructions),
+                            iteratorInstructionLocations ??= BuildInstructionLocationMap(method.ControlFlowGraph!),
+                            out var inferredFieldValueType))
+                    {
+                        local.Type = inferredFieldValueType;
+                        if (method.ShouldTraceFfnovaSemantic)
+                            Console.WriteLine(
+                                $"[FFNOVA_ITERATOR_FIELD_VALUE_TYPE] method={method.FullName}; "
+                                + $"local={local.Name}; type={inferredFieldValueType.FullName}; use={instruction.Index}");
+                    }
 
                 if (local.Type == null)
                 {
@@ -1301,13 +1965,28 @@ public static class MetadataResolver
 
                 instruction.SetOperand(i, resolved!);
 
-                // Preserve the metadata-proven types for the two exact coroutine
-                // fields whose register loads feed the ResourceID[] element-address
-                // chain. This lets ArrayRecovery prove both the array stride and
-                // the Int32 logical index without guessing pointer types.
+                // Once the exact metadata field path, byte offset and access width
+                // have been proven, its terminal field type is also authoritative
+                // for a Move result. Propagate only through the existing monotonic
+                // type-join helper: unknown locals are filled, compatible base
+                // references can be refined, and unrelated proven numeric/pointer
+                // categories remain untouched.
+                if (instruction.OpCode == OpCode.Move
+                    && instruction.Destination is LocalVariable fieldDestination
+                    && LocalVariables.PropagateProducedType(fieldDestination, fieldPath[^1].FieldType))
+                {
+                    if (traceFfnova)
+                        TraceFfnovaFieldResolution(method,
+                            $"METADATA_FIELD_VALUE_TYPE local={fieldDestination.Name}; "
+                            + $"field={fieldPath[^1].DeclaringType.FullName}::{fieldPath[^1].Name}; "
+                            + $"type={fieldPath[^1].FieldType.FullName}");
+                }
+
+                // Retain the original iterator-specific trace for the two fields
+                // that feed the ResourceID[] element-address chain.
                 if (method.FullName == "GCommon.GameEngine+<LoadGameProcess>c__Iterator3::MoveNext"
                     && instruction.OpCode == OpCode.Move
-                    && instruction.Destination is LocalVariable fieldDestination
+                    && instruction.Destination is LocalVariable iteratorFieldDestination
                     && fieldPath.Count == 1
                     && (fieldPath[0].Name is "<sceneList>__0" or "<i>__1")
                     && (fieldPath[0].Name == "<sceneList>__0"
@@ -1315,10 +1994,9 @@ public static class MetadataResolver
                             { ElementType.FullName: "GCommon.ResourceID" }
                         : fieldPath[0].FieldType.FullName == "System.Int32"))
                 {
-                    LocalVariables.PropagateProducedType(fieldDestination, fieldPath[0].FieldType);
                     if (traceFfnova)
                         TraceFfnovaFieldResolution(method,
-                            $"ARMV7_ITERATOR_FIELD_TYPE local={fieldDestination.Name}; "
+                            $"ARMV7_ITERATOR_FIELD_TYPE local={iteratorFieldDestination.Name}; "
                             + $"field={fieldPath[0].Name}; type={fieldPath[0].FieldType.FullName}");
                 }
 
@@ -1675,6 +2353,26 @@ public static class MetadataResolver
         }
     }
 
+    internal static long GetArmV7ByRefFieldStorageSize(TypeAnalysisContext type, int pointerSize)
+    {
+        // A reference-typed field stores one object reference, not the size of the
+        // referenced object's instance layout. In particular, System.String has a
+        // larger object header/body size than its 4-byte ARMv7 field slot.
+        return type.IsValueType ? TypeSizes.UnboxedSize(type, pointerSize) : pointerSize;
+    }
+
+    internal static bool IsCompatibleArmV7ByRefAddressCarrier(
+        TypeAnalysisContext? addressType,
+        TypeAnalysisContext parameterElementType)
+    {
+        // Keep the pre-existing exact ByRef<T> proof. A raw 32-bit integer or an
+        // untyped register is not enough to rewrite an iterator's storage into a managed
+        // ref/out field address: that speculative rewrite previously erased the inferred
+        // UnityEngine.Object& / Boolean& types from LoadPreloadResource.MoveNext.
+        return addressType is ByRefTypeAnalysisContext { ElementType: { } localElementType }
+            && IsSameType(parameterElementType, localElementType);
+    }
+
     private static FieldAnalysisContext? FindUniqueInstanceFieldAtOffset(TypeAnalysisContext owner, int offset)
     {
         FieldAnalysisContext? match = null;
@@ -1884,6 +2582,7 @@ public static class MetadataResolver
         var cfg = method.ControlFlowGraph!;
         List<Instruction>? instructions = null;
         var throwTopologyChanged = false;
+        var rewrittenGenericClassInitCalls = new List<Instruction>();
 
         foreach (var block in cfg.Blocks)
         {
@@ -1921,6 +2620,21 @@ public static class MetadataResolver
 
             if (keyFunctionAddresses.IsKeyFunctionAddress(target))
             {
+                // Exported ARMv7 class-init thunks have the same managed semantics as the
+                // fingerprinted local helper, but are recognized through the exact key-function
+                // table rather than the FF 1.62.2 private helper fingerprint.
+                if (keyFunctionAddresses is ArmV7KeyFunctionAddresses mappedArmV7
+                    && mappedArmV7.IsClassInitThunk(target))
+                {
+                    if (!TryRewriteArmV7ClassInitCall(callInstruction, method))
+                        method.AddWarning(
+                            $"ARMV7_CLASS_INIT_MANAGED_REWRITE_UNAVAILABLE Method={method.FullName} "
+                            + $"Target=0x{target:X8}; Call={callInstruction}");
+                    else if (target == 0x0075B2C8)
+                        rewrittenGenericClassInitCalls.Add(callInstruction);
+                    continue;
+                }
+
                 HandleKeyFunction(method.AppContext, callInstruction, target, keyFunctionAddresses);
 
                 if (target == keyFunctionAddresses.il2cpp_codegen_initialize_runtime_metadata_inline
@@ -1938,8 +2652,12 @@ public static class MetadataResolver
             {
                 if (keyFunctionAddresses is ArmV7KeyFunctionAddresses armV7 && armV7.IsClassInitThunk(target))
                 {
-                    HandleKeyFunction(method.AppContext, callInstruction,
-                        armV7.il2cpp_runtime_class_init_actual, keyFunctionAddresses);
+                    if (!TryRewriteArmV7ClassInitCall(callInstruction, method))
+                        method.AddWarning(
+                            $"ARMV7_CLASS_INIT_MANAGED_REWRITE_UNAVAILABLE Method={method.FullName} "
+                            + $"Target=0x{target:X8}; Call={callInstruction}");
+                    else if (target == 0x0075B2C8)
+                        rewrittenGenericClassInitCalls.Add(callInstruction);
                     continue;
                 }
 
@@ -1963,6 +2681,17 @@ public static class MetadataResolver
                     throwTopologyChanged = true;
                     continue;
                 }
+
+                // These exact Free Fire 1.62.2 cast-failure bodies call the native
+                // raiser and then release the temporary message buffer. Rewriting the
+                // raiser to a terminal Throw here hides the cleanup from the later
+                // four-helper matcher. Defer only the two fingerprinted method bodies.
+                if (ThrowHelperRecovery.ShouldDeferFreeFire1622CastRaiser(
+                        method.AppContext.MetadataVersion,
+                        method.AppContext.InstructionSet is ArmV7InstructionSet,
+                        method.UnderlyingPointer,
+                        target))
+                    continue;
 
                 // Not a managed method at all. Exception-name strings are only a hint: native helpers
                 // can reference exception types without throwing them, so require either a proven
@@ -2029,9 +2758,471 @@ public static class MetadataResolver
             singleTargetMethod.AppContext.InstructionSet.CallingConventionResolver?.RemapRawArguments(callInstruction, singleTargetMethod, method);
         }
 
+        // The exact generic Class::Init thunk may be rewritten here, before
+        // ResolveVerifiedArmV7ClassInitCalls can see its native address. Defer CFG
+        // surgery until this block traversal is complete, then remove only the
+        // fingerprint-backed initialized-state byte guard surrounding that call.
+        foreach (var classInitCall in rewrittenGenericClassInitCalls)
+        {
+            var removedGuard = TryRemoveVerifiedArmV7InitializedFlagGuard(
+                cfg, classInitCall, method);
+            if (method.ShouldTraceFfnovaSemantic)
+                Console.WriteLine(
+                    $"[ARMV7_INITIALIZED_FLAG_GUARD] method={method.FullName}; "
+                    + $"removed={removedGuard}; call={classInitCall}");
+        }
+
         if (throwTopologyChanged)
             cfg.RemoveUnreachableBlocks();
         cfg.MergeCallBlocks();
+    }
+
+    internal static int ResolveArmV7IsInstanceHelpers(MethodAnalysisContext method)
+    {
+        if (method.AppContext.MetadataVersion != 24.1f
+            || method.AppContext.InstructionSet is not ArmV7InstructionSet
+            || !method.AppContext.Binary.is32Bit)
+            return 0;
+
+        var recovered = 0;
+        foreach (var instruction in method.ControlFlowGraph!.Instructions)
+        {
+            if (ArmV7IsInstanceHelperRecovery.TryRewrite(method, instruction))
+            {
+                recovered++;
+                if (method.ShouldTraceFfnovaSemantic)
+                    Console.WriteLine(
+                        $"[ARMV7_ISINSTANCE_HELPER_RECOVERED] method={method.FullNameWithSignature}; "
+                        + $"instruction={instruction.Index}; target=il2cpp_vm_object_is_inst");
+            }
+        }
+
+        return recovered;
+    }
+
+    internal static bool ResolveVerifiedArmV7ClassInitCalls(MethodAnalysisContext method)
+    {
+        if (!method.AppContext.Binary.is32Bit || method.AppContext.MetadataVersion != 24.1f
+            || method.ControlFlowGraph == null)
+            return false;
+
+        var changed = false;
+        var rewrittenGenericClassInitCalls = new List<Instruction>();
+        foreach (var instruction in method.ControlFlowGraph.Instructions.ToArray())
+        {
+            // ResolveCalls may already have converted the exact fingerprinted
+            // 0x75B2C8 generic-class helper into this managed external reference.
+            // It no longer carries an Immediate ARM target, so collect it here too;
+            // otherwise the verified +0xBE has_cctor guard remains even though
+            // its only slow-path call has already been safely lowered.
+            if (instruction is
+                {
+                    OpCode: OpCode.CallVoid,
+                    Operands:
+                    [
+                        RuntimeHelpersRunClassConstructorReference,
+                        TypeAnalysisContext
+                    ]
+                })
+            {
+                rewrittenGenericClassInitCalls.Add(instruction);
+                continue;
+            }
+            if (instruction.OpCode is not (OpCode.Call or OpCode.CallVoid)
+                || instruction.Operands.Count == 0
+                || instruction.Operands[0] is not Immediate target
+                || !MetadataInitGuardRemover.IsVerifiedArmV7ClassInitHelperTarget(
+                    method.AppContext, target.UnsignedValue))
+                continue;
+
+            // The generic-class wrapper returns a native success flag. It is
+            // equivalent to RunClassConstructor only when that flag is dead;
+            // never discard a live native return value.
+            if (target.UnsignedValue == 0x0075B2C8
+                && instruction.OpCode == OpCode.Call
+                && instruction.Operands.Count > 1
+                && instruction.Operands[1] is LocalVariable classInitResult
+                && method.ControlFlowGraph!.Instructions.Any(candidate => candidate != instruction
+                    && DeadCodeEliminator.UsedLocals(candidate)
+                        .Any(used => ReferenceEquals(used, classInitResult))))
+            {
+                method.AddWarning(
+                    $"ARMV7_GENERIC_CLASS_INIT_RESULT_USED Method={method.FullName} "
+                    + $"Target=0x{target.UnsignedValue:X8}; native success result is live.");
+                continue;
+            }
+
+            if (TryRewriteArmV7ClassInitCall(instruction, method))
+            {
+                changed = true;
+                if (target.UnsignedValue == 0x0075B2C8)
+                    rewrittenGenericClassInitCalls.Add(instruction);
+                continue;
+            }
+
+            if (TryElideArmV7ClassInitCallBeforeStaticField(
+                    instruction, method.ControlFlowGraph.Instructions))
+            {
+                changed = true;
+                if (method.ShouldTraceFfnovaSemantic)
+                    Console.WriteLine(
+                        $"[ARMV7_CLASS_INIT_ELIDED_BEFORE_STATIC_FIELD] method={method.FullName}; "
+                        + $"target=0x{target.UnsignedValue:X8}; following static field initializes the exact represented type");
+                continue;
+            }
+
+            var firstArgument = instruction.OpCode == OpCode.CallVoid ? 1 : 2;
+            var argumentType = instruction.Operands.Count > firstArgument
+                ? (instruction.Operands[firstArgument] as LocalVariable)?.Type?.FullName ?? "<unresolved>"
+                : "<missing>";
+            method.AddWarning(
+                $"ARMV7_CLASS_INIT_MANAGED_REWRITE_UNAVAILABLE Method={method.FullName} "
+                + $"Target=0x{target.UnsignedValue:X8}; ArgumentType={argumentType}; "
+                + $"Call={instruction}; expected RuntimeHelpers.RunClassConstructor(RuntimeTypeHandle)");
+        }
+
+        // Unity 2018 / Free Fire 1.62.2 may put an initialized-state byte
+        // test immediately before the fingerprinted generic Class::Init helper.
+        // The fast edge skips the helper; the slow edge contains only the helper
+        // and rejoins the fast edge. Once the helper is lowered to the idempotent
+        // CLR RunClassConstructor call, executing it on both edges preserves
+        // class-init semantics and removes the unverified native class-field read.
+        foreach (var call in rewrittenGenericClassInitCalls)
+            if (TryRemoveVerifiedArmV7InitializedFlagGuard(method.ControlFlowGraph!, call, method))
+                changed = true;
+
+        return changed;
+    }
+
+    internal static bool TryRemoveVerifiedArmV7InitializedFlagGuard(
+        ISILControlFlowGraph cfg,
+        Instruction classInitCall,
+        MethodAnalysisContext? method = null)
+    {
+        var trace = method != null
+            && (method.FullName.Contains("GCommon.UIBaseController::CreateView", StringComparison.Ordinal)
+                || method.FullName.Contains("COW.GameStartup::StartGame", StringComparison.Ordinal)
+                || method.FullName.Contains("COW.GameStartup::StartLauncher", StringComparison.Ordinal)
+                || method.FullName.Contains("COW.GameStartup::LaunchGame", StringComparison.Ordinal)
+                || method.FullName.Contains("COW.COWGameEntry::Awake", StringComparison.Ordinal));
+
+        bool Reject(string reason)
+        {
+            if (trace)
+                Console.WriteLine($"[ARMV7_HAS_CCTOR_GUARD_REJECT] method={method!.FullName}; reason={reason}; call={classInitCall}");
+            return false;
+        }
+
+        if (classInitCall is not
+            {
+                OpCode: OpCode.CallVoid,
+                Operands:
+                [
+                    RuntimeHelpersRunClassConstructorReference,
+                    TypeAnalysisContext representedType
+                ]
+            })
+            return Reject($"call-not-lowered-to-managed-runtime-helper; opcode={classInitCall.OpCode}; operands={string.Join(" | ", classInitCall.Operands)}");
+
+        if (representedType is RuntimeClassTypeAnalysisContext runtimeClass && runtimeClass.IsVirtualDispatchOnly)
+            return Reject("represented-type-is-virtual-dispatch-upper-bound");
+
+        var slow = cfg.Blocks.FirstOrDefault(block => block.Instructions.Contains(classInitCall));
+        if (slow == null)
+            return Reject("slow-block-not-found");
+        if (slow.Predecessors is not [var guard])
+            return Reject($"slow-block-predecessors={slow.Predecessors.Count}");
+        if (slow.Successors is not [var continuation])
+            return Reject($"slow-block-successors={slow.Successors.Count}");
+        var extraSlowInstructions = slow.Instructions
+            .Where(instruction => instruction != classInitCall && instruction.OpCode != OpCode.Nop)
+            .ToArray();
+        if (extraSlowInstructions.Length != 0)
+            return Reject($"slow-block-has-extra-operations={string.Join(" | ", extraSlowInstructions.Select(x => x.ToString()))}");
+
+        if (guard.Successors.Count != 2
+            || !guard.Successors.Contains(slow)
+            || !guard.Successors.Contains(continuation))
+            return Reject($"guard-successors={guard.Successors.Count}; slow={guard.Successors.Contains(slow)}; continuation={guard.Successors.Contains(continuation)}");
+        if (guard.Instructions.LastOrDefault() is not
+                {
+                    OpCode: OpCode.ConditionalJump,
+                    Operands: [Block branchTarget, LocalVariable predicate]
+                })
+            return Reject("guard-does-not-end-in-conditional-branch");
+        if (!ReferenceEquals(branchTarget, continuation))
+            return Reject($"branch-target-is-not-slow-continuation; target={branchTarget.ID}; continuation={continuation.ID}");
+
+        var definitions = new Dictionary<LocalVariable, Instruction>();
+        foreach (var instruction in cfg.Instructions)
+            if (instruction.Destination is LocalVariable destination)
+                definitions[destination] = instruction;
+
+        var predicateLocal = ResolveLocalCopy(predicate, definitions);
+        if (!definitions.TryGetValue(predicateLocal, out var predicateDefinition))
+            return Reject($"predicate-definition-not-found; predicate={predicate}; resolved={predicateLocal}");
+
+        var inverted = false;
+        if (predicateDefinition is
+            {
+                OpCode: OpCode.Not,
+                Operands: [_, LocalVariable notSource]
+            })
+        {
+            inverted = true;
+            var notSourceLocal = ResolveLocalCopy(notSource, definitions);
+            if (!definitions.TryGetValue(notSourceLocal, out predicateDefinition))
+                return Reject($"inverted-predicate-source-not-found; source={notSource}");
+        }
+
+        if (predicateDefinition is not
+                {
+                    OpCode: OpCode.CheckEqual or OpCode.CheckNotEqual,
+                    Operands: [_, LocalVariable masked, Immediate { Value: 0 }]
+                } comparison)
+            return Reject($"predicate-is-not-equality-against-zero; definition={predicateDefinition}");
+
+        var takenMeansBitSet = comparison.OpCode == OpCode.CheckNotEqual;
+        if (inverted)
+            takenMeansBitSet = !takenMeansBitSet;
+        if (!takenMeansBitSet)
+            return Reject($"branch-taken-does-not-mean-has-cctor-bit-set; comparison={comparison.OpCode}; inverted={inverted}");
+        if (!definitions.TryGetValue(ResolveLocalCopy(masked, definitions), out var and)
+            || and is not
+                {
+                    OpCode: OpCode.And,
+                    Operands: [_, LocalVariable flag, Immediate { Value: 1 }]
+                })
+            return Reject($"predicate-mask-is-not-bit-zero; masked={masked}");
+
+        var flagLocal = ResolveLocalCopy(flag, definitions);
+        if (!definitions.TryGetValue(flagLocal, out var flagLoad)
+            || flagLoad is not
+                {
+                    OpCode: OpCode.Move,
+                    MemoryAccessSize: 1,
+                    Operands:
+                    [
+                        LocalVariable,
+                        MemoryOperand
+                        {
+                            Base: LocalVariable,
+                            Index: null,
+                            Scale: 0,
+                            Addend: 0xBE
+                        }
+                    ]
+                })
+            return Reject($"flag-load-is-not-one-byte-Il2CppClass-plus-0xBE; definition={flagLoad}");
+
+        // The native has_cctor flag controls only whether the class initializer
+        // should be invoked. A managed RunClassConstructor call is idempotent, so
+        // once the exact type and 0xBE bit test are proven, route both states through
+        // the managed call and eliminate the native Il2CppClass field read.
+        var branch = guard.Instructions[^1];
+        branch.OpCode = OpCode.Jump;
+        branch.SetOperands(slow);
+        guard.CalculateBlockType();
+        cfg.RemoveEdge(guard, continuation);
+        cfg.RemoveUnreachableBlocks();
+        if (trace)
+            Console.WriteLine($"[ARMV7_HAS_CCTOR_GUARD_REMOVED] method={method!.FullName}; type={representedType.FullName}; call={classInitCall}");
+        return true;
+
+        static LocalVariable ResolveLocalCopy(
+            LocalVariable local,
+            IReadOnlyDictionary<LocalVariable, Instruction> definitions)
+        {
+            var visited = new HashSet<LocalVariable>();
+            while (visited.Add(local)
+                && definitions.TryGetValue(local, out var definition)
+                && definition is { OpCode: OpCode.Move, Operands: [_, LocalVariable source] })
+                local = source;
+            return local;
+        }
+    }
+
+    internal static bool TryElideArmV7ClassInitCallBeforeStaticField(
+        Instruction call, IReadOnlyList<Instruction> instructions)
+    {
+        if (call.OpCode is not (OpCode.Call or OpCode.CallVoid))
+            return false;
+
+        var firstArgument = call.OpCode == OpCode.CallVoid ? 1 : 2;
+        if (call.Operands.Count <= firstArgument
+            || call.Operands[firstArgument] is not LocalVariable
+                { Type: RuntimeClassTypeAnalysisContext runtimeClass }
+            || runtimeClass.IsVirtualDispatchOnly)
+            return false;
+
+        // A Call result is only an artefact of the native register lift. It must
+        // be dead before this void Class::Init helper can be replaced with Nop.
+        if (call.OpCode == OpCode.Call
+            && call.Destination is LocalVariable result
+            && instructions.Any(instruction => !ReferenceEquals(instruction, call)
+                && DeadCodeEliminator.UsedLocals(instruction)
+                    .Any(used => ReferenceEquals(used, result))))
+            return false;
+
+        var callIndex = -1;
+        for (var i = 0; i < instructions.Count; i++)
+        {
+            if (ReferenceEquals(instructions[i], call))
+            {
+                callIndex = i;
+                break;
+            }
+        }
+        if (callIndex < 0)
+            return false;
+
+        // CLI guarantees that a static field access runs the declaring type's
+        // initializer before the field is read. We may therefore elide this
+        // explicit native Class::Init only when the first observable instruction
+        // after it is a static field read from that exact represented type.
+        // Permit only Nops and ldtoken-like type moves between the helper and
+        // that read; never skip a call, branch, memory effect, or another type.
+        for (var i = callIndex + 1; i < instructions.Count; i++)
+        {
+            var candidate = instructions[i];
+            if (candidate.OpCode == OpCode.Nop)
+                continue;
+
+            if (candidate is
+                {
+                    OpCode: OpCode.Move,
+                    Operands: [LocalVariable, TypeAnalysisContext typeToken]
+                }
+                && IsSameType(typeToken, runtimeClass.RepresentedType))
+                continue;
+
+            if (candidate is
+                {
+                    OpCode: OpCode.Move,
+                    Operands: [LocalVariable, FieldReference fieldReference]
+                }
+                && fieldReference.Field.IsStatic
+                && IsSameType(fieldReference.Field.DeclaringType, runtimeClass.RepresentedType))
+            {
+                call.OpCode = OpCode.Nop;
+                call.SetOperands();
+                call.ImplicitDefinition = null;
+                return true;
+            }
+
+            return false;
+        }
+
+        return false;
+    }
+
+    internal static bool TryRewriteArmV7ClassInitCall(
+        Instruction call, ApplicationAnalysisContext appContext)
+    {
+        if (call.OpCode is not (OpCode.Call or OpCode.CallVoid))
+            return false;
+
+        var firstArgument = call.OpCode == OpCode.CallVoid ? 1 : 2;
+        if (call.Operands.Count <= firstArgument)
+            return false;
+
+        var representedType = call.Operands[firstArgument] switch
+        {
+            RuntimeClassTypeAnalysisContext runtimeClass
+                => ArmV7BoxHelperRecovery.UnwrapRuntimeClassType(runtimeClass),
+            LocalVariable { Type: RuntimeClassTypeAnalysisContext runtimeLocal }
+                => ArmV7BoxHelperRecovery.UnwrapRuntimeClassType(runtimeLocal),
+            TypeAnalysisContext type
+                => ArmV7BoxHelperRecovery.UnwrapRuntimeClassType(type),
+            _ => null
+        };
+
+        return TryRewriteArmV7ClassInitCall(call, appContext, representedType);
+    }
+
+    internal static bool TryRewriteArmV7ClassInitCall(
+        Instruction call, MethodAnalysisContext method)
+    {
+        if (call.OpCode is not (OpCode.Call or OpCode.CallVoid))
+            return false;
+
+        var firstArgument = call.OpCode == OpCode.CallVoid ? 1 : 2;
+        if (call.Operands.Count <= firstArgument)
+            return false;
+
+        var classArgument = call.Operands[firstArgument];
+        if (classArgument is RuntimeClassTypeAnalysisContext { IsVirtualDispatchOnly: true }
+            || classArgument is LocalVariable
+                { Type: RuntimeClassTypeAnalysisContext { IsVirtualDispatchOnly: true } })
+            return false;
+
+        // Direct typeof operands and locals copied from those operands both carry
+        // an Il2CppClass<T>* handle. Resolve only the represented managed Type; the
+        // original native class pointer must never become a managed argument.
+        var representedType = ArmV7BoxHelperRecovery.ResolveBoxedType(method, classArgument);
+        return TryRewriteArmV7ClassInitCall(call, method.AppContext, representedType, method);
+    }
+
+    private static bool TryRewriteArmV7ClassInitCall(
+        Instruction call,
+        ApplicationAnalysisContext appContext,
+        TypeAnalysisContext? representedType,
+        MethodAnalysisContext? method = null)
+    {
+        void Trace(string reason, string details)
+        {
+            if (method?.DeclaringType?.FullName == "GCommon.ConfigDataManager"
+                && method.Name == "ParseCSV")
+                Console.WriteLine(
+                    $"[FFNOVA_CLASS_INIT_REWRITE] reason={reason}; represented={representedType?.GetType().Name}:{representedType?.FullName}; {details}");
+        }
+
+        if (call.OpCode is not (OpCode.Call or OpCode.CallVoid))
+            return false;
+
+        // The normal caller has already established the exact helper/thunk identity.
+        // Keep this lower-level entry point version-safe too: lookalike addresses in
+        // later Unity builds or non-ARMv7 metadata must not inherit FF 1.62.2 semantics.
+        if (!appContext.Binary.is32Bit
+            || !appContext.Binary.IsLittleEndian
+            || appContext.InstructionSet is not ArmV7InstructionSet
+            || appContext.MetadataVersion != 24.1f)
+        {
+            Trace("UNSUPPORTED_RUNTIME_LAYOUT",
+                $"is32Bit={appContext.Binary.is32Bit}; littleEndian={appContext.Binary.IsLittleEndian}; "
+                + $"instructionSet={appContext.InstructionSet.GetType().Name}; metadata={appContext.MetadataVersion}");
+            return false;
+        }
+
+        var firstArgument = call.OpCode == OpCode.CallVoid ? 1 : 2;
+        if (call.Operands.Count <= firstArgument)
+        {
+            Trace("ARGUMENT_MISSING", $"operands={call.Operands.Count}; firstArgument={firstArgument}");
+            return false;
+        }
+
+        if (representedType == null)
+        {
+            Trace("TYPE_UNRESOLVED", $"argument={call.Operands[firstArgument]}; localType={(call.Operands[firstArgument] as LocalVariable)?.Type?.GetType().Name}:{(call.Operands[firstArgument] as LocalVariable)?.Type?.FullName}");
+            return false;
+        }
+
+        if (representedType is RuntimeMethodInfoAnalysisContext
+                or RuntimeFieldInfoAnalysisContext
+                or StaticFieldStorageTypeAnalysisContext
+            || representedType.FullName is "System.IntPtr" or "System.UIntPtr")
+        {
+            Trace("TYPE_NOT_MANAGED", $"resolvedType={representedType.GetType().Name}:{representedType.FullName}");
+            return false;
+        }
+
+        // RuntimeHelpers.RunClassConstructor is not always present in stripped
+        // IL2CPP metadata. Emit its real external MemberReference during CIL output
+        // instead of requiring a metadata MethodDefinition or injecting a fake body.
+        call.OpCode = OpCode.CallVoid;
+        call.SetOperands(RuntimeHelpersRunClassConstructorReference.Instance, representedType);
+        Trace("REWRITTEN_EXTERNAL_CLR_REFERENCE", "target=RuntimeHelpers.RunClassConstructor");
+        return true;
     }
 
     internal static int ResolveArmV7BoxHelpers(MethodAnalysisContext method)
@@ -2438,6 +3629,1495 @@ public static class MetadataResolver
                 => ReferenceEquals(firstSource, secondSource) && firstOffset.Value == secondOffset.Value,
             _ => false
         };
+    }
+
+    internal static bool ResolveArmV7IteratorPhiFieldLoads(
+        MethodAnalysisContext method,
+        List<Instruction> instructions,
+        IReadOnlyDictionary<LocalVariable, Instruction[]> definitions,
+        IReadOnlyDictionary<Instruction, (Block Block, int Index)> instructionLocations)
+    {
+        var graph = method.ControlFlowGraph!;
+        var phiDefinitions = new Dictionary<LocalVariable, (Instruction Phi, Block Block)>();
+        foreach (var block in graph.Blocks)
+        {
+            foreach (var instruction in block.Instructions)
+            {
+                if (instruction is { OpCode: OpCode.Phi, Operands: [LocalVariable destination, ..] })
+                    phiDefinitions[destination] = (instruction, block);
+            }
+        }
+
+        if (phiDefinitions.Count == 0)
+            return false;
+
+        var usedNumbers = new HashSet<int>(method.Locals.Select(local => local.Register.Number));
+        foreach (var instruction in instructions)
+            foreach (var operand in instruction.Operands)
+                if (operand is LocalVariable local)
+                    usedNumbers.Add(local.Register.Number);
+
+        var nextNumber = 0;
+        var changed = false;
+        foreach (var load in instructions.ToArray())
+        {
+            if (load is not
+                {
+                    OpCode: OpCode.Move,
+                    MemoryAccessSize: { } accessSize,
+                    Operands: [LocalVariable destination,
+                        MemoryOperand { Base: LocalVariable address, Index: null, Scale: 0, Addend: var memoryAddend }]
+                }
+                || !phiDefinitions.TryGetValue(address, out var selection)
+                || !instructionLocations.TryGetValue(load, out var loadLocation)
+                || !ReferenceEquals(selection.Block, loadLocation.Block)
+                || selection.Phi.Operands.Count != selection.Block.Predecessors.Count + 1
+                || selection.Block.Predecessors.Count == 0)
+                continue;
+
+            LocalVariable? commonReceiver = null;
+            TypeAnalysisContext? commonFieldType = null;
+            var selectedFields = new List<FieldAnalysisContext>(selection.Block.Predecessors.Count);
+            var safe = true;
+
+            for (var input = 1; input < selection.Phi.Operands.Count; input++)
+            {
+                if (selection.Phi.Operands[input] is not LocalVariable incoming)
+                {
+                    safe = false;
+                    break;
+                }
+
+                var predecessor = selection.Block.Predecessors[input - 1];
+                if (!TryResolveArmV7IteratorPhiInputAddress(
+                        incoming, predecessor, predecessor.Instructions.Count,
+                        instructionLocations, definitions, method.DeclaringType!,
+                        out var receiver, out var addressOffset))
+                {
+                    if (method.ShouldTraceFfnovaSemantic)
+                    {
+                        var incomingDefinitions = definitions.TryGetValue(incoming, out var defs)
+                            ? string.Join(" || ", defs.Select(definition => definition.ToString()))
+                            : "<no definition>";
+                        var predecessorInstructions = string.Join(" || ",
+                            predecessor.Instructions.Select(instruction => instruction.ToString()));
+                        var phiInputs = string.Join(" || ", selection.Phi.Operands.Skip(1)
+                            .Select((operand, index) => $"{index}:B{selection.Block.Predecessors.ElementAtOrDefault(index)?.ID}={operand}"));
+                        Console.Error.WriteLine(
+                            $"[FFNOVA_ITERATOR_PHI_FIELD_REJECT_EDGE] method={method.FullName}; "
+                            + $"load={load.Index}; phi={selection.Phi.Index}; edge={input - 1}; "
+                            + $"pred=B{predecessor.ID}; incoming={incoming.Name}; incomingType={incoming.Type?.FullName ?? "<null>"}; "
+                            + $"incomingDefinitions={incomingDefinitions}; predecessorInstructions={predecessorInstructions}; "
+                            + $"phiInputs={phiInputs}; resolvedReceiver=<none>; resolvedOffset=<none>");
+                    }
+                    safe = false;
+                    break;
+                }
+
+                long fieldOffset;
+                try
+                {
+                    fieldOffset = checked(addressOffset + memoryAddend);
+                }
+                catch (OverflowException)
+                {
+                    safe = false;
+                    break;
+                }
+
+                if (fieldOffset is < 0 or > int.MaxValue
+                    || FindUniqueInstanceFieldAtOffset(method.DeclaringType!, (int)fieldOffset)
+                        is not { } field)
+                {
+                    if (method.ShouldTraceFfnovaSemantic)
+                        Console.Error.WriteLine(
+                            $"[FFNOVA_ITERATOR_PHI_FIELD_REJECT_FIELD] method={method.FullName}; "
+                            + $"load={load.Index}; edge={input - 1}; pred=B{predecessor.ID}; "
+                            + $"incoming={incoming.Name}; receiver={receiver.Name}; "
+                            + $"addressOffset=0x{addressOffset:X}; fieldOffset=0x{fieldOffset:X}; "
+                            + $"memoryAddend=0x{memoryAddend:X}");
+                    safe = false;
+                    break;
+                }
+
+                if (commonReceiver != null && !ReferenceEquals(commonReceiver, receiver)
+                    || commonFieldType != null && !IsSameType(commonFieldType, field.FieldType))
+                {
+                    safe = false;
+                    break;
+                }
+
+                commonReceiver ??= receiver;
+                commonFieldType ??= field.FieldType;
+                selectedFields.Add(field);
+            }
+
+            var iteratorPointerSize = method.AppContext.Binary.PointerSizeBytes;
+            var iteratorFieldSizeMatches = commonFieldType != null
+                && (commonFieldType.IsValueType
+                    ? TypeSizes.UnboxedSize(commonFieldType, iteratorPointerSize) == accessSize
+                    : iteratorPointerSize == accessSize);
+            var iteratorDestinationTypeMatches = commonFieldType != null
+                && (destination.Type == null || IsSameType(destination.Type, commonFieldType));
+
+            if (!safe || commonReceiver == null || commonFieldType == null
+                || selectedFields.Count != selection.Block.Predecessors.Count
+                || !iteratorFieldSizeMatches || !iteratorDestinationTypeMatches)
+                continue;
+
+            while (!usedNumbers.Add(nextNumber))
+                nextNumber++;
+            var selectedValue = new LocalVariable(
+                $"iteratorPhiField{nextNumber}",
+                new Register(nextNumber, $"iteratorPhiField{nextNumber}"),
+                commonFieldType);
+            method.Locals.Add(selectedValue);
+
+            var fieldReads = selectedFields
+                .Select(field => (IOperand)new FieldReference(field, commonReceiver, field.Offset))
+                .ToList();
+            var valuePhi = new Instruction(-1, OpCode.Phi, [selectedValue, .. fieldReads]);
+            var insertAt = selection.Block.Instructions.FindIndex(instruction =>
+                instruction.OpCode != OpCode.Phi);
+            selection.Block.Instructions.Insert(
+                insertAt < 0 ? selection.Block.Instructions.Count : insertAt,
+                valuePhi);
+
+            load.SetOperands(destination, selectedValue);
+            load.MemoryAccessSize = null;
+            load.OperandWidth = null;
+            changed = true;
+
+            if (method.ShouldTraceFfnovaSemantic)
+                Console.Error.WriteLine(
+                    $"[FFNOVA_ITERATOR_PHI_FIELD_RESOLVED] method={method.FullName}; "
+                    + $"load={load.Index}; phi={selection.Phi.Index}; "
+                    + $"fields={string.Join(",", selectedFields.Select(field => $"{field.Name}@0x{field.Offset:X}"))}; "
+                    + $"type={commonFieldType.FullName}; receiver={commonReceiver.Name}; accessSize={accessSize}");
+        }
+
+        return changed;
+    }
+
+    internal static bool TryResolveArmV7IteratorPhiInputAddress(
+        LocalVariable incoming,
+        Block predecessor,
+        int beforeIndex,
+        IReadOnlyDictionary<Instruction, (Block Block, int Index)> instructionLocations,
+        IReadOnlyDictionary<LocalVariable, Instruction[]> definitions,
+        TypeAnalysisContext declaringType,
+        out LocalVariable receiver,
+        out long offset)
+    {
+        if (TryResolveArmV7ThisAddressAtUse(
+                incoming, predecessor, beforeIndex,
+                instructionLocations, definitions, declaringType,
+                new HashSet<(LocalVariable Local, Block Block, int BeforeIndex)>(),
+                0, out receiver, out offset)
+            && receiver != null)
+            return true;
+
+        // CFG simplification can leave a stale loop-carried Phi whose stack-slot
+        // back-edge is no longer reachable from the surviving predecessor list.
+        // In that case, accept only a complete whole-definition consensus: every
+        // concrete path must resolve to the same this-relative offset, and repeated
+        // Move/Add definitions must pass the strict structural-equivalence check.
+        return TryResolveArmV7ThisAddressFromUniqueDefinitions(
+                incoming, definitions, declaringType, out receiver, out offset)
+            && receiver != null;
+    }
+
+    private static Dictionary<LocalVariable, Instruction[]> BuildFieldAddressDefinitionMap(
+        List<Instruction> instructions) =>
+        instructions
+            .Where(instruction => instruction.Destination is LocalVariable)
+            .GroupBy(instruction => (LocalVariable)instruction.Destination!)
+            .ToDictionary(group => group.Key, group => group.ToArray());
+
+    private static Dictionary<Instruction, (Block Block, int Index)> BuildInstructionLocationMap(
+        ISILControlFlowGraph graph)
+    {
+        var result = new Dictionary<Instruction, (Block Block, int Index)>();
+        foreach (var block in graph.Blocks)
+            for (var index = 0; index < block.Instructions.Count; index++)
+                result[block.Instructions[index]] = (block, index);
+        return result;
+    }
+
+    private static bool TryInferArmV7IteratorFieldValueType(
+        LocalVariable local,
+        Instruction useInstruction,
+        IReadOnlyDictionary<LocalVariable, Instruction[]> definitions,
+        IReadOnlyDictionary<Instruction, (Block Block, int Index)> instructionLocations,
+        out TypeAnalysisContext valueType)
+    {
+        valueType = null!;
+        if (!instructionLocations.TryGetValue(useInstruction, out var useLocation)
+            || !TryFindReachingDefinitions(
+                local, useLocation.Block, useLocation.Index, out var reachingDefinitions))
+            return false;
+
+        TypeAnalysisContext? commonType = null;
+        foreach (var definition in reachingDefinitions)
+        {
+            TypeAnalysisContext? candidate = definition switch
+            {
+                { OpCode: OpCode.Move, Operands: [_, FieldReference field] }
+                    => field.Field.FieldType,
+                { OpCode: OpCode.Move, Operands: [_, TypeAnalysisContext type] }
+                    => type,
+                { OpCode: OpCode.Move, Operands: [_, LocalVariable source] }
+                    => source.Type,
+                { OpCode: OpCode.Phi, Operands.Count: > 1 }
+                    => InferPhiType(definition, definitions, new HashSet<LocalVariable>()),
+                _ => null
+            };
+
+            if (candidate == null
+                || candidate is RuntimeClassTypeAnalysisContext
+                    or RuntimeMethodInfoAnalysisContext
+                    or RuntimeFieldInfoAnalysisContext
+                    or StaticFieldStorageTypeAnalysisContext)
+                return false;
+
+            if (commonType != null && !IsSameType(commonType, candidate))
+                return false;
+
+            commonType ??= candidate;
+        }
+
+        if (commonType == null)
+            return false;
+
+        valueType = commonType;
+        return true;
+
+        TypeAnalysisContext? InferPhiType(
+            Instruction phi,
+            IReadOnlyDictionary<LocalVariable, Instruction[]> localDefinitions,
+            HashSet<LocalVariable> visited)
+        {
+            if (phi.Destination is not LocalVariable destination
+                || !visited.Add(destination)
+                || phi.Operands.Count < 2)
+                return null;
+
+            TypeAnalysisContext? merged = null;
+            for (var i = 1; i < phi.Operands.Count; i++)
+            {
+                if (phi.Operands[i] is not LocalVariable incoming)
+                    return null;
+
+                TypeAnalysisContext? incomingType = incoming.Type;
+                if (incomingType == null
+                    && localDefinitions.TryGetValue(incoming, out var incomingDefinitions)
+                    && incomingDefinitions.Length == 1)
+                {
+                    var producer = incomingDefinitions[0];
+                    incomingType = producer switch
+                    {
+                        { OpCode: OpCode.Move, Operands: [_, FieldReference field] }
+                            => field.Field.FieldType,
+                        { OpCode: OpCode.Move, Operands: [_, TypeAnalysisContext type] }
+                            => type,
+                        { OpCode: OpCode.Move, Operands: [_, LocalVariable source] }
+                            => source.Type,
+                        _ => null
+                    };
+                }
+
+                if (incomingType == null
+                    || merged != null && !IsSameType(merged, incomingType))
+                    return null;
+
+                merged ??= incomingType;
+            }
+
+            visited.Remove(destination);
+            return merged;
+        }
+    }
+
+    private static bool TryResolveArmV7IteratorFieldAddress(
+        MethodAnalysisContext method,
+        Instruction useInstruction,
+        LocalVariable address,
+        long memoryAddend,
+        int? memoryAccessSize,
+        IReadOnlyDictionary<LocalVariable, Instruction[]> definitions,
+        IReadOnlyDictionary<Instruction, (Block Block, int Index)> instructionLocations,
+        out LocalVariable receiver,
+        out long offset)
+    {
+        receiver = null!;
+        offset = 0;
+
+        if (method.Name != "MoveNext"
+            || method.DeclaringType is not { } declaringType
+            || !IteratorFactoryRecovery.IsIteratorType(declaringType)
+            || method.AppContext.InstructionSet is not ArmV7InstructionSet
+            || !method.AppContext.Binary.is32Bit
+            || method.AppContext.MetadataVersion != 24.1f
+            || memoryAccessSize is not { } accessSize
+            || !instructionLocations.TryGetValue(useInstruction, out var useLocation))
+            return false;
+
+        var addressResolved = TryResolveArmV7ThisAddressAtUse(
+            address, useLocation.Block, useLocation.Index,
+            instructionLocations, definitions, declaringType,
+            new HashSet<(LocalVariable Local, Block Block, int BeforeIndex)>(),
+            0, out var resolvedReceiver, out var resolvedOffset);
+        if (!addressResolved || resolvedReceiver == null)
+        {
+            if (method.ShouldTraceFfnovaSemantic)
+            {
+                var reachingSucceeded = TryFindReachingDefinitions(
+                    address, useLocation.Block, useLocation.Index, out var reachingDefinitions);
+                Console.Error.WriteLine(
+                    $"[FFNOVA_ITERATOR_FIELD_ADDRESS_REJECT] method={method.FullName}; use={useInstruction.Index}; "
+                    + $"local={address.Name}; register={address.Register.Name}; type={address.Type?.FullName ?? "<null>"}; "
+                    + $"block=B{useLocation.Block.ID}; position={useLocation.Index}; addend=0x{memoryAddend:X}; "
+                    + $"accessSize={accessSize}; reachingSucceeded={reachingSucceeded}; "
+                    + $"reachingDefinitions={string.Join(" || ", reachingDefinitions.Select(item => item.ToString()))}");
+                foreach (var definition in reachingDefinitions)
+                {
+                    if (!instructionLocations.TryGetValue(definition, out var definitionLocation))
+                        continue;
+                    var definitionResolved = TryResolveArmV7ThisAddressDefinitionAtUse(
+                        definition, definitionLocation.Block, definitionLocation.Index,
+                        instructionLocations, definitions, declaringType,
+                        new HashSet<(LocalVariable Local, Block Block, int BeforeIndex)>(),
+                        0, out var definitionReceiver, out var definitionOffset);
+                    Console.Error.WriteLine(
+                        $"[FFNOVA_ITERATOR_FIELD_ADDRESS_REJECT_DEF] use={useInstruction.Index}; "
+                        + $"definition={definition}; resolved={definitionResolved}; "
+                        + $"receiver={definitionReceiver?.Name ?? "<none>"}; offset=0x{definitionOffset:X}");
+                }
+            }
+            return false;
+        }
+
+        long fieldOffset;
+        try
+        {
+            fieldOffset = checked(resolvedOffset + memoryAddend);
+        }
+        catch (OverflowException)
+        {
+            return false;
+        }
+
+        if (fieldOffset is < 0 or > int.MaxValue
+            || FindUniqueInstanceFieldAtOffset(declaringType, (int)fieldOffset) is not { } field)
+        {
+            if (method.ShouldTraceFfnovaSemantic)
+                Console.Error.WriteLine(
+                    $"[FFNOVA_ITERATOR_FIELD_ADDRESS_REJECT_FIELD] method={method.FullName}; "
+                    + $"use={useInstruction.Index}; local={address.Name}; receiver={resolvedReceiver.Name}; "
+                    + $"addressOffset=0x{resolvedOffset:X}; memoryAddend=0x{memoryAddend:X}; "
+                    + $"fieldOffset=0x{fieldOffset:X}; accessSize={accessSize}; "
+                    + $"declaringFieldsAtOffset={string.Join(",", declaringType.Fields.Where(candidate => candidate.BackingData?.FieldOffset == (int)fieldOffset).Select(candidate => candidate.Name))}");
+            return false;
+        }
+
+        var pointerSize = method.AppContext.Binary.PointerSizeBytes;
+        long fieldSize;
+        try
+        {
+            fieldSize = field.FieldType.IsValueType
+                ? TypeSizes.UnboxedSize(field.FieldType, pointerSize)
+                : pointerSize;
+        }
+        catch
+        {
+            return false;
+        }
+
+        if (fieldSize != accessSize)
+        {
+            if (method.ShouldTraceFfnovaSemantic)
+                Console.Error.WriteLine(
+                    $"[FFNOVA_ITERATOR_FIELD_ADDRESS_REJECT_SIZE] method={method.FullName}; "
+                    + $"use={useInstruction.Index}; field={field.DeclaringType.FullName}::{field.Name}; "
+                    + $"fieldSize={fieldSize}; accessSize={accessSize}; fieldType={field.FieldType.FullName}");
+            return false;
+        }
+
+        receiver = resolvedReceiver;
+        offset = resolvedOffset;
+        if (method.ShouldTraceFfnovaSemantic)
+            Console.WriteLine(
+                $"[FFNOVA_ITERATOR_FIELD_ADDRESS_RESOLVED] method={method.FullName}; local={address.Name}; "
+                + $"receiver={receiver.Name}; addressOffset=0x{offset:X}; field={field.DeclaringType.FullName}::{field.Name}; "
+                + $"fieldOffset=0x{fieldOffset:X}; fieldType={field.FieldType.FullName}; accessSize={accessSize}; use={useInstruction.Index}");
+        return true;
+    }
+
+    private static bool TryResolveArmV7ThisAddressAtUse(
+        LocalVariable current,
+        Block useBlock,
+        int beforeIndex,
+        IReadOnlyDictionary<Instruction, (Block Block, int Index)> instructionLocations,
+        IReadOnlyDictionary<LocalVariable, Instruction[]> definitions,
+        TypeAnalysisContext declaringType,
+        HashSet<(LocalVariable Local, Block Block, int BeforeIndex)> visiting,
+        int depth,
+        out LocalVariable receiver,
+        out long offset)
+    {
+        receiver = null!;
+        offset = 0;
+        if (depth >= 64)
+            return false;
+
+        if (current.IsThis
+            && ReferenceEquals(current.Type, declaringType)
+            && IlGenerator.IsManagedReference(current.Type))
+        {
+            receiver = current;
+            return true;
+        }
+
+        var state = (current, useBlock, beforeIndex);
+        if (!visiting.Add(state))
+        {
+            // A loop-back edge is neutral only when another concrete incoming
+            // path establishes the same address. The caller still requires at
+            // least one non-cyclic definition to resolve.
+            return true;
+        }
+
+        try
+        {
+            if (!TryFindReachingDefinitions(current, useBlock, beforeIndex, out var reachingDefinitions))
+            {
+                TracePreloadIteratorAddressFailure(
+                    declaringType, current, useBlock, beforeIndex, "no-reaching-definition", definitions);
+                return false;
+            }
+
+            LocalVariable? mergedReceiver = null;
+            long? mergedOffset = null;
+            foreach (var definition in reachingDefinitions)
+            {
+                if (!instructionLocations.TryGetValue(definition, out var definitionLocation))
+                {
+                    TracePreloadIteratorAddressFailure(
+                        declaringType, current, useBlock, beforeIndex,
+                        $"definition-has-no-block:{definition}", definitions);
+                    return false;
+                }
+
+                if (!TryResolveArmV7ThisAddressDefinitionAtUse(
+                        definition, definitionLocation.Block, definitionLocation.Index,
+                        instructionLocations, definitions, declaringType, visiting, depth + 1,
+                        out var candidateReceiver, out var candidateOffset))
+                {
+                    TracePreloadIteratorAddressFailure(
+                        declaringType, current, useBlock, beforeIndex,
+                        $"unresolved-definition:{definition}", definitions);
+                    return false;
+                }
+
+                if (candidateReceiver == null)
+                {
+                    TracePreloadIteratorAddressFailure(
+                        declaringType, current, useBlock, beforeIndex,
+                        $"neutral-loop-definition:{definition}", definitions);
+                    continue;
+                }
+
+                if (mergedReceiver != null
+                    && (!ReferenceEquals(mergedReceiver, candidateReceiver)
+                        || mergedOffset != candidateOffset))
+                {
+                    TracePreloadIteratorAddressFailure(
+                        declaringType, current, useBlock, beforeIndex,
+                        $"conflicting-receiver-or-offset:{definition};candidate={candidateReceiver.Name}+0x{candidateOffset:X};"
+                        + $"merged={mergedReceiver.Name}+0x{mergedOffset:X}", definitions);
+                    return false;
+                }
+
+                mergedReceiver ??= candidateReceiver;
+                mergedOffset ??= candidateOffset;
+            }
+
+            if (mergedReceiver == null || mergedOffset == null)
+            {
+                TracePreloadIteratorAddressFailure(
+                    declaringType, current, useBlock, beforeIndex,
+                    $"no-concrete-reaching-address;reaching={string.Join(" || ", reachingDefinitions.Select(definition => definition.ToString()))}", definitions);
+                return false;
+            }
+
+            receiver = mergedReceiver;
+            offset = mergedOffset.Value;
+            return true;
+        }
+        finally
+        {
+            visiting.Remove(state);
+        }
+    }
+
+    internal static bool TryResolveArmV7ThisAddressFromUniqueDefinitions(
+        LocalVariable address,
+        IReadOnlyDictionary<LocalVariable, Instruction[]> definitions,
+        TypeAnalysisContext declaringType,
+        out LocalVariable receiver,
+        out long offset)
+    {
+        // Stack-slot normalization can leave a stale loop-back Phi whose self
+        // reference is carried only through Move/Phi aliases. Treat that pure
+        // cycle as neutral, but require every concrete incoming path to agree on
+        // the same this-relative receiver and offset. A cycle containing Add is
+        // never neutral, because the address could change on each loop iteration.
+        var uniqueDefinitions = BuildUniqueFieldAccessDefinitionMap(
+            definitions.Values.SelectMany(definitionsForLocal => definitionsForLocal).ToArray());
+        var visiting = new HashSet<LocalVariable>();
+
+        if (!TryResolve(address, 0, allowMovePhiLoop: false,
+                out var resolvedReceiver, out var resolvedOffset)
+            || resolvedReceiver == null)
+        {
+            receiver = null!;
+            offset = 0;
+            return false;
+        }
+
+        receiver = resolvedReceiver;
+        offset = resolvedOffset;
+        return true;
+
+        bool TryResolve(
+            LocalVariable current,
+            int depth,
+            bool allowMovePhiLoop,
+            out LocalVariable? resolvedReceiver,
+            out long resolvedOffset)
+        {
+            resolvedReceiver = null;
+            resolvedOffset = 0;
+            if (depth >= 32)
+                return false;
+
+            if (!visiting.Add(current))
+                return allowMovePhiLoop;
+
+            try
+            {
+                if (current.IsThis
+                    && ReferenceEquals(current.Type, declaringType)
+                    && IlGenerator.IsManagedReference(current.Type))
+                {
+                    resolvedReceiver = current;
+                    return true;
+                }
+
+                if (!uniqueDefinitions.TryGetValue(current, out var definition))
+                    return false;
+                if (definition is { OpCode: OpCode.Move, Operands: [_, LocalVariable source] })
+                    return TryResolve(source, depth + 1, allowMovePhiLoop: true,
+                        out resolvedReceiver, out resolvedOffset);
+
+                if (definition is { OpCode: OpCode.Phi, Operands.Count: > 1 })
+                {
+                    LocalVariable? commonReceiver = null;
+                    long? commonOffset = null;
+                    for (var i = 1; i < definition.Operands.Count; i++)
+                    {
+                        if (definition.Operands[i] is not LocalVariable incoming
+                            || !TryResolve(incoming, depth + 1, allowMovePhiLoop: true,
+                                out var incomingReceiver, out var incomingOffset))
+                            return false;
+
+                        // A repeated Move/Phi alias may be the loop-carried value
+                        // itself. It is neutral only when other concrete inputs
+                        // establish a unique address; unknown inputs are rejected.
+                        if (incomingReceiver == null)
+                            continue;
+
+                        if (commonReceiver != null
+                            && (!ReferenceEquals(commonReceiver, incomingReceiver)
+                                || commonOffset != incomingOffset))
+                            return false;
+
+                        commonReceiver ??= incomingReceiver;
+                        commonOffset ??= incomingOffset;
+                    }
+
+                    if (commonReceiver == null || commonOffset == null)
+                        return true;
+
+                    resolvedReceiver = commonReceiver;
+                    resolvedOffset = commonOffset.Value;
+                    return true;
+                }
+
+                if (definition is not
+                        {
+                            OpCode: OpCode.Add,
+                            OperandWidth: 32,
+                            Operands: [_, LocalVariable baseAddress, var immediateOperand]
+                        }
+                    || !TryResolve(baseAddress, depth + 1, allowMovePhiLoop: false,
+                        out var baseReceiver, out var parentOffset)
+                    || baseReceiver == null
+                    || !TryResolveArmV7ImmediateOperand(immediateOperand, definitions, out var addend))
+                    return false;
+
+                var totalOffset = checked(parentOffset + addend);
+                if (totalOffset is < 0 or > int.MaxValue)
+                    return false;
+
+                resolvedReceiver = baseReceiver;
+                resolvedOffset = totalOffset;
+                return true;
+            }
+            catch (OverflowException)
+            {
+                return false;
+            }
+            finally
+            {
+                visiting.Remove(current);
+            }
+        }
+    }
+
+    private static void TracePreloadIteratorAddressFailure(
+        TypeAnalysisContext declaringType,
+        LocalVariable local,
+        Block block,
+        int beforeIndex,
+        string reason,
+        IReadOnlyDictionary<LocalVariable, Instruction[]> definitions)
+    {
+        if (!string.Equals(
+                Environment.GetEnvironmentVariable("MC2IL_FFNOVA_SEMANTIC_TRACE"),
+                "1", StringComparison.Ordinal)
+            || !declaringType.FullName.Contains("<LoadPreloadResource>c__Iterator2", StringComparison.Ordinal)
+            || !(string.Equals(local.Register.Name, "r6", StringComparison.Ordinal)
+                || local.Register.Name.StartsWith("r6_", StringComparison.Ordinal)
+                || local.Register.Name.StartsWith("stack_-2C", StringComparison.Ordinal)))
+            return;
+
+        var allDefinitions = definitions.TryGetValue(local, out var found)
+            ? string.Join(" || ", found.Select(definition =>
+                $"{definition} [width={definition.OperandWidth?.ToString() ?? "<null>"}; access={definition.MemoryAccessSize?.ToString() ?? "<null>"}]"))
+            : "<none>";
+        var predecessorDetails = string.Join(" || ", block.Predecessors.Select(predecessor =>
+            $"B{predecessor.ID}[succ={string.Join(",", predecessor.Successors.Select(successor => successor.ID))}]"
+            + $"{{{string.Join(" || ", predecessor.Instructions.Select(instruction => instruction.ToString()))}}}"));
+        Console.Error.WriteLine(
+            $"[FFNOVA_PRELOAD_ADDRESS_RESOLUTION_TRACE] local={local.Name}; register={local.Register.Name}; "
+            + $"type={local.Type?.FullName ?? "<null>"}; block=B{block.ID}; before={beforeIndex}; reason={reason}; "
+            + $"pred=[{string.Join(",", block.Predecessors.Select(predecessor => predecessor.ID))}]; "
+            + $"predecessorDetails={predecessorDetails}; allDefinitions={allDefinitions}");
+    }
+
+    private static bool TryFindReachingDefinitions(
+        LocalVariable local,
+        Block useBlock,
+        int beforeIndex,
+        out Instruction[] reachingDefinitions)
+    {
+        var found = new HashSet<Instruction>();
+        var visited = new HashSet<(Block Block, int BeforeIndex)>();
+        var pending = new Stack<(Block Block, int BeforeIndex)>();
+        pending.Push((useBlock, beforeIndex));
+        var unresolvedEntryPath = false;
+
+        while (pending.Count > 0)
+        {
+            var (block, limit) = pending.Pop();
+            if (!visited.Add((block, limit)))
+                continue;
+
+            Instruction? definition = null;
+            for (var index = Math.Min(limit, block.Instructions.Count) - 1; index >= 0; index--)
+            {
+                var candidate = block.Instructions[index];
+                if (ReferenceEquals(candidate.Destination, local))
+                {
+                    definition = candidate;
+                    break;
+                }
+            }
+
+            if (definition != null)
+            {
+                found.Add(definition);
+                continue;
+            }
+
+            if (block.Predecessors.Count == 0)
+            {
+                unresolvedEntryPath = true;
+                continue;
+            }
+
+            foreach (var predecessor in block.Predecessors)
+                pending.Push((predecessor, predecessor.Instructions.Count));
+        }
+
+        reachingDefinitions = found.ToArray();
+        return reachingDefinitions.Length > 0 && !unresolvedEntryPath;
+    }
+
+    private static bool TryResolveArmV7ThisAddressDefinitionAtUse(
+        Instruction definition,
+        Block definitionBlock,
+        int definitionIndex,
+        IReadOnlyDictionary<Instruction, (Block Block, int Index)> instructionLocations,
+        IReadOnlyDictionary<LocalVariable, Instruction[]> definitions,
+        TypeAnalysisContext declaringType,
+        HashSet<(LocalVariable Local, Block Block, int BeforeIndex)> visiting,
+        int depth,
+        out LocalVariable receiver,
+        out long offset)
+    {
+        receiver = null!;
+        offset = 0;
+
+        if (definition is { OpCode: OpCode.Move, Operands: [_, LocalVariable source] })
+            return TryResolveArmV7ThisAddressAtUse(
+                source, definitionBlock, definitionIndex, instructionLocations,
+                definitions, declaringType, visiting, depth + 1, out receiver, out offset);
+
+        if (definition.OpCode == OpCode.Phi)
+        {
+            // Phi operands are ordered exactly like the predecessor list:
+            // operand 0 is the destination and operand i+1 is the value
+            // arriving from predecessor i. Resolve each value at the end
+            // of its own predecessor, not at the Phi block, so stack slots
+            // reused by different branches retain their true per-edge value.
+            if (definition.Operands.Count < 2)
+                return false;
+
+            // Some ARMv7 iterator PHIs are retained after CFG simplification has
+            // removed predecessor blocks. Their operand list is then longer than
+            // the current predecessor list, so positional edge resolution is no
+            // longer valid. In that case, accept the PHI only if every unique SSA
+            // definition converges to the exact same this-relative field address.
+            // This is deliberately stricter than choosing one surviving edge:
+            // ambiguous, duplicated or conflicting definitions still reject.
+            if (definition.Operands.Count != definitionBlock.Predecessors.Count + 1)
+            {
+                if (definition.Destination is not LocalVariable phiDestination
+                    || !TryResolveArmV7ThisAddressFromUniqueDefinitions(
+                        phiDestination, definitions, declaringType,
+                        out var phiReceiver, out var phiOffset)
+                    || phiReceiver == null)
+                    return false;
+
+                receiver = phiReceiver;
+                offset = phiOffset;
+                return true;
+            }
+
+            LocalVariable? mergedReceiver = null;
+            long? mergedOffset = null;
+            for (var operandIndex = 1; operandIndex < definition.Operands.Count; operandIndex++)
+            {
+                if (definition.Operands[operandIndex] is not LocalVariable incoming)
+                    return false;
+
+                var predecessor = definitionBlock.Predecessors[operandIndex - 1];
+                if (!TryResolveArmV7ThisAddressAtUse(
+                        incoming, predecessor, predecessor.Instructions.Count,
+                        instructionLocations, definitions, declaringType, visiting,
+                        depth + 1, out var incomingReceiver, out var incomingOffset))
+                    return false;
+
+                // Loop-carried self references are neutral. A concrete incoming
+                // path must still establish a unique iterator receiver and offset.
+                if (incomingReceiver == null)
+                    continue;
+
+                if (mergedReceiver != null
+                    && (!ReferenceEquals(mergedReceiver, incomingReceiver)
+                        || mergedOffset != incomingOffset))
+                    return false;
+
+                mergedReceiver ??= incomingReceiver;
+                mergedOffset ??= incomingOffset;
+            }
+
+            if (mergedReceiver == null || mergedOffset == null)
+                return false;
+
+            receiver = mergedReceiver;
+            offset = mergedOffset.Value;
+            return true;
+        }
+
+        if (definition is not
+                { OpCode: OpCode.Add, OperandWidth: 32,
+                    Operands: [_, LocalVariable baseAddress, var immediateOperand] }
+            || !TryResolveArmV7ThisAddressAtUse(
+                baseAddress, definitionBlock, definitionIndex, instructionLocations,
+                definitions, declaringType, visiting, depth + 1, out var baseReceiver, out var parentOffset)
+            || !TryResolveArmV7ImmediateOperand(immediateOperand, definitions, out var addend))
+            return false;
+
+        if (baseReceiver == null)
+            return true;
+
+        try
+        {
+            var resolvedOffset = checked(parentOffset + addend);
+            if (resolvedOffset is < 0 or > int.MaxValue)
+                return false;
+
+            receiver = baseReceiver;
+            offset = resolvedOffset;
+            return true;
+        }
+        catch (OverflowException)
+        {
+            return false;
+        }
+    }
+
+    private static bool TryResolveArmV7ImmediateOperand(
+        IOperand? operand,
+        IReadOnlyDictionary<LocalVariable, Instruction[]> definitions,
+        out long value)
+    {
+        var visited = new HashSet<LocalVariable>();
+        for (var depth = 0; depth < 16; depth++)
+        {
+            if (operand is Immediate immediate)
+            {
+                value = immediate.Value;
+                return true;
+            }
+
+            if (operand is not LocalVariable local
+                || !visited.Add(local)
+                || !definitions.TryGetValue(local, out var localDefinitions)
+                || localDefinitions.Length != 1
+                || localDefinitions[0] is not
+                    { OpCode: OpCode.Move, Operands: [_, var source] })
+                break;
+
+            operand = source;
+        }
+
+        value = 0;
+        return false;
+    }
+
+    internal static bool TryResolveArmV7ThisAddressWithEntryRegister(
+        LocalVariable address,
+        IReadOnlyDictionary<LocalVariable, Instruction[]> definitions,
+        TypeAnalysisContext declaringType,
+        string allowedEntryRegisterName,
+        out LocalVariable receiver,
+        out long offset,
+        out bool usedEntryRegister)
+    {
+        receiver = null!;
+        offset = 0;
+        usedEntryRegister = false;
+        var sawEntryRegister = false;
+        var visiting = new HashSet<LocalVariable>();
+
+        var resolvedSuccessfully = TryResolve(address, 0, out var resolvedReceiver, out var resolvedOffset);
+        usedEntryRegister = sawEntryRegister;
+        if (!resolvedSuccessfully || resolvedReceiver == null || !sawEntryRegister)
+            return false;
+
+        receiver = resolvedReceiver;
+        offset = resolvedOffset;
+        return true;
+
+        bool TryResolve(
+            LocalVariable current,
+            int depth,
+            out LocalVariable? resolved,
+            out long resolvedOffset)
+        {
+            resolved = null;
+            resolvedOffset = 0;
+            if (depth >= 32 || !visiting.Add(current))
+                return false;
+
+            try
+            {
+                if (current.IsThis
+                    && ReferenceEquals(current.Type, declaringType)
+                    && IlGenerator.IsManagedReference(current.Type))
+                {
+                    resolved = current;
+                    return true;
+                }
+
+                // This is not a general unknown-value escape hatch. Only the
+                // unversioned entry value of the caller-approved callee-saved
+                // register can be neutral, and only inside a Phi whose other
+                // concrete incoming values agree on one this-relative address.
+                if (current.Register.Name == allowedEntryRegisterName
+                    && current.Register.Version == -1
+                    && !definitions.ContainsKey(current))
+                {
+                    sawEntryRegister = true;
+                    return true;
+                }
+
+                if (!definitions.TryGetValue(current, out var localDefinitions)
+                    || localDefinitions.Length != 1)
+                    return false;
+
+                var definition = localDefinitions[0];
+                if (definition is { OpCode: OpCode.Move, Operands: [_, LocalVariable source] })
+                    return TryResolve(source, depth + 1, out resolved, out resolvedOffset);
+
+                if (definition.OpCode == OpCode.Phi && definition.Operands.Count > 1)
+                {
+                    LocalVariable? mergedReceiver = null;
+                    long? mergedOffset = null;
+                    for (var i = 1; i < definition.Operands.Count; i++)
+                    {
+                        if (definition.Operands[i] is not LocalVariable incoming
+                            || !TryResolve(incoming, depth + 1, out var incomingReceiver, out var incomingOffset))
+                            return false;
+
+                        if (incomingReceiver == null)
+                            continue;
+
+                        if (mergedReceiver != null
+                            && (!ReferenceEquals(mergedReceiver, incomingReceiver)
+                                || mergedOffset != incomingOffset))
+                            return false;
+
+                        mergedReceiver ??= incomingReceiver;
+                        mergedOffset ??= incomingOffset;
+                    }
+
+                    if (mergedReceiver == null || mergedOffset == null)
+                        return false;
+
+                    resolved = mergedReceiver;
+                    resolvedOffset = mergedOffset.Value;
+                    return true;
+                }
+
+                if (definition is not
+                        {
+                            OpCode: OpCode.Add,
+                            OperandWidth: 32,
+                            Operands: [_, LocalVariable baseAddress, var immediateOperand]
+                        }
+                    || !TryResolve(baseAddress, depth + 1, out var baseReceiver, out var parentOffset)
+                    || baseReceiver == null
+                    || !TryResolveArmV7ImmediateOperand(immediateOperand, definitions, out var addend))
+                    return false;
+
+                var totalOffset = checked(parentOffset + addend);
+                if (totalOffset is < 0 or > int.MaxValue)
+                    return false;
+
+                resolved = baseReceiver;
+                resolvedOffset = totalOffset;
+                return true;
+            }
+            catch (OverflowException)
+            {
+                return false;
+            }
+            finally
+            {
+                visiting.Remove(current);
+            }
+        }
+    }
+
+    private static bool TryResolveArmV7LoadAndRunPendingTypeAddress(
+        MethodAnalysisContext method,
+        LocalVariable address,
+        Block useBlock,
+        int useIndex,
+        List<Instruction> instructions,
+        IReadOnlyDictionary<Instruction, (Block Block, int Index)> instructionLocations,
+        IReadOnlyDictionary<LocalVariable, Instruction[]> definitions,
+        out LocalVariable receiver,
+        out long offset)
+    {
+        receiver = null!;
+        offset = 0;
+        if (method.UnderlyingPointer != 0x01F639E8
+            || method.FullName != "GCommon.GameEngine::LoadAndRun"
+            || method.AppContext.InstructionSet is not ArmV7InstructionSet
+            || method.AppContext.MetadataVersion != 24.1f
+            || method.AppContext.Binary.PointerSizeBytes != 4
+            || address.Register.Name != "sl"
+            || useIndex < 0
+            || method.DeclaringType?.FullName != "GCommon.GameEngine")
+            return false;
+
+        var visiting = new HashSet<(LocalVariable Local, Block Block, int BeforeIndex)>();
+        var proofs = new List<string>();
+        if (!ResolveAtUse(address, useBlock, useIndex, 0, out var resolvedReceiver, out var resolvedOffset)
+            || resolvedReceiver == null
+            || resolvedOffset != 0x18)
+        {
+            if (method.ShouldTraceFfnovaSemantic)
+                Console.Error.WriteLine(
+                    $"[FFNOVA_LOAD_AND_RUN_PHI_ADDRESS_REJECTED] local={address.Name}; "
+                    + $"block=B{useBlock.ID}; useIndex={useIndex}; proofs={string.Join(" | ", proofs)}");
+            return false;
+        }
+
+        receiver = resolvedReceiver;
+        offset = resolvedOffset;
+        if (method.ShouldTraceFfnovaSemantic)
+            Console.Error.WriteLine(
+                $"[FFNOVA_LOAD_AND_RUN_PHI_ADDRESS_PROVEN] local={address.Name}; "
+                + $"receiver={receiver.Name}; offset=0x{offset:X}; "
+                + $"block=B{useBlock.ID}; useIndex={useIndex}; proofs={string.Join(" | ", proofs)}");
+        return true;
+
+        bool ResolveAtUse(
+            LocalVariable current,
+            Block currentUseBlock,
+            int beforeIndex,
+            int depth,
+            out LocalVariable? resolvedBase,
+            out long resolvedOffset)
+        {
+            resolvedBase = null;
+            resolvedOffset = 0;
+            if (depth >= 64)
+                return false;
+
+            if (current.IsThis
+                && ReferenceEquals(current.Type, method.DeclaringType)
+                && IlGenerator.IsManagedReference(current.Type))
+            {
+                resolvedBase = current;
+                return true;
+            }
+
+            var state = (current, currentUseBlock, beforeIndex);
+            if (!visiting.Add(state))
+                return true;
+
+            try
+            {
+                if (!TryFindReachingDefinitions(current, currentUseBlock, beforeIndex, out var reachingDefinitions))
+                    return false;
+
+                LocalVariable? mergedReceiver = null;
+                long? mergedOffset = null;
+                foreach (var definition in reachingDefinitions)
+                {
+                    if (!instructionLocations.TryGetValue(definition, out var definitionLocation))
+                        return false;
+
+                    if (definition.OpCode == OpCode.Phi)
+                    {
+                        var phiBlock = definitionLocation.Block;
+                        if (definition.Destination is not LocalVariable phiDestination
+                            || phiDestination.Register.Name != "sl"
+                            || definition.Operands.Count != phiBlock.Predecessors.Count + 1)
+                            return false;
+
+                        for (var operandIndex = 1; operandIndex < definition.Operands.Count; operandIndex++)
+                        {
+                            if (definition.Operands[operandIndex] is not LocalVariable incoming)
+                                return false;
+
+                            var predecessor = phiBlock.Predecessors[operandIndex - 1];
+                            if (IsProvenEarlyReturnPhiInput(
+                                    definition, phiBlock, predecessor, incoming, currentUseBlock))
+                            {
+                                proofs.Add(
+                                    $"skipped={incoming.Name}; phi={phiDestination.Name}; "
+                                    + $"edge=B{predecessor.ID}->B{phiBlock.ID}; "
+                                    + "EnableRunNewGameWhenLoading==false; earlyReturnCannotReachRead=true");
+                                continue;
+                            }
+
+                            if (!ResolveAtUse(
+                                    incoming, predecessor, predecessor.Instructions.Count, depth + 1,
+                                    out var incomingReceiver, out var incomingOffset))
+                                return false;
+
+                            if (incomingReceiver == null)
+                                continue;
+
+                            if (mergedReceiver != null
+                                && (!ReferenceEquals(mergedReceiver, incomingReceiver)
+                                    || mergedOffset != incomingOffset))
+                                return false;
+
+                            mergedReceiver ??= incomingReceiver;
+                            mergedOffset ??= incomingOffset;
+                        }
+                    }
+                    else if (definition is { OpCode: OpCode.Move, Operands: [_, LocalVariable source] })
+                    {
+                        if (!ResolveAtUse(
+                                source, definitionLocation.Block, definitionLocation.Index, depth + 1,
+                                out var sourceReceiver, out var sourceOffset))
+                            return false;
+
+                        if (sourceReceiver == null)
+                            continue;
+
+                        if (mergedReceiver != null
+                            && (!ReferenceEquals(mergedReceiver, sourceReceiver)
+                                || mergedOffset != sourceOffset))
+                            return false;
+
+                        mergedReceiver ??= sourceReceiver;
+                        mergedOffset ??= sourceOffset;
+                    }
+                    else if (definition is
+                             { OpCode: OpCode.Add, OperandWidth: 32,
+                                 Operands: [_, LocalVariable baseAddress, var immediateOperand] })
+                    {
+                        if (!ResolveAtUse(
+                                baseAddress, definitionLocation.Block, definitionLocation.Index, depth + 1,
+                                out var baseReceiver, out var parentOffset)
+                            || !TryResolveArmV7ImmediateOperand(immediateOperand, definitions, out var addend))
+                            return false;
+
+                        if (baseReceiver == null)
+                            continue;
+
+                        long addOffset;
+                        try
+                        {
+                            addOffset = checked(parentOffset + addend);
+                        }
+                        catch (OverflowException)
+                        {
+                            return false;
+                        }
+
+                        if (addOffset is < 0 or > int.MaxValue)
+                            return false;
+
+                        if (mergedReceiver != null
+                            && (!ReferenceEquals(mergedReceiver, baseReceiver)
+                                || mergedOffset != addOffset))
+                            return false;
+
+                        mergedReceiver ??= baseReceiver;
+                        mergedOffset ??= addOffset;
+                    }
+                    else
+                    {
+                        return false;
+                    }
+                }
+
+                if (mergedReceiver == null || mergedOffset == null)
+                    return false;
+
+                resolvedBase = mergedReceiver;
+                resolvedOffset = mergedOffset.Value;
+                return true;
+            }
+            finally
+            {
+                visiting.Remove(state);
+            }
+        }
+
+        bool IsProvenEarlyReturnPhiInput(
+            Instruction valuePhi,
+            Block phiBlock,
+            Block predecessor,
+            LocalVariable incomingValue,
+            Block readBlock)
+        {
+            if (method.UnderlyingPointer != 0x01F639E8
+                || method.FullName != "GCommon.GameEngine::LoadAndRun"
+                || valuePhi.Destination is not LocalVariable valueDestination
+                || valueDestination.Register.Name != "sl"
+                || incomingValue.Register.Name != "sl"
+                || incomingValue.Register.Version != -1
+                || definitions.ContainsKey(incomingValue)
+                || valuePhi.Operands.Count != phiBlock.Predecessors.Count + 1)
+                return false;
+
+            var predecessorIndex = phiBlock.Predecessors.IndexOf(predecessor);
+            if (predecessorIndex < 0
+                || !ReferenceEquals(valuePhi.Operands[predecessorIndex + 1], incomingValue)
+                || predecessor.Instructions.LastOrDefault() is not
+                    { OpCode: OpCode.ConditionalJump, Operands: [Block edgeTarget, LocalVariable edgeCondition] }
+                || !ReferenceEquals(edgeTarget, phiBlock)
+                || !TryGetEnableFlagZeroPredicate(edgeCondition, out var edgeEnableField, out var edgeTrueMeansZero)
+                || !edgeTrueMeansZero
+                || phiBlock.Instructions.LastOrDefault() is not
+                    { OpCode: OpCode.ConditionalJump, Operands: [Block earlyReturnTarget, LocalVariable earlyReturnCondition] }
+                || !TryFindPhiForDestination(phiBlock, earlyReturnCondition, out var conditionPhi)
+                || conditionPhi.Operands.Count != phiBlock.Predecessors.Count + 1
+                || conditionPhi.Operands[predecessorIndex + 1] is not LocalVariable conditionIncoming
+                || !TryGetEnableFlagZeroPredicate(conditionIncoming, out var conditionEnableField, out var conditionTrueMeansZero)
+                || !conditionTrueMeansZero
+                || conditionEnableField.Field.Name != "EnableRunNewGameWhenLoading"
+                || !ReferenceEquals(edgeEnableField.Field, conditionEnableField.Field)
+                || CanReachBlock(earlyReturnTarget, readBlock))
+                return false;
+
+            proofs.Add(
+                $"early-return-edge=B{predecessor.ID}->B{phiBlock.ID}->B{earlyReturnTarget.ID}; "
+                + $"field={conditionEnableField.Field.DeclaringType.FullName}::{conditionEnableField.Field.Name}; "
+                + "readBlockUnreachable=true");
+            return true;
+        }
+
+        bool TryFindPhiForDestination(Block block, LocalVariable destination, out Instruction phi)
+        {
+            var matches = block.Instructions.Where(candidate =>
+                candidate.OpCode == OpCode.Phi
+                && ReferenceEquals(candidate.Destination, destination)).ToArray();
+            if (matches.Length != 1)
+            {
+                phi = null!;
+                return false;
+            }
+
+            phi = matches[0];
+            return true;
+        }
+
+        bool TryGetEnableFlagZeroPredicate(
+            LocalVariable expression,
+            out FieldReference enableField,
+            out bool trueMeansZero)
+        {
+            return Evaluate(expression, false, new HashSet<LocalVariable>(), out enableField, out trueMeansZero);
+
+            bool Evaluate(
+                LocalVariable current,
+                bool inverted,
+                HashSet<LocalVariable> seen,
+                out FieldReference field,
+                out bool resultTrueMeansZero)
+            {
+                field = null!;
+                resultTrueMeansZero = false;
+                if (!seen.Add(current)
+                    || !TryGetUniqueDefinition(current, out var producer))
+                    return false;
+
+                if (producer is { OpCode: OpCode.Not, Operands: [_, LocalVariable notSource] })
+                    return Evaluate(notSource, !inverted, seen, out field, out resultTrueMeansZero);
+
+                if (producer is { OpCode: OpCode.Move, Operands: [_, LocalVariable moveSource] })
+                    return Evaluate(moveSource, inverted, seen, out field, out resultTrueMeansZero);
+
+                if (producer is { OpCode: OpCode.Move, Operands: [_, FieldReference fieldSource] })
+                {
+                    if (fieldSource.Field.Name != "EnableRunNewGameWhenLoading"
+                        || fieldSource.Field.FieldType.FullName != "System.Boolean")
+                        return false;
+                    field = fieldSource;
+                    resultTrueMeansZero = inverted;
+                    return true;
+                }
+
+                if (producer is not
+                    {
+                        OpCode: OpCode.CheckEqual or OpCode.CheckNotEqual,
+                        Operands: [_, var leftOperand, var rightOperand]
+                    })
+                    return false;
+
+                IOperand? fieldOperand = null;
+                if (leftOperand is Immediate { Value: 0 })
+                    fieldOperand = rightOperand;
+                else if (rightOperand is Immediate { Value: 0 })
+                    fieldOperand = leftOperand;
+                if (fieldOperand is not LocalVariable fieldValue
+                    || !TryResolveBooleanFieldValue(fieldValue, new HashSet<LocalVariable>(), out var comparisonField)
+                    || comparisonField.Field.Name != "EnableRunNewGameWhenLoading"
+                    || comparisonField.Field.FieldType.FullName != "System.Boolean")
+                    return false;
+
+                field = comparisonField;
+                resultTrueMeansZero = producer.OpCode == OpCode.CheckEqual;
+                if (inverted)
+                    resultTrueMeansZero = !resultTrueMeansZero;
+                return true;
+            }
+        }
+
+        bool TryResolveBooleanFieldValue(
+            LocalVariable value,
+            HashSet<LocalVariable> seen,
+            out FieldReference field)
+        {
+            field = null!;
+            if (!seen.Add(value) || !TryGetUniqueDefinition(value, out var producer))
+                return false;
+
+            if (producer is { OpCode: OpCode.Move, Operands: [_, FieldReference fieldSource] }
+                && fieldSource.Field.FieldType.FullName == "System.Boolean")
+            {
+                field = fieldSource;
+                return true;
+            }
+
+            if (producer is { OpCode: OpCode.Move, Operands: [_, LocalVariable source] })
+                return TryResolveBooleanFieldValue(source, seen, out field);
+
+            return false;
+        }
+
+        bool TryGetUniqueDefinition(LocalVariable local, out Instruction definition)
+        {
+            if (!definitions.TryGetValue(local, out var localDefinitions)
+                || localDefinitions.Length != 1)
+            {
+                definition = null!;
+                return false;
+            }
+
+            definition = localDefinitions[0];
+            return true;
+        }
+
+        bool CanReachBlock(Block start, Block target)
+        {
+            var visited = new HashSet<Block>();
+            var pending = new Queue<Block>();
+            pending.Enqueue(start);
+            while (pending.Count > 0)
+            {
+                var current = pending.Dequeue();
+                if (!visited.Add(current))
+                    continue;
+                if (ReferenceEquals(current, target))
+                    return true;
+                foreach (var successor in current.Successors)
+                    pending.Enqueue(successor);
+            }
+
+            return false;
+        }
+    }
+
+    private static bool TryResolveArmV7LoadAndRunFieldAddress(
+        MethodAnalysisContext method,
+        Instruction useInstruction,
+        LocalVariable address,
+        IReadOnlyDictionary<LocalVariable, Instruction[]> definitions,
+        IReadOnlyDictionary<Instruction, (Block Block, int Index)> instructionLocations,
+        out LocalVariable receiver,
+        out long offset)
+    {
+        receiver = null!;
+        offset = 0;
+
+        // In the original ARMv7 LoadAndRun(Type) body, the address formed from
+        // this + 0x18 is dereferenced as UInt32 before it is stored in an
+        // object[] for UIModelManager.SceneChange. The native field is the
+        // managed Type field m_PendingGameType. Both control-flow arms assign
+        // the same this-relative address, so resolve reaching definitions at
+        // this exact load instead of requiring one global SSA definition.
+        if (method.Name != "LoadAndRun"
+            || method.DeclaringType?.FullName != "GCommon.GameEngine")
+            return false;
+
+        var declaringType = method.DeclaringType;
+        LocalVariable resolvedReceiver = null!;
+        long resolvedOffset = 0;
+        var addressResolved = instructionLocations.TryGetValue(useInstruction, out var useLocation)
+            && TryResolveArmV7ThisAddressAtUse(
+                address, useLocation.Block, useLocation.Index, instructionLocations,
+                definitions, declaringType,
+                new HashSet<(LocalVariable Local, Block Block, int BeforeIndex)>(),
+                0, out resolvedReceiver, out resolvedOffset);
+
+        // Original 1.62.2 ARMv7 instruction 0x01F63C9C is LDR r7,[sl].
+        // Its reaching Phi merges:
+        //   - ADD sl,this,#24 on the non-loading path;
+        //   - the write-back result of LDRNE r6,[sl,#24]! on the loading path.
+        // The lifter preserves the second path as an unversioned entry sl Phi
+        // operand, so the normal SSA address resolver rejects the otherwise
+        // identical this+0x18 values. Permit that one entry register only for
+        // this exact method/load, and only when every concrete incoming arm
+        // independently proves the same this-relative field address.
+        if ((!addressResolved || resolvedOffset != 0x18)
+            && method.UnderlyingPointer == 0x01F639E8
+            && method.Parameters.Count == 4
+            && method.Parameters[0].ParameterType.FullName == "System.Type"
+            && useInstruction.Index == 310
+            && address.Register.Name == "sl"
+            && address.Register.Version >= 0
+            && useInstruction is
+            {
+                OpCode: OpCode.Move,
+                OperandWidth: 32,
+                MemoryAccessSize: 4,
+                Operands:
+                [
+                    LocalVariable,
+                    MemoryOperand
+                    {
+                        Base: LocalVariable loadBase,
+                        Index: null,
+                        Scale: 0,
+                        Addend: 0
+                    }
+                ]
+            }
+            && ReferenceEquals(loadBase, address)
+            && instructionLocations.TryGetValue(useInstruction, out var pendingTypeUseLocation)
+            && TryResolveArmV7LoadAndRunPendingTypeAddress(
+                method, address, pendingTypeUseLocation.Block, pendingTypeUseLocation.Index,
+                method.ControlFlowGraph!.Instructions, instructionLocations, definitions,
+                out var entryReceiver, out var entryOffset)
+            && entryReceiver.IsThis
+            && entryOffset == 0x18)
+        {
+            resolvedReceiver = entryReceiver;
+            resolvedOffset = entryOffset;
+            addressResolved = true;
+            if (method.ShouldTraceFfnovaSemantic)
+                Console.Error.WriteLine(
+                    $"[FFNOVA_LOAD_AND_RUN_ENTRY_SL_FIELD_ADDRESS_PROVEN] method={method.FullName}; "
+                    + $"use={useInstruction.Index}; base={address.Name}; receiver={entryReceiver.Name}; "
+                    + "field=m_PendingGameType@0x18; neutralEntryRegister=sl");
+        }
+
+        if (!addressResolved
+            || resolvedReceiver == null
+            || resolvedOffset is < 0 or > int.MaxValue)
+        {
+            if (method.ShouldTraceFfnovaSemantic
+                && method.UnderlyingPointer == 0x01F639E8
+                && method.FullName == "GCommon.GameEngine::LoadAndRun")
+                Console.WriteLine(
+                    $"[FFNOVA_LOAD_AND_RUN_FIELD_ADDRESS_REJECTED] method={method.FullName}; "
+                    + $"address={address.Name}; use={useInstruction.Index}; "
+                    + $"definitions={(definitions.TryGetValue(address, out var found) ? found.Length : 0)}");
+            return false;
+        }
+        var field = FindUniqueInstanceFieldAtOffset(declaringType, (int)resolvedOffset);
+        if (field is not
+            {
+                Name: "m_PendingGameType",
+                IsStatic: false,
+                FieldType.FullName: "System.Type"
+            })
+            return false;
+
+        receiver = resolvedReceiver;
+        offset = resolvedOffset;
+        if (method.ShouldTraceFfnovaSemantic)
+            Console.WriteLine(
+                $"[FFNOVA_LOAD_AND_RUN_FIELD_ADDRESS] method={method.FullName}; "
+                + $"address={address.Name}; receiver={receiver.Name}; "
+                + $"field={field.Name}@0x{field.Offset:X}; type={field.FieldType.FullName}");
+        return true;
     }
 
     private static bool TryResolveArmV7LoadGameProcessFieldAddress(
@@ -2942,6 +5622,22 @@ public static class MetadataResolver
         if (ReferenceEquals(a, b))
             return true;
 
+        // Split(char[]) and several metadata-backed array returns can produce
+        // independent SZ-array contexts for the same vector type. This is the
+        // narrow wrapper equivalence needed for those managed return values.
+        // Keep ranked arrays, pointers and ByRef wrappers identity-based: those
+        // wrappers also encode address/passing semantics and must not be merged
+        // solely because their element types happen to match.
+        if (a is SzArrayTypeAnalysisContext leftSzArray
+            && b is SzArrayTypeAnalysisContext rightSzArray)
+            return IsSameType(leftSzArray.ElementType, rightSzArray.ElementType);
+
+        if (a is GenericParameterTypeAnalysisContext leftParameter
+            && b is GenericParameterTypeAnalysisContext rightParameter)
+            return leftParameter.Index == rightParameter.Index
+                && leftParameter.Type == rightParameter.Type
+                && IsSameGenericParameterOwner(leftParameter.Owner, rightParameter.Owner);
+
         if (a is not GenericInstanceTypeAnalysisContext leftInstance
             || b is not GenericInstanceTypeAnalysisContext rightInstance
             || !ReferenceEquals(leftInstance.GenericType, rightInstance.GenericType)
@@ -2955,6 +5651,42 @@ public static class MetadataResolver
         }
 
         return true;
+    }
+
+    private static bool IsSameGenericParameterOwner(
+        HasGenericParameters left,
+        HasGenericParameters right)
+    {
+        if (ReferenceEquals(left, right))
+            return true;
+
+        // A concrete generic method creates a separate owner context for its
+        // method parameters. Compare its original method definition and the
+        // instantiated declaring type, not just the parameter's printed name.
+        if (left is ConcreteGenericMethodAnalysisContext leftConcrete
+            && right is ConcreteGenericMethodAnalysisContext rightConcrete)
+            return ReferenceEquals(
+                    leftConcrete.BaseMethodContext.Definition,
+                    rightConcrete.BaseMethodContext.Definition)
+                && IsSameType(leftConcrete.DeclaringType, rightConcrete.DeclaringType);
+
+        if (left is MethodAnalysisContext leftMethod
+            && right is MethodAnalysisContext rightMethod)
+            return leftMethod.Definition != null
+                && ReferenceEquals(leftMethod.Definition, rightMethod.Definition)
+                && IsSameType(leftMethod.DeclaringType, rightMethod.DeclaringType);
+
+        if (left is GenericInstanceTypeAnalysisContext leftGenericType
+            && right is GenericInstanceTypeAnalysisContext rightGenericType)
+            return IsSameType(leftGenericType, rightGenericType);
+
+        if (left is TypeAnalysisContext leftType
+            && right is TypeAnalysisContext rightType)
+            return leftType.Definition != null
+                && ReferenceEquals(leftType.Definition, rightType.Definition)
+                && IsSameType(leftType.DeclaringType, rightType.DeclaringType);
+
+        return false;
     }
 
     private static bool IsSameMethodInstantiation(MethodAnalysisContext left, MethodAnalysisContext right)
@@ -3147,6 +5879,8 @@ public static class MetadataResolver
                 method.FullName == "COW.TDMLikeShopConfigDataManager::GetTDMLikeConfigName"
                     && callTarget is Immediate { UnsignedValue: 0x01F1387C or 0x01389BC0 }
                 || method.FullName == "COW.UIModelCustomRoom::InitDefaultCSSettingFromConfig"
+                    && callTarget is Immediate { UnsignedValue: 0x01D054C8 }
+                || method.FullName == "COW.COWGameEntry::RefreshConfigData"
                     && callTarget is Immediate { UnsignedValue: 0x01D054C8 }
                 || method.FullName == "COW.RoomCreateRuleDataManager::LoadRoomCreateCSShop"
                     && callTarget is Immediate { UnsignedValue: 0x01D054C8 or 0x0079DE20 or 0x034FF2BC };
@@ -3387,6 +6121,41 @@ public static class MetadataResolver
         return changed;
     }
 
+    internal static bool IsMethodInfoCandidateCompatibleWithNativeTarget(
+        ApplicationAnalysisContext app,
+        IOperand callTarget,
+        MethodAnalysisContext representedMethod)
+    {
+        // First honor the actual native-address index, even when the candidate is
+        // a shared generic instantiation whose MethodPointer is zero. A hidden MethodInfo
+        // found in a candidate-shaped ABI slot is not enough if the ELF index proves that
+        // the call target belongs to a different method family (for example, a stale
+        // ReadKeyValue MethodInfo in r2 next to SingletonModule<T>.get_instance in r0).
+        if (callTarget is not Immediate immediate || immediate.UnsignedValue == 0)
+            return true;
+
+        var requested = immediate.UnsignedValue;
+        if (app.Binary.is32Bit)
+            requested &= ~1UL;
+
+        if (app.MethodsByAddress.TryGetValue(requested, out var indexedCandidates)
+            || app.MethodsByAddress.TryGetValue(immediate.UnsignedValue, out indexedCandidates))
+        {
+            return indexedCandidates.Any(candidate =>
+                ReferenceEquals(candidate, representedMethod)
+                || IsSameMethodInstantiation(candidate, representedMethod));
+        }
+
+        var methodPointer = representedMethod.UnderlyingPointer;
+        if (methodPointer == 0)
+            return true; // no indexed body and no direct pointer: retain ABI-slot evidence
+
+        if (app.Binary.is32Bit)
+            methodPointer &= ~1UL;
+
+        return requested == methodPointer;
+    }
+
     private static bool IsNativeTargetCompatible(
         ApplicationAnalysisContext app,
         IOperand callTarget,
@@ -3481,6 +6250,51 @@ public static class MetadataResolver
                     $"op={instruction.OpCode}; receiverIndex={receiverIndex}; operands=[{operandDump}]");
             }
 
+            if (method.FullName == "COW.COWGameEntry::RefreshConfigData"
+                && targetMethod.Name is "LoadCSVNoCache" or "LoadCSV")
+            {
+                string DescribeReceiverChain(
+                    LocalVariable local,
+                    int depth,
+                    HashSet<LocalVariable> visiting)
+                {
+                    var head = $"{local.Name}:{local.Type?.FullName ?? "<untyped>"}"
+                        + $"[reg={local.Register},isThis={local.IsThis}]";
+                    if (depth >= 5 || !visiting.Add(local))
+                        return head;
+                    if (!definitionMap.TryGetValue(local, out var definition))
+                        return head + " <- <multiple-or-no-def>";
+
+                    var sources = definition.Operands.Skip(1).OfType<LocalVariable>().ToArray();
+                    var sourceText = sources.Length == 0
+                        ? "<no-local-sources>"
+                        : string.Join(" | ", sources.Select(source =>
+                            DescribeReceiverChain(source, depth + 1, visiting)));
+                    visiting.Remove(local);
+                    return head + $" <- {definition}; sources=[{sourceText}]";
+                }
+
+                var receiverChain = receiver is null
+                    ? "<receiver-not-local>"
+                    : DescribeReceiverChain(receiver, 0, new HashSet<LocalVariable>());
+                var configOperands = string.Join(" || ", instruction.Operands.Select((operand, index) =>
+                {
+                    if (operand is LocalVariable local)
+                    {
+                        var definition = definitionMap.TryGetValue(local, out var definingInstruction)
+                            ? definingInstruction.ToString()
+                            : "<multiple-or-no-def>";
+                        return $"arg{index}={local}; type={local.Type?.FullName}; reg={local.Register}; def={definition}";
+                    }
+                    return $"arg{index}={operand}; type={operand.GetType().Name}";
+                }));
+                System.Console.Error.WriteLine(
+                    $"[FFNOVA_CONFIG_RECEIVER_DIAG] caller={method.FullNameWithSignature}; "
+                    + $"target={targetMethod.FullNameWithSignature}; ptr=0x{targetMethod.UnderlyingPointer:X8}; "
+                    + $"op={instruction.OpCode}; receiverIndex={receiverIndex}; receiverChain={receiverChain}; "
+                    + $"operands=[{configOperands}]");
+            }
+
             var originalTarget = instruction.OriginalUnresolvedCallTarget;
             var restored = instruction.RestoreOriginalUnresolvedCall();
             method.AddWarning(
@@ -3533,7 +6347,7 @@ public static class MetadataResolver
         return rejected;
     }
 
-    private static bool IsReceiverTypeCompatible(TypeAnalysisContext actualType, TypeAnalysisContext expectedType)
+    internal static bool IsReceiverTypeCompatible(TypeAnalysisContext actualType, TypeAnalysisContext expectedType)
     {
         if (actualType is ByRefTypeAnalysisContext byReference)
             actualType = byReference.ElementType;
@@ -3550,6 +6364,14 @@ public static class MetadataResolver
 
             if (IsSameType(current, expectedType))
                 return true;
+
+            // Generic parameters are assignable to a base class or interface only
+            // through explicit constraints in IL2CPP metadata. A "class" or
+            // "new()" flag alone does not prove compatibility with a specific
+            // receiver type, so do not broaden those flags into an arbitrary cast.
+            if (current is GenericParameterTypeAnalysisContext genericParameter)
+                foreach (var constraintType in genericParameter.ConstraintTypes)
+                    pending.Push(constraintType);
 
             if (current.BaseType is { } baseType)
                 pending.Push(baseType);
@@ -3568,6 +6390,352 @@ public static class MetadataResolver
 
     // Resolves virtual dispatch through <c>[klass + vtableOffset + slot * sizeof(VirtualInvokeData)]</c>
     // as long as the klass local's represented type is known.
+    internal static bool IsArmV7ManagedObjectHeaderRead(Instruction instruction, int pointerSize)
+    {
+        return instruction is
+            {
+                OpCode: OpCode.Move,
+                MemoryAccessSize: var accessSize,
+                Operands:
+                [
+                    LocalVariable,
+                    MemoryOperand
+                    {
+                        Base: LocalVariable { Type: { } receiverType },
+                        Index: null,
+                        Scale: 0,
+                        Addend: 0
+                    }
+                ]
+            }
+            && accessSize == pointerSize
+            && IlGenerator.IsManagedReference(receiverType);
+    }
+
+    internal static bool TryRewriteIdentityIsInstance(Instruction instruction)
+    {
+        if (instruction is not
+            {
+                OpCode: OpCode.IsInstance,
+                Operands: [LocalVariable destination, LocalVariable source, TypeAnalysisContext targetType]
+            }
+            || source.Type is not { } sourceType
+            || !IsSameType(sourceType, targetType)
+            || !IsDefinitelyReferenceType(targetType))
+            return false;
+
+        // isinst T applied to a value already statically known to be T is the
+        // identity operation for reference-constrained T, including null.
+        // Preserve the reference value; the surrounding null test still decides
+        // whether the result is null.
+        instruction.OpCode = OpCode.Move;
+        instruction.SetOperands(destination, source);
+        return true;
+    }
+
+    internal static bool IsDefinitelyReferenceType(TypeAnalysisContext type)
+    {
+        if (type.IsValueType || type.IsEnumType)
+            return false;
+
+        if (type is not GenericParameterTypeAnalysisContext generic)
+            return true;
+
+        if (generic.Attributes.HasFlag(GenericParameterAttributes.NotNullableValueTypeConstraint))
+            return false;
+        if (generic.Attributes.HasFlag(GenericParameterAttributes.ReferenceTypeConstraint))
+            return true;
+
+        // A concrete class constraint also proves reference semantics. Interface
+        // constraints do not: a value type may implement an interface.
+        return generic.ConstraintTypes.Any(constraint =>
+            !constraint.IsValueType
+            && !constraint.IsInterface
+            && constraint.FullName is not ("System.Object" or "System.ValueType" or "System.Enum"));
+    }
+
+    internal static int ResolveIdentityIsInstanceCasts(MethodAnalysisContext method)
+    {
+        var changed = 0;
+        foreach (var instruction in method.ControlFlowGraph!.Instructions)
+        {
+            if (method.FullName == "GCommon.UIBaseController::CreateView"
+                && instruction is
+                {
+                    OpCode: OpCode.IsInstance,
+                    Operands: [LocalVariable destination, LocalVariable source, TypeAnalysisContext targetType]
+                })
+            {
+                var sourceType = source.Type;
+                Console.Error.WriteLine(
+                    $"[FFNOVA_IDENTITY_ISINSTANCE_TRACE] method={method.FullName}; instruction={instruction}; "
+                    + $"sourceType={sourceType?.GetType().Name ?? "<null>"}:{sourceType?.FullName ?? "<null>"}; "
+                    + $"targetType={targetType.GetType().Name}:{targetType.FullName}; "
+                    + $"sameType={(sourceType != null && IsSameType(sourceType, targetType))}; "
+                    + $"referenceType={IsDefinitelyReferenceType(targetType)}; "
+                    + $"sourceOwner={DescribeGenericTypeOwner(sourceType)}; "
+                    + $"targetOwner={DescribeGenericTypeOwner(targetType)}; "
+                    + $"destination={destination}; source={source}");
+            }
+
+            if (TryRewriteIdentityIsInstance(instruction))
+                changed++;
+        }
+        return changed;
+    }
+
+    private static string DescribeGenericTypeOwner(TypeAnalysisContext? type)
+    {
+        if (type is not GenericParameterTypeAnalysisContext parameter)
+            return type == null ? "<null>" : $"non-generic:{type.GetType().Name}:{type.FullName}";
+
+        var owner = parameter.Owner switch
+        {
+            ConcreteGenericMethodAnalysisContext concrete =>
+                $"concrete-method:{concrete.BaseMethodContext.FullName};decl={concrete.DeclaringType.FullName};ref={concrete.MethodRef}",
+            MethodAnalysisContext method =>
+                $"method:{method.FullName};decl={method.DeclaringType?.FullName};hasDefinition={method.Definition != null}",
+            GenericInstanceTypeAnalysisContext instance =>
+                $"generic-type:{instance.FullName};generic={instance.GenericType.FullName}",
+            TypeAnalysisContext ownerType =>
+                $"type:{ownerType.GetType().Name}:{ownerType.FullName};hasDefinition={ownerType.Definition != null}",
+            _ => parameter.Owner.GetType().Name
+        };
+
+        return $"parameter(Name={parameter.Name};Index={parameter.Index};Kind={parameter.Type};Owner={owner})";
+    }
+
+    public static int SimplifyDominatedNullCheckBranches(MethodAnalysisContext method)
+        => SimplifyDominatedNullCheckBranches(method.ControlFlowGraph!,
+            method.ShouldTraceFfnovaSemantic && method.FullName == "GCommon.UIBaseController::CreateView");
+
+    internal static int SimplifyDominatedNullCheckBranches(ISILControlFlowGraph cfg)
+        => SimplifyDominatedNullCheckBranches(cfg, traceCreateView: false);
+
+    private static int SimplifyDominatedNullCheckBranches(ISILControlFlowGraph cfg, bool traceCreateView)
+    {
+        void TraceCreateView(string message)
+        {
+            if (traceCreateView)
+                Console.Error.WriteLine($"[FFNOVA_DOMINATED_NULL_TRACE] {message}");
+        }
+
+        static string DescribePredecessors(Block block)
+            => "[" + string.Join(",", block.Predecessors.Select(predecessor => predecessor.ID)) + "]";
+
+        static string DescribePhi(Block block)
+            => string.Join(" || ", block.Instructions.TakeWhile(instruction => instruction.OpCode == OpCode.Phi)
+                .Select(phi => $"{phi}"));
+
+        var simplified = 0;
+        while (true)
+        {
+            var instructions = cfg.Instructions;
+            var definitions = new Dictionary<LocalVariable, Instruction>();
+            foreach (var instruction in instructions)
+                if (instruction.Destination is LocalVariable destination)
+                    definitions[destination] = instruction;
+
+            var dominators = new DominatorInfo(cfg);
+            var changed = false;
+            foreach (var block in cfg.Blocks.ToArray())
+            {
+                if (block.Instructions.LastOrDefault() is not
+                    {
+                        OpCode: OpCode.ConditionalJump,
+                        Operands: [Block taken, LocalVariable predicate]
+                    }
+                    || block.Successors.Count != 2
+                    || !block.Successors.Contains(taken)
+                    || !definitions.TryGetValue(predicate, out var comparison)
+                    || !TryResolveNullCondition(comparison, definitions, predicateTrueEdge: true,
+                        out var checkedValue, out var trueMeansNonNull))
+                    continue;
+
+                var stableValue = FollowLocalCopies(checkedValue, definitions);
+                TraceCreateView(
+                    $"CANDIDATE block=B{block.ID}; branch={block.Instructions[^1]}; taken=B{taken.ID}; "
+                    + $"comparison={comparison}; checked={checkedValue}; stable={stableValue}; "
+                    + $"trueMeansNonNull={trueMeansNonNull}; successors=[{string.Join(",", block.Successors.Select(successor => successor.ID))}]; "
+                    + $"takenPredecessors={DescribePredecessors(taken)}; takenPhi={DescribePhi(taken)}");
+                var provenNonNull = false;
+                foreach (var guard in cfg.Blocks)
+                {
+                    if (ReferenceEquals(guard, block)
+                        || guard.Successors.Count != 2
+                        || guard.Instructions.LastOrDefault() is not
+                            { OpCode: OpCode.ConditionalJump, Operands: [Block guardTaken, LocalVariable guardPredicate] }
+                        || !definitions.TryGetValue(guardPredicate, out var guardComparison))
+                        continue;
+
+                    foreach (var successor in guard.Successors)
+                    {
+                        var resolvesGuard = TryResolveNullCondition(
+                            guardComparison, definitions,
+                            predicateTrueEdge: ReferenceEquals(successor, guardTaken),
+                            out var guardedValue, out var edgeMeansNonNull);
+                        var guardedStableValue = resolvesGuard
+                            ? FollowLocalCopies(guardedValue, definitions)
+                            : null;
+                        var sameStableValue = resolvesGuard && ReferenceEquals(guardedStableValue, stableValue);
+                        var dominatesCandidate = resolvesGuard && dominators.Dominates(successor, block);
+                        TraceCreateView(
+                            $"GUARD candidate=B{block.ID}; guard=B{guard.ID}; successor=B{successor.ID}; "
+                            + $"comparison={guardComparison}; resolves={resolvesGuard}; edgeNonNull={edgeMeansNonNull}; "
+                            + $"guarded={guardedValue}; guardedStable={guardedStableValue}; same={sameStableValue}; "
+                            + $"dominates={dominatesCandidate}; guardTaken={(guard.Instructions.LastOrDefault()?.Operands.FirstOrDefault() is Block target ? $"B{target.ID}" : "<none>")}; "
+                            + $"successors=[{string.Join(",", guard.Successors.Select(item => item.ID))}]");
+                        if (!resolvesGuard || !edgeMeansNonNull || !sameStableValue || !dominatesCandidate)
+                            continue;
+
+                        provenNonNull = true;
+                        break;
+                    }
+
+                    if (provenNonNull)
+                        break;
+                }
+
+                if (!provenNonNull)
+                    continue;
+
+                // The later comparison is now known: CheckNotEqual is true,
+                // CheckEqual is false (including Boolean Not/Move wrappers).
+                var selected = trueMeansNonNull
+                    ? taken
+                    : block.Successors.First(successor => !ReferenceEquals(successor, taken));
+                var discarded = block.Successors.First(successor => !ReferenceEquals(successor, selected));
+                var branch = block.Instructions[^1];
+                TraceCreateView(
+                    $"SIMPLIFY block=B{block.ID}; branch={branch}; selected=B{selected.ID}; discarded=B{discarded.ID}; "
+                    + $"discardedPredIndex={discarded.Predecessors.IndexOf(block)}; discardedPredsBefore={DescribePredecessors(discarded)}; "
+                    + $"discardedPhiBefore={DescribePhi(discarded)}; selectedPredsBefore={DescribePredecessors(selected)}; "
+                    + $"selectedPhiBefore={DescribePhi(selected)}");
+                branch.OpCode = OpCode.Jump;
+                branch.SetOperands(selected);
+                block.CalculateBlockType();
+                cfg.RemoveEdge(block, discarded);
+                TraceCreateView(
+                    $"EDGE_REMOVED block=B{block.ID}; discarded=B{discarded.ID}; discardedPredsAfter={DescribePredecessors(discarded)}; "
+                    + $"discardedPhiAfter={DescribePhi(discarded)}; selectedPredsAfter={DescribePredecessors(selected)}; "
+                    + $"selectedPhiAfter={DescribePhi(selected)}");
+                cfg.RemoveUnreachableBlocks();
+                TraceCreateView(
+                    $"UNREACHABLE_REMOVED block=B{block.ID}; remainingBlocks={cfg.Blocks.Count}; "
+                    + $"selectedPreds={DescribePredecessors(selected)}; selectedPhi={DescribePhi(selected)}");
+                simplified++;
+                changed = true;
+                break; // CFG changed: rebuild definitions and dominators before continuing.
+            }
+
+            if (!changed)
+                break;
+        }
+
+        TraceCreateView($"SUMMARY simplified={simplified}");
+        return simplified;
+    }
+
+    private static LocalVariable FollowLocalCopies(
+        LocalVariable local,
+        IReadOnlyDictionary<LocalVariable, Instruction> definitions)
+    {
+        var visited = new HashSet<LocalVariable>();
+        while (visited.Add(local)
+            && definitions.TryGetValue(local, out var definition)
+            && definition is { OpCode: OpCode.Move, Operands: [_, LocalVariable source] })
+            local = source;
+        return local;
+    }
+
+    private static bool TryResolveNullCondition(
+        Instruction definition,
+        IReadOnlyDictionary<LocalVariable, Instruction> definitions,
+        bool predicateTrueEdge,
+        out LocalVariable receiver,
+        out bool edgeMeansNonNull)
+    {
+        var result = Resolve(definition, predicateTrueEdge, new HashSet<LocalVariable>());
+        receiver = result.Receiver!;
+        edgeMeansNonNull = result.EdgeMeansNonNull;
+        return result.Success;
+
+        (bool Success, LocalVariable? Receiver, bool EdgeMeansNonNull) Resolve(
+            Instruction current, bool trueEdge, HashSet<LocalVariable> visited)
+        {
+            if (current is { OpCode: OpCode.Not, Operands: [_, LocalVariable negated] }
+                && definitions.TryGetValue(negated, out var negatedDefinition)
+                && visited.Add(negated))
+                return Resolve(negatedDefinition, !trueEdge, visited);
+
+            if (current is { OpCode: OpCode.Move, Operands: [_, LocalVariable copied] }
+                && definitions.TryGetValue(copied, out var copiedDefinition)
+                && visited.Add(copied))
+                return Resolve(copiedDefinition, trueEdge, visited);
+
+            if (current is not
+                {
+                    OpCode: OpCode.CheckEqual or OpCode.CheckNotEqual,
+                    Operands: [_, var lhs, var rhs]
+                })
+                return (false, null, false);
+
+            var local = lhs is Immediate { Value: 0 } ? rhs as LocalVariable
+                : rhs is Immediate { Value: 0 } ? lhs as LocalVariable
+                : null;
+            if (local == null)
+                return (false, null, false);
+
+            return (true, local, (current.OpCode == OpCode.CheckNotEqual) == trueEdge);
+        }
+    }
+
+    internal static bool TryGetRuntimeMethodPointerLoad(
+        IOperand callTarget,
+        MemoryOperand target,
+        Dictionary<LocalVariable, Instruction> definitions,
+        int pointerSizeBytes,
+        out Instruction pointerLoad)
+    {
+        pointerLoad = null!;
+        if (callTarget is not LocalVariable entry
+            || target is not
+            {
+                Index: null,
+                Scale: 0,
+                Addend: 0,
+                Base: LocalVariable { Type: RuntimeMethodInfoAnalysisContext }
+                    methodInfoLocal
+            }
+            || !definitions.TryGetValue(entry, out var definition)
+            || definition is not
+            {
+                OpCode: OpCode.Move,
+                MemoryAccessSize: var accessSize,
+                Operands:
+                [
+                    LocalVariable destination,
+                    MemoryOperand
+                    {
+                        Base: LocalVariable source,
+                        Index: null,
+                        Scale: 0,
+                        Addend: 0
+                    }
+                ]
+            }
+            || accessSize is not null && accessSize != pointerSizeBytes
+            || !ReferenceEquals(destination, entry)
+            || !ReferenceEquals(source, methodInfoLocal))
+            return false;
+
+        // Once a verified RuntimeMethodInfo* has been resolved to a managed MethodInfo,
+        // the native +0 method-pointer load used only as IndirectCall target is dead.
+        // The +8 invoker and all other MethodInfo fields are deliberately excluded.
+        pointerLoad = definition;
+        return true;
+    }
+
     public static bool ResolveVirtualCalls(MethodAnalysisContext method)
         => ResolveVirtualCalls(method, method.ControlFlowGraph!.Instructions);
 
@@ -3575,9 +6743,22 @@ public static class MetadataResolver
     {
         var pointerSize = method.AppContext.Binary.PointerSizeBytes;
         var vtableOffset = GetVTableOffset(method.AppContext);
+        // This exact Unity 2018.4 helper is fingerprinted in the original
+        // Free Fire 1.62.2 binary. It consumes only R0 (Il2CppClass*);
+        // stale caller stack words are not managed arguments to that helper.
+        var verifiedArmV7ClassInitHelper =
+            MetadataInitGuardRemover.IsVerifiedArmV7ClassInitHelperTarget(
+                method.AppContext, 0x00775150);
         var invokeDataSize = 2L * pointerSize;
         var changed = false;
-        var traceVTable = method.FullName == "COW.COWGameEntry::RefreshConfigData";
+        var traceVTable = method.FullName == "COW.COWGameEntry::RefreshConfigData"
+            || method.FullName == "GCommon.GameEngine::LoadAndRun"
+            || method.FullName == "GCommon.GameEngine+<LoadGameProcess>c__Iterator3::MoveNext"
+            || method.FullName == "GCommon.UIBaseController::Awake"
+            || method.FullName == "GCommon.UIBaseController::UIOpen"
+            || method.FullName == "GCommon.UIBaseController::CreateView"
+            || (method.DeclaringType?.FullName == "GCommon.ConfigDataManager"
+                && (method.Name == "ParseCSV" || method.Name == "LoadCsvText"));
         var traceVTableCount = 0;
         void TraceVTable(string message)
         {
@@ -3604,6 +6785,13 @@ public static class MetadataResolver
 
         foreach (var instruction in instructions)
         {
+            if (instruction.OpCode is OpCode.Call or OpCode.CallVoid
+                && instruction.Operands.FirstOrDefault() is MethodAnalysisContext directTarget)
+            {
+                CollectAlreadyResolvedDirectVirtualDispatchLoads(instruction, directTarget);
+                continue;
+            }
+
             if (instruction.OpCode is not (OpCode.IndirectCall or OpCode.IndirectJump))
                 continue;
 
@@ -3626,9 +6814,15 @@ public static class MetadataResolver
                 if (callingConventions == null || !callingConventions.HasRawArgumentLayout(instruction, representedMethod.AppContext))
                     continue;
 
+                var hasVerifiedDeadMethodPointerRead = TryGetRuntimeMethodPointerLoad(
+                    instruction.Operands[0], target, definitions, pointerSize,
+                    out var methodPointerRead);
+
                 if (isTailCall)
                 {
                     RewriteTailCall(instruction, representedMethod);
+                    if (hasVerifiedDeadMethodPointerRead)
+                        discardableDispatchLoads.Add(methodPointerRead);
                     changed = true;
                     continue;
                 }
@@ -3639,9 +6833,18 @@ public static class MetadataResolver
                 instruction.OpCode = representedMethod.IsVoid ? OpCode.CallVoid : OpCode.Call;
                 instruction.SetOperand(0, representedMethod);
                 callingConventions.RemapRawArguments(instruction, representedMethod, method);
+                if (hasVerifiedDeadMethodPointerRead)
+                    discardableDispatchLoads.Add(methodPointerRead);
                 changed = true;
                 continue;
             }
+
+            // When a vtable base is loaded directly from a managed object's header,
+            // recover its static upper-bound type on demand. This is deliberately limited
+            // to pointer-sized offset-zero loads from already typed managed references.
+            if (target.Base is LocalVariable objectHeaderClass
+                && objectHeaderClass.Type is not RuntimeClassTypeAnalysisContext)
+                TryPromoteObjectHeaderClass(objectHeaderClass, target);
 
             if (target.Base is not LocalVariable { Type: RuntimeClassTypeAnalysisContext { RepresentedType: { } receiverType } } klassLocal)
             {
@@ -3766,6 +6969,126 @@ public static class MetadataResolver
             return value;
         }
 
+        void CollectAlreadyResolvedDirectVirtualDispatchLoads(
+            Instruction call, MethodAnalysisContext targetMethod)
+        {
+            // Some IL2CPP BLX instructions are already resolved to a managed virtual
+            // MethodInfo before ResolveVirtualCalls runs. Their native method-pointer
+            // and MethodInfo reads remain as dead integer loads beside the managed call.
+            // Remove only the exact vtable pair whose metadata slot resolves to this
+            // same virtual method and whose receiver has a dominating non-null proof.
+            if (method.AppContext.InstructionSet is not ArmV7InstructionSet
+                || !method.AppContext.Binary.is32Bit
+                || method.AppContext.MetadataVersion != 24.1f
+                || !targetMethod.IsVirtual
+                || targetMethod.IsStatic
+                || targetMethod.DeclaringType?.IsValueType == true)
+                return;
+
+            var receiverIndex = call.OpCode == OpCode.CallVoid ? 1 : 2;
+            if (receiverIndex >= call.Operands.Count
+                || call.Operands[receiverIndex] is not LocalVariable receiver
+                || receiver.Type is not { } receiverType
+                || !IlGenerator.IsManagedReference(receiverType)
+                || !homeBlocks.TryGetValue(call, out var callBlock))
+                return;
+
+            var callIndex = callBlock.Instructions.IndexOf(call);
+            if (callIndex < 0)
+                return;
+
+            foreach (var klassRead in instructions)
+            {
+                if (klassRead is not
+                    {
+                        OpCode: OpCode.Move,
+                        Operands:
+                        [
+                            LocalVariable klassLocal,
+                            MemoryOperand
+                            {
+                                Base: LocalVariable headerReceiver,
+                                Index: null,
+                                Scale: 0,
+                                Addend: 0
+                            }
+                        ]
+                    }
+                    || !ReferenceEquals(headerReceiver, receiver)
+                    || !IsArmV7ManagedObjectHeaderRead(klassRead, pointerSize)
+                    || !homeBlocks.TryGetValue(klassRead, out var klassBlock)
+                    || !ReferenceEquals(klassBlock, callBlock))
+                    continue;
+
+                var klassIndex = callBlock.Instructions.IndexOf(klassRead);
+                if (klassIndex < 0 || klassIndex >= callIndex)
+                    continue;
+
+                var nonNullProven = receiver.IsThis
+                    || IsVerifiedArmV7DominatedNonNullDispatchRead(klassRead, call, receiver)
+                    || IsVerifiedArmV7NonNullGuardCoverage(
+                        method.ControlFlowGraph!, klassRead, call, receiver, definitions)
+                    || HasDirectNonNullEdge(callBlock, receiver);
+                if (!nonNullProven)
+                {
+                    TraceVTable(
+                        $"DIRECT_CALL_VTABLE_KEEP no-nonnull-proof; receiver={receiver}; "
+                        + $"classRead={klassRead}; call={call}");
+                    continue;
+                }
+
+                foreach (var methodRead in callBlock.Instructions
+                    .Skip(klassIndex + 1).Take(callIndex - klassIndex - 1))
+                {
+                    if (!IsArmV7VTableEntryLoad(methodRead, klassLocal, pointerSize, vtableOffset)
+                        || methodRead.Operands.Count < 2
+                        || methodRead.Operands[0] is not LocalVariable
+                        || methodRead.Operands[1] is not MemoryOperand methodMemory)
+                        continue;
+
+                    var entryOffset = methodMemory.Addend - vtableOffset;
+                    if (entryOffset < 0 || entryOffset % invokeDataSize != 0)
+                        continue;
+
+                    var slot = (int)(entryOffset / invokeDataSize);
+                    var slotMethod = ResolveVTableSlot(method.AppContext, receiverType, slot);
+                    if (slotMethod == null
+                        || !string.Equals(
+                            slotMethod.FullNameWithSignature,
+                            targetMethod.FullNameWithSignature,
+                            StringComparison.Ordinal))
+                        continue;
+
+                    var expectedInfoOffset = methodMemory.Addend + pointerSize;
+                    var methodInfoRead = callBlock.Instructions
+                        .Skip(callBlock.Instructions.IndexOf(methodRead) + 1)
+                        .Take(callIndex - callBlock.Instructions.IndexOf(methodRead) - 1)
+                        .FirstOrDefault(candidate =>
+                            IsArmV7VTableEntryLoad(candidate, klassLocal, pointerSize, vtableOffset)
+                            && candidate.Operands.Count >= 2
+                            && candidate.Operands[1] is MemoryOperand infoMemory
+                            && infoMemory.Addend == expectedInfoOffset);
+
+                    if (methodInfoRead == null
+                        || !IsDeadVTableEntryLoad(methodRead, klassLocal)
+                        || !IsDeadVTableEntryLoad(methodInfoRead, klassLocal))
+                        continue;
+
+                    call.NullCheckReceiver = true;
+                    discardableDispatchLoads.Add(methodRead);
+                    discardableDispatchLoads.Add(methodInfoRead);
+                    discardableDispatchLoads.Add(klassRead);
+                    changed = true;
+                    TraceVTable(
+                        $"DIRECT_CALL_VTABLE_CLEANUP receiver={receiverType.FullName}; "
+                        + $"slot={slot}; method={targetMethod.FullNameWithSignature}; "
+                        + $"classRead={klassRead}; methodRead={methodRead}; methodInfoRead={methodInfoRead}; "
+                        + $"call={call}");
+                    break;
+                }
+            }
+        }
+
         void CollectDispatchLoads(Instruction call, Instruction klassRead, Instruction? targetRead, Instruction? methodInfoRead)
         {
             // Only discard the raw reads if the call can perform the check at the same
@@ -3773,14 +7096,68 @@ public static class MetadataResolver
             var block = homeBlocks[call];
             var first = block.Instructions.IndexOf(klassRead);
             var last = block.Instructions.IndexOf(call);
-            if (first < 0 || first >= last)
+            var classReceiver = klassRead.Operands[1] is MemoryOperand
+                { Base: LocalVariable receiver }
+                ? receiver
+                : null;
+            var splitBlockVerified = classReceiver != null
+                && IsVerifiedArmV7SplitBlockDispatchRead(
+                    method.ControlFlowGraph!, klassRead, call, classReceiver, definitions);
+            var dominatedNonNullVerified = classReceiver != null
+                && IsVerifiedArmV7DominatedNonNullDispatchRead(klassRead, call, classReceiver);
+            var allPredecessorsGuarded = classReceiver != null
+                && IsVerifiedArmV7NonNullGuardCoverage(
+                    method.ControlFlowGraph!, klassRead, call, classReceiver, definitions);
+            var checkedReceiver = splitBlockVerified || dominatedNonNullVerified
+                || allPredecessorsGuarded
+                || classReceiver != null && HasDirectNonNullEdge(block, classReceiver);
+            TraceVTable($"COLLECT_NONNULL classReadBlock={homeBlocks[klassRead].ID}; callBlock={block.ID}; "
+                + $"receiver={classReceiver}; split={splitBlockVerified}; dominated={dominatedNonNullVerified}; "
+                + $"allPredecessorsGuarded={allPredecessorsGuarded}; checked={checkedReceiver}");
+            if (!allPredecessorsGuarded && classReceiver != null
+                && method.FullName == "GCommon.GameEngine::LoadAndRun"
+                && homeBlocks.TryGetValue(klassRead, out var guardedClassBlock))
             {
-                TraceVTable($"COLLECT_SKIP bad-order block={block.ID}; first={first}; last={last}; klassRead={klassRead}; call={call}");
-                return;
+                var edgeDetails = string.Join(" || ", guardedClassBlock.Predecessors.Select(predecessor =>
+                {
+                    var tail = string.Join(" | ", predecessor.Instructions
+                        .Skip(Math.Max(0, predecessor.Instructions.Count - 6)));
+                    var edges = string.Join(",", predecessor.Successors.Select(successor =>
+                        $"B{successor.ID}:{IsVerifiedNonNullGuardEdge(predecessor, successor, classReceiver, definitions)}"));
+                    return $"pred=B{predecessor.ID}; tail=[{tail}]; edges=[{edges}]";
+                }));
+                TraceVTable($"GUARD_PATH_DIAGNOSTICS classBlock=B{guardedClassBlock.ID}; {edgeDetails}");
             }
 
-            var checkedReceiver = klassRead.Operands[1] is MemoryOperand { Base: LocalVariable receiver }
-                && HasDirectNonNullEdge(block, receiver);
+            if (first < 0 || first >= last)
+            {
+
+                TraceVTable($"COLLECT_SPLIT_BLOCK block={block.ID}; klassBlock="
+                    + $"{(homeBlocks.TryGetValue(klassRead, out var classBlock) ? classBlock.ID : -1)}; "
+                    + $"first={first}; last={last}; checkedReceiver={checkedReceiver}; "
+                    + $"verified={splitBlockVerified}; preds=[{string.Join(",", block.Predecessors.Select(x => x.ID))}]; "
+                    + $"klassRead={klassRead}; call={call}");
+
+                if (!splitBlockVerified && !dominatedNonNullVerified)
+                    return;
+
+                // The class header was loaded in the unique null-check predecessor.
+                // The call has already become a managed virtual call and carries its own
+                // null check. Mark only vtable-entry reads from this exact Il2CppClass
+                // whose produced locals have no remaining consumers. DCE keeps any load
+                // that still feeds another observable operation.
+                if (klassRead.Destination is not LocalVariable splitClassPointer)
+                    return;
+
+                foreach (var candidate in instructions)
+                    if (IsDeadVTableEntryLoad(candidate, splitClassPointer))
+                        discardableDispatchLoads.Add(candidate);
+
+                discardableDispatchLoads.Add(klassRead);
+                TraceVTable($"COLLECT_SPLIT_ACCEPT klassRead={klassRead}; deadVtableReads="
+                    + $"{discardableDispatchLoads.Count}; classPointer={splitClassPointer}");
+                return;
+            }
             TraceVTable($"COLLECT_BEGIN block={block.ID}; first={first}; last={last}; predecessors={string.Join(",", block.Predecessors.Select(x => x.ID))}; checkedReceiver={checkedReceiver}; targetRead={targetRead}; methodInfoRead={methodInfoRead}");
             for (var i = first + 1; i < last; i++)
             {
@@ -3788,10 +7165,13 @@ public static class MetadataResolver
                 if (candidate == targetRead || candidate == methodInfoRead || candidate.OpCode == OpCode.Nop
                     || candidate is { OpCode: OpCode.Move, Operands: [LocalVariable, LocalVariable or Immediate] }
                     || candidate is { OpCode: OpCode.Move, Operands: [LocalVariable, MemoryOperand] }
+                        && (!checkedReceiver || !IsDeadVTableEntryLoad(candidate, klassRead.Destination as LocalVariable))
                     || checkedReceiver && candidate.OpCode == OpCode.PackFloatAggregate
                         && candidate.Operands.Skip(2).All(operand => operand is LocalVariable or FloatLiteral or DoubleLiteral)
-                    || checkedReceiver && candidate is { OpCode: OpCode.Move, Operands: [LocalVariable,
-                        FieldReference { Field.IsStatic: false, Field.FieldType: not CustomModifierTypeAnalysisContext }] })
+                    || IsArmV7SafeDispatchFieldLoad(
+                        candidate, classReceiver, checkedReceiver, pointerSize, definitions)
+                    || checkedReceiver && classReceiver != null
+                        && IsArmV7SameReceiverFieldStore(candidate, classReceiver, pointerSize, definitions))
                     continue;
 
                 // A resolved call can leave its vtable method-pointer and MethodInfo loads
@@ -3818,20 +7198,147 @@ public static class MetadataResolver
 
         bool IsDeadVTableEntryLoad(Instruction candidate, LocalVariable? klassLocal)
         {
-            if (klassLocal == null || candidate is not
-                { OpCode: OpCode.Move, Operands: [LocalVariable value, MemoryOperand
-                    { Base: LocalVariable baseLocal, Index: null, Scale: 0 } memory] }
-                || baseLocal != klassLocal
-                || candidate.MemoryAccessSize is int accessSize && accessSize != pointerSize)
+            var vtableShape = IsArmV7VTableEntryLoad(candidate, klassLocal, pointerSize, vtableOffset);
+            if (!vtableShape || candidate.Operands[0] is not LocalVariable value)
+            {
+                if (traceVTable
+                    && klassLocal != null
+                    && candidate is { OpCode: OpCode.Move, Operands: [LocalVariable, MemoryOperand rejectedRead] }
+                    && ReferenceEquals(rejectedRead.Base, klassLocal)
+                    && rejectedRead.Addend >= vtableOffset)
+                    TraceVTable($"DEAD_VTABLE_REJECT shape=false; read={candidate}; accessSize={candidate.MemoryAccessSize}; "
+                        + $"pointerSize={pointerSize}; vtableOffset=0x{vtableOffset:X}; baseMatch={ReferenceEquals(rejectedRead.Base, klassLocal)}");
+                return false;
+            }
+
+            var traceClassInitTrailingArgument = traceVTable
+                && method.FullName == "GCommon.GameEngine+<LoadGameProcess>c__Iterator3::MoveNext"
+                && candidate is { OpCode: OpCode.Move, Operands: [LocalVariable, MemoryOperand { Addend: 0x1A4 }] };
+            if (traceClassInitTrailingArgument)
+            {
+                var helperCandidates = instructions
+                    .Where(consumer => consumer.IsCall
+                        && consumer.Operands.FirstOrDefault() is Immediate { UnsignedValue: 0x00775150 })
+                    .Select(consumer => $"call={consumer}; trailingOperandMatch={consumer.Operands.OfType<LocalVariable>().Any(local => IsUnusedVerifiedArmV7ClassInitHelperTrailingArgument(consumer, local))}")
+                    .Take(8);
+                TraceVTable($"CLASS_INIT_TRAILING_PROOF fingerprintVerified={verifiedArmV7ClassInitHelper}; "
+                    + $"helperCalls=[{string.Join(" || ", helperCandidates)}]");
+            }
+
+            var onlyCopies = HasOnlyRemovableMoveConsumers(
+                instructions, candidate, value,
+                allowVerifiedArmV7ClassInitHelperTrailingArguments: verifiedArmV7ClassInitHelper,
+                trace: traceClassInitTrailingArgument ? message => TraceVTable(message) : null);
+            if (traceVTable
+                && method.FullName == "GCommon.GameEngine+<LoadGameProcess>c__Iterator3::MoveNext"
+                && candidate is { OpCode: OpCode.Move, Operands: [LocalVariable, MemoryOperand checkedRead] }
+                && checkedRead.Addend >= 0x1A0 && checkedRead.Addend <= 0x1A8)
+            {
+                var consumers = string.Join(" || ", instructions
+                    .Where(instruction => instruction != candidate
+                        && DeadCodeEliminator.UsedLocals(instruction)
+                            .Any(used => ReferenceEquals(used, value)))
+                    .Select(instruction => instruction.ToString())
+                    .Take(12));
+                TraceVTable($"DEAD_VTABLE_CHECK read={candidate}; shape={vtableShape}; onlyCopies={onlyCopies}; "
+                    + $"value={value}; consumers=[{(consumers.Length == 0 ? "<none>" : consumers)}]");
+            }
+            return onlyCopies;
+        }
+
+        bool IsVerifiedArmV7DominatedNonNullDispatchRead(
+            Instruction klassRead, Instruction call, LocalVariable receiver)
+        {
+            if (!homeBlocks.TryGetValue(klassRead, out var classBlock)
+                || !homeBlocks.TryGetValue(call, out var callBlock))
                 return false;
 
-            var entryOffset = memory.Addend - vtableOffset;
-            var fieldOffset = entryOffset % invokeDataSize;
-            if (entryOffset < 0 || fieldOffset != 0 && fieldOffset != pointerSize)
+            var classIndex = classBlock.Instructions.IndexOf(klassRead);
+            var callIndex = callBlock.Instructions.IndexOf(call);
+            if (classIndex < 0 || callIndex < 0
+                || classBlock == callBlock && classIndex >= callIndex)
                 return false;
 
-            return !instructions.Any(instruction => instruction != candidate
-                && DeadCodeEliminator.UsedLocals(instruction).Any(local => local == value));
+            var dominators = new DominatorInfo(method.ControlFlowGraph!);
+            if (classBlock != callBlock && !dominators.Dominates(classBlock, callBlock))
+                return false;
+
+            var stableReceiver = FollowCopies(receiver) as LocalVariable;
+            if (receiver.IsThis || stableReceiver?.IsThis == true)
+                return true;
+
+            if (HasDominatingManagedFieldDereference(receiver, stableReceiver, classBlock, classIndex, dominators))
+            {
+                TraceVTable($"NONNULL_DOMINATED_BY_FIELD_DEREFERENCE class=B{classBlock.ID}; "
+                    + $"receiver={receiver}; an earlier instance-field load already null-checked it");
+                return true;
+            }
+
+            foreach (var guard in method.ControlFlowGraph!.Blocks)
+            {
+                if (guard.Successors.Count != 2
+                    || guard.Instructions.LastOrDefault() is not
+                        { OpCode: OpCode.ConditionalJump, Operands: [Block taken, LocalVariable predicate] }
+                    || !definitions.TryGetValue(predicate, out var comparison))
+                    continue;
+
+                foreach (var successor in guard.Successors)
+                {
+                    var predicateTrueEdge = ReferenceEquals(successor, taken);
+                    if (!IsNonNullGuardEdge(comparison, receiver, predicateTrueEdge, definitions)
+                        && (stableReceiver == null
+                            || !IsNonNullGuardEdge(comparison, stableReceiver, predicateTrueEdge, definitions)))
+                        continue;
+
+                    if (dominators.Dominates(successor, classBlock)
+                        && dominators.Dominates(successor, callBlock))
+                    {
+                        TraceVTable($"NONNULL_DOMINATES guard=B{guard.ID}; nonNull=B{successor.ID}; "
+                            + $"class=B{classBlock.ID}; call=B{callBlock.ID}; receiver={receiver}");
+                        return true;
+                    }
+                }
+            }
+
+            return false;
+        }
+
+        bool HasDominatingManagedFieldDereference(
+            LocalVariable receiver,
+            LocalVariable? stableReceiver,
+            Block useBlock,
+            int useIndex,
+            DominatorInfo dominators)
+        {
+            var receiverValue = FollowCopies(receiver) as LocalVariable ?? receiver;
+            var stableValue = stableReceiver ?? receiverValue;
+
+            foreach (var candidateBlock in method.ControlFlowGraph!.Blocks)
+            {
+                if (!dominators.Dominates(candidateBlock, useBlock))
+                    continue;
+
+                for (var i = 0; i < candidateBlock.Instructions.Count; i++)
+                {
+                    if (candidateBlock == useBlock && i >= useIndex)
+                        break;
+
+                    if (candidateBlock.Instructions[i] is not
+                        {
+                            OpCode: OpCode.Move,
+                            Operands: [LocalVariable, FieldReference
+                                { Field.IsStatic: false, Local: var fieldReceiver }]
+                        })
+                        continue;
+
+                    var fieldReceiverValue = FollowCopies(fieldReceiver) as LocalVariable ?? fieldReceiver;
+                    if (ReferenceEquals(fieldReceiverValue, receiverValue)
+                        || ReferenceEquals(fieldReceiverValue, stableValue))
+                        return true;
+                }
+            }
+
+            return false;
         }
 
         bool HasDirectNonNullEdge(Block block, LocalVariable receiver)
@@ -3842,7 +7349,7 @@ public static class MetadataResolver
                 || !definitions.TryGetValue(predicate, out var comparison))
                 return false;
 
-            return IsNonNullGuardEdge(comparison, receiver, predicateTrueEdge: taken == block);
+            return IsNonNullGuardEdge(comparison, receiver, predicateTrueEdge: taken == block, definitions);
         }
 
         void RewriteTailCall(Instruction tailCall, MethodAnalysisContext targetMethod)
@@ -3888,12 +7395,277 @@ public static class MetadataResolver
             block.CalculateBlockType();
         }
 
+        bool TryPromoteObjectHeaderClass(LocalVariable classLocal, MemoryOperand vtableTarget)
+        {
+            if (method.AppContext.InstructionSet is not ArmV7InstructionSet
+                || method.AppContext.MetadataVersion != 24.1f
+                || !method.AppContext.Binary.is32Bit
+                || vtableTarget.Index != null || vtableTarget.Scale != 0
+                || vtableTarget.Addend < vtableOffset
+                || (vtableTarget.Addend - vtableOffset) % invokeDataSize != 0
+                || !loads.TryGetValue(classLocal, out var headerLoad)
+                || headerLoad is not { Base: LocalVariable receiver, Addend: 0, Index: null, Scale: 0 }
+                || !definitions.TryGetValue(classLocal, out var headerRead)
+                || !IsArmV7ManagedObjectHeaderRead(headerRead, pointerSize)
+                || receiver.Type is not { } receiverType
+                || !IlGenerator.IsManagedReference(receiverType)
+                || method.DeclaringType?.DeclaringAssembly is not { } assembly)
+                return false;
+
+            if (classLocal.Type is { } existing)
+            {
+                var isIl2CppClassWrapper = existing is GenericInstanceTypeAnalysisContext genericClass
+                    && genericClass.GenericType.Name == "Il2CppClass";
+                if (existing is not (PointerTypeAnalysisContext or RuntimeClassTypeAnalysisContext)
+                    && !isIl2CppClassWrapper
+                    && existing.FullName is not ("System.IntPtr" or "System.UIntPtr" or "System.Int32" or "System.UInt32"))
+                    return false;
+            }
+
+            classLocal.Type = new RuntimeClassTypeAnalysisContext(
+                receiverType, assembly, isVirtualDispatchOnly: true);
+            changed = true;
+            TraceVTable(
+                $"OBJECT_HEADER_VTABLE_INFERRED classPointer={classLocal.Name}; "
+                + $"receiver={receiver.Name}; receiverType={receiverType.FullName}; "
+                + $"targetOffset=0x{vtableTarget.Addend:X}");
+            return true;
+        }
+
         MemoryOperand? SlotLoad(IOperand operand) => operand switch
         {
             MemoryOperand { Index: null, Scale: 0 } inlined => inlined,
             LocalVariable local when loads.TryGetValue(local, out var load) => load,
             _ => null
         };
+    }
+
+    internal static bool IsArmV7SafeDispatchFieldLoad(
+        Instruction candidate,
+        LocalVariable? dispatchReceiver,
+        bool dispatchReceiverNonNull,
+        int pointerSize,
+        IReadOnlyDictionary<LocalVariable, Instruction> definitions)
+    {
+        if (pointerSize <= 0
+            || candidate is not
+                {
+                    OpCode: OpCode.Move,
+                    Operands: [LocalVariable, FieldReference
+                        {
+                            Field.IsStatic: false,
+                            Field.FieldType: not CustomModifierTypeAnalysisContext,
+                            Offset: var fieldOffset,
+                            Local: var fieldReceiver
+                        }]
+                }
+            || fieldOffset < pointerSize)
+            return false;
+
+        static LocalVariable FollowCopies(
+            LocalVariable value,
+            IReadOnlyDictionary<LocalVariable, Instruction> definitions)
+        {
+            var seen = new HashSet<LocalVariable>();
+            while (seen.Add(value)
+                && definitions.TryGetValue(value, out var definition)
+                && definition is { OpCode: OpCode.Move, Operands: [_, LocalVariable source] })
+                value = source;
+            return value;
+        }
+
+        var stableFieldReceiver = FollowCopies(fieldReceiver, definitions);
+        if (stableFieldReceiver.IsThis)
+            return true;
+
+        return dispatchReceiverNonNull
+            && dispatchReceiver != null
+            && ReferenceEquals(stableFieldReceiver, FollowCopies(dispatchReceiver, definitions));
+    }
+
+    internal static bool IsArmV7SameReceiverFieldStore(
+        Instruction candidate,
+        LocalVariable receiver,
+        int pointerSize,
+        IReadOnlyDictionary<LocalVariable, Instruction> definitions)
+    {
+        if (pointerSize <= 0
+            || candidate is not { OpCode: OpCode.Move, Operands: [var destination, _] })
+            return false;
+
+        LocalVariable? storeReceiver = null;
+        long offset = -1;
+        switch (destination)
+        {
+            case FieldReference
+            {
+                Field.IsStatic: false,
+                Field.FieldType: not CustomModifierTypeAnalysisContext,
+                Offset: var fieldOffset,
+                Local: var fieldReceiver
+            }:
+                storeReceiver = fieldReceiver;
+                offset = fieldOffset;
+                break;
+            case MemoryOperand
+            {
+                Base: LocalVariable memoryReceiver,
+                Index: null,
+                Scale: 0,
+                Addend: var memoryOffset
+            }:
+                storeReceiver = memoryReceiver;
+                offset = memoryOffset;
+                break;
+        }
+
+        // The object header/vtable pointer occupies [0, pointerSize). Only
+        // pass through writes that start strictly beyond that immutable header.
+        if (storeReceiver == null
+            || offset < pointerSize
+            || candidate.MemoryAccessSize is int accessSize && accessSize <= 0)
+            return false;
+
+        static LocalVariable FollowCopies(
+            LocalVariable value,
+            IReadOnlyDictionary<LocalVariable, Instruction> definitions)
+        {
+            var seen = new HashSet<LocalVariable>();
+            while (seen.Add(value)
+                && definitions.TryGetValue(value, out var definition)
+                && definition is { OpCode: OpCode.Move, Operands: [_, LocalVariable source] })
+                value = source;
+            return value;
+        }
+
+        return ReferenceEquals(
+            FollowCopies(storeReceiver, definitions),
+            FollowCopies(receiver, definitions));
+    }
+
+    internal static bool IsArmV7VTableEntryLoad(
+        Instruction candidate,
+        LocalVariable? klassLocal,
+        int pointerSize,
+        int vtableOffset)
+    {
+        if (pointerSize <= 0
+            || klassLocal == null
+            || candidate is not
+                {
+                    OpCode: OpCode.Move,
+                    Operands: [LocalVariable, MemoryOperand
+                        { Base: LocalVariable baseLocal, Index: null, Scale: 0 } memory]
+                }
+            || !ReferenceEquals(baseLocal, klassLocal)
+            || candidate.MemoryAccessSize is int accessSize && accessSize != pointerSize)
+            return false;
+
+        // IL2CPP ARMv7 VirtualInvokeData is exactly two native pointers:
+        // method pointer followed by MethodInfo*. Accept only either lane of
+        // an aligned entry in the class vtable, never an arbitrary object field.
+        var invokeDataSize = 2L * pointerSize;
+        var entryOffset = memory.Addend - vtableOffset;
+        var fieldOffset = entryOffset % invokeDataSize;
+        return entryOffset >= 0 && (fieldOffset == 0 || fieldOffset == pointerSize);
+    }
+
+    internal static bool IsUnusedVerifiedArmV7ClassInitHelperTrailingArgument(
+        Instruction consumer, LocalVariable local)
+    {
+        if (!consumer.IsCall
+            || consumer.Operands.FirstOrDefault() is not Immediate target
+            || target.UnsignedValue != 0x00775150)
+            return false;
+
+        // [target, result, arg0, ...] for Call; [target, arg0, ...] for CallVoid.
+        // The verified helper consumes arg0 only. If this local aliases arg0 as
+        // well as a trailing word, its use is not dead and must remain live.
+        var firstArgumentIndex = consumer.OpCode == OpCode.CallVoid ? 1 : 2;
+        if (consumer.Operands.Count <= firstArgumentIndex
+            || ReferenceEquals(consumer.Operands[firstArgumentIndex], local))
+            return false;
+
+        for (var i = firstArgumentIndex + 1; i < consumer.Operands.Count; i++)
+            if (ReferenceEquals(consumer.Operands[i], local))
+                return true;
+
+        return false;
+    }
+
+    internal static bool HasOnlyRemovableMoveConsumers(
+        IReadOnlyList<Instruction> instructions,
+        Instruction sourceInstruction,
+        LocalVariable sourceLocal,
+        bool allowVerifiedArmV7ClassInitHelperTrailingArguments = false,
+        Action<string>? trace = null)
+    {
+        // Walk the complete Move/Phi consumer graph iteratively. Phi nodes may
+        // form loop-carried SCCs (for example multiple versions of stack_-44).
+        // Re-visiting a node is not an observable use: accept the SCC only after
+        // every outgoing consumer edge has been checked and no non-copy consumer
+        // was found anywhere in the reachable component.
+        var visited = new HashSet<LocalVariable>();
+        var pending = new Queue<LocalVariable>();
+        pending.Enqueue(sourceLocal);
+
+        while (pending.Count != 0)
+        {
+            var local = pending.Dequeue();
+            if (!visited.Add(local))
+                continue;
+
+            foreach (var consumer in instructions)
+            {
+                if (ReferenceEquals(consumer, sourceInstruction))
+                    continue;
+
+                if (allowVerifiedArmV7ClassInitHelperTrailingArguments
+                    && IsUnusedVerifiedArmV7ClassInitHelperTrailingArgument(consumer, local))
+                {
+                    trace?.Invoke(
+                        $"CONSUMER_IGNORED_VERIFIED_CLASS_INIT_TRAILING local={local}; consumer={consumer}");
+                    continue;
+                }
+
+                if (!DeadCodeEliminator.UsedLocals(consumer)
+                    .Any(used => ReferenceEquals(used, local)))
+                    continue;
+
+                if (consumer is
+                    {
+                        OpCode: OpCode.Move,
+                        Operands: [LocalVariable destination, LocalVariable source]
+                    }
+                    && ReferenceEquals(source, local))
+                {
+                    trace?.Invoke(
+                        $"CONSUMER_COPY local={local}; destination={destination}; instruction={consumer}");
+                    pending.Enqueue(destination);
+                    continue;
+                }
+
+                if (consumer is
+                    {
+                        OpCode: OpCode.Phi,
+                        Operands: [LocalVariable phiDestination, ..]
+                    }
+                    && consumer.Operands.Skip(1).Any(input => ReferenceEquals(input, local)))
+                {
+                    trace?.Invoke(
+                        $"CONSUMER_PHI local={local}; destination={phiDestination}; instruction={consumer}");
+                    pending.Enqueue(phiDestination);
+                    continue;
+                }
+
+                trace?.Invoke($"CONSUMER_OBSERVABLE local={local}; consumer={consumer}");
+                return false;
+            }
+        }
+
+        trace?.Invoke(
+            $"CONSUMER_COMPONENT_DEAD root={sourceLocal}; visited=[{string.Join(",", visited)}]");
+        return true;
     }
 
     internal static bool IsNonNullGuardEdge(
@@ -3935,9 +7707,357 @@ public static class MetadataResolver
         return exactArguments && predicateTrueEdge;
     }
 
+    internal static bool IsVerifiedArmV7SplitBlockDispatchRead(
+        ISILControlFlowGraph cfg,
+        Instruction classRead,
+        Instruction call,
+        LocalVariable receiver,
+        IReadOnlyDictionary<LocalVariable, Instruction> definitions)
+    {
+        if (classRead is not
+                { OpCode: OpCode.Move, Operands: [LocalVariable, MemoryOperand
+                    { Base: LocalVariable classReceiver, Index: null, Scale: 0, Addend: 0 }] }
+            || !ReferenceEquals(classReceiver, receiver))
+            return false;
+
+        Block? classBlock = null;
+        Block? callBlock = null;
+        foreach (var block in cfg.Blocks)
+        {
+            if (block.Instructions.Contains(classRead))
+                classBlock = block;
+            if (block.Instructions.Contains(call))
+                callBlock = block;
+        }
+
+        if (classBlock == null || callBlock == null || ReferenceEquals(classBlock, callBlock)
+            || classBlock.Predecessors is not [var guard]
+            || guard.Successors.Count != 2
+            || !guard.Successors.Contains(classBlock)
+            || guard.Instructions.LastOrDefault() is not
+                { OpCode: OpCode.ConditionalJump, Operands: [Block taken, LocalVariable predicate] }
+            || !definitions.TryGetValue(predicate, out var comparison))
+            return false;
+
+        var readIndex = classBlock.Instructions.IndexOf(classRead);
+        if (readIndex < 0 || readIndex >= classBlock.Instructions.Count - 1
+            || !IsNonNullGuardEdge(comparison, receiver, predicateTrueEdge: ReferenceEquals(taken, classBlock), definitions))
+            return false;
+
+        // The guarded class read must execute on every path to the resolved call.
+        // This supports intervening branches/joins while rejecting paths that can
+        // bypass the class-header read and reach the call with a different local value.
+        return new DominatorInfo(cfg).Dominates(classBlock, callBlock);
+    }
+
+    internal static bool IsVerifiedArmV7NonNullGuardCoverage(
+        ISILControlFlowGraph cfg,
+        Instruction classRead,
+        Instruction call,
+        LocalVariable receiver,
+        IReadOnlyDictionary<LocalVariable, Instruction> definitions)
+    {
+        if (classRead is not
+                { OpCode: OpCode.Move, Operands: [LocalVariable, MemoryOperand
+                    { Base: LocalVariable classReceiver, Index: null, Scale: 0, Addend: 0 }] }
+            || !ReferenceEquals(classReceiver, receiver))
+            return false;
+
+        Block? classBlock = null;
+        Block? callBlock = null;
+        foreach (var block in cfg.Blocks)
+        {
+            if (block.Instructions.Contains(classRead))
+                classBlock = block;
+            if (block.Instructions.Contains(call))
+                callBlock = block;
+        }
+
+        if (classBlock == null || callBlock == null)
+            return false;
+
+        var classIndex = classBlock.Instructions.IndexOf(classRead);
+        var callIndex = callBlock.Instructions.IndexOf(call);
+        if (classIndex < 0 || callIndex < 0
+            || classBlock == callBlock && classIndex >= callIndex)
+            return false;
+
+        var dominators = new DominatorInfo(cfg);
+        if (classBlock != callBlock && !dominators.Dominates(classBlock, callBlock))
+            return false;
+
+        var stableReceiver = receiver;
+        var copyVisited = new HashSet<LocalVariable>();
+        while (copyVisited.Add(stableReceiver)
+            && definitions.TryGetValue(stableReceiver, out var copy)
+            && copy is { OpCode: OpCode.Move, Operands: [_, LocalVariable source] })
+            stableReceiver = source;
+
+        // Must-analysis over incoming CFG edges. A block is covered only when
+        // every path from the method entry to it crosses a branch edge that
+        // explicitly proves this same receiver non-null. A guard on just one
+        // predecessor is not enough for a merge with additional incoming paths.
+        // Check all reachable paths explicitly instead of relying on block-order
+        // convergence. A visited (block, guarded) pair bounds loops while preserving
+        // the distinction between a guarded and an unguarded route into the read.
+        var pending = new Queue<(Block Block, bool Guarded)>();
+        var visited = new HashSet<(Block Block, bool Guarded)>();
+        pending.Enqueue((cfg.EntryBlock, false));
+        var reachedClassBlock = false;
+        while (pending.Count > 0)
+        {
+            var state = pending.Dequeue();
+            if (!visited.Add(state))
+                continue;
+
+            if (ReferenceEquals(state.Block, classBlock))
+            {
+                reachedClassBlock = true;
+                if (!state.Guarded)
+                    return false;
+                continue;
+            }
+
+            foreach (var successor in state.Block.Successors)
+            {
+                var edgeGuarded = IsVerifiedNonNullGuardEdge(
+                    state.Block, successor, receiver, definitions)
+                    || !ReferenceEquals(stableReceiver, receiver)
+                        && IsVerifiedNonNullGuardEdge(
+                            state.Block, successor, stableReceiver, definitions);
+                pending.Enqueue((successor, state.Guarded || edgeGuarded));
+            }
+        }
+
+        return reachedClassBlock;
+    }
+
+    private static bool IsVerifiedNonNullGuardEdge(
+        Block predecessor,
+        Block successor,
+        LocalVariable receiver,
+        IReadOnlyDictionary<LocalVariable, Instruction> definitions)
+    {
+        if (predecessor.Successors.Count != 2
+            || predecessor.Instructions.LastOrDefault() is not
+                { OpCode: OpCode.ConditionalJump, Operands: [Block taken, LocalVariable predicate] }
+            || !definitions.TryGetValue(predicate, out var comparison)
+            || !predecessor.Successors.Contains(successor))
+            return false;
+
+        return IsNonNullGuardEdge(
+            comparison,
+            receiver,
+            predicateTrueEdge: ReferenceEquals(taken, successor),
+            definitions);
+    }
+
+    internal static bool IsSameManagedReference(
+        LocalVariable first,
+        LocalVariable second,
+        IReadOnlyDictionary<LocalVariable, Instruction> definitions)
+    {
+        return AreEquivalent(first, second, new HashSet<LocalVariable>(), new HashSet<LocalVariable>());
+
+        bool AreEquivalent(
+            LocalVariable candidate,
+            LocalVariable expected,
+            HashSet<LocalVariable> candidatePath,
+            HashSet<LocalVariable> expectedPath)
+        {
+            if (ReferenceEquals(candidate, expected))
+                return true;
+
+            if (candidatePath.Add(candidate))
+            {
+                try
+                {
+                    if (definitions.TryGetValue(candidate, out var candidateDefinition))
+                    {
+                        if (candidateDefinition is { OpCode: OpCode.Move, Operands: [_, LocalVariable source] })
+                            return AreEquivalent(source, expected, candidatePath, expectedPath);
+
+                        if (candidateDefinition is { OpCode: OpCode.Phi, Operands.Count: > 1 })
+                        {
+                            var incoming = candidateDefinition.Operands.Skip(1).OfType<LocalVariable>().ToArray();
+                            if (incoming.Length == candidateDefinition.Operands.Count - 1 && incoming.Length > 0)
+                                return incoming.All(source =>
+                                    AreEquivalent(source, expected, candidatePath, expectedPath));
+                        }
+                    }
+                }
+                finally
+                {
+                    candidatePath.Remove(candidate);
+                }
+            }
+
+            if (expectedPath.Add(expected))
+            {
+                try
+                {
+                    if (definitions.TryGetValue(expected, out var expectedDefinition))
+                    {
+                        if (expectedDefinition is { OpCode: OpCode.Move, Operands: [_, LocalVariable source] })
+                            return AreEquivalent(candidate, source, candidatePath, expectedPath);
+
+                        if (expectedDefinition is { OpCode: OpCode.Phi, Operands.Count: > 1 })
+                        {
+                            var incoming = expectedDefinition.Operands.Skip(1).OfType<LocalVariable>().ToArray();
+                            if (incoming.Length == expectedDefinition.Operands.Count - 1 && incoming.Length > 0)
+                                return incoming.All(source =>
+                                    AreEquivalent(candidate, source, candidatePath, expectedPath));
+                        }
+                    }
+                }
+                finally
+                {
+                    expectedPath.Remove(expected);
+                }
+            }
+
+            return false;
+        }
+    }
+
+    private static bool IsAliasedReferenceNullGuard(
+        Instruction predicateDefinition,
+        LocalVariable receiver,
+        bool predicateTrueEdge,
+        IReadOnlyDictionary<LocalVariable, Instruction> definitions)
+    {
+        if (predicateDefinition is
+            {
+                OpCode: OpCode.CheckEqual or OpCode.CheckNotEqual,
+                Operands: [_, var lhs, var rhs]
+            })
+        {
+            var guarded = lhs is Immediate { Value: 0 } && rhs is LocalVariable rhsLocal
+                && IsSameManagedReference(rhsLocal, receiver, definitions)
+                || rhs is Immediate { Value: 0 } && lhs is LocalVariable lhsLocal
+                && IsSameManagedReference(lhsLocal, receiver, definitions);
+            if (!guarded)
+                return false;
+
+            var trueMeansNonNull = predicateDefinition.OpCode == OpCode.CheckNotEqual;
+            return trueMeansNonNull == predicateTrueEdge;
+        }
+
+        if (predicateDefinition is
+            {
+                OpCode: OpCode.Call,
+                Operands: [MethodAnalysisContext target, LocalVariable result, var firstArgument, var secondArgument]
+            }
+            && ReferenceEquals(result, predicateDefinition.Destination)
+            && target.Name == "op_Inequality"
+            && target.DeclaringType?.FullName == "UnityEngine.Object"
+            && target.IsStatic
+            && target.ReturnType.FullName == "System.Boolean"
+            && target.Parameters.Count == 2)
+        {
+            var exactArguments =
+                firstArgument is LocalVariable first && secondArgument is Immediate { Value: 0 }
+                    && IsSameManagedReference(first, receiver, definitions)
+                || secondArgument is LocalVariable second && firstArgument is Immediate { Value: 0 }
+                    && IsSameManagedReference(second, receiver, definitions);
+            return exactArguments && predicateTrueEdge;
+        }
+
+        return false;
+    }
+
+    internal static bool IsNonNullGuardEdge(
+        Instruction predicateDefinition,
+        LocalVariable receiver,
+        bool predicateTrueEdge,
+        IReadOnlyDictionary<LocalVariable, Instruction> definitions)
+    {
+        var visiting = new HashSet<LocalVariable>();
+        return ResolvePredicate(predicateDefinition, predicateTrueEdge);
+
+        bool ResolvePredicate(Instruction definition, bool trueEdge)
+        {
+            if (definition is
+                {
+                    OpCode: OpCode.Not,
+                    Operands: [_, LocalVariable source]
+                }
+                && definitions.TryGetValue(source, out var sourceDefinition)
+                && visiting.Add(source))
+            {
+                try
+                {
+                    return ResolvePredicate(sourceDefinition, !trueEdge);
+                }
+                finally
+                {
+                    visiting.Remove(source);
+                }
+            }
+
+            if (definition is
+                {
+                    OpCode: OpCode.Move,
+                    Operands: [_, LocalVariable copiedLocal]
+                }
+                && definitions.TryGetValue(copiedLocal, out var copyDefinition)
+                && visiting.Add(copiedLocal))
+            {
+                try
+                {
+                    return ResolvePredicate(copyDefinition, trueEdge);
+                }
+                finally
+                {
+                    visiting.Remove(copiedLocal);
+                }
+            }
+
+            return IsNonNullGuardEdge(definition, receiver, trueEdge)
+                || IsAliasedReferenceNullGuard(definition, receiver, trueEdge, definitions);
+        }
+    }
+
+    internal static TypeAnalysisContext? GetVTableLookupType(TypeAnalysisContext type)
+        => GetVTableLookupType(type, []);
+
+    private static TypeAnalysisContext? GetVTableLookupType(
+        TypeAnalysisContext type,
+        HashSet<GenericParameterTypeAnalysisContext> visiting)
+    {
+        if (type is not GenericParameterTypeAnalysisContext parameter)
+            return type;
+
+        if (!IlGenerator.IsManagedReference(parameter) || !visiting.Add(parameter))
+            return null;
+
+        try
+        {
+            var classConstraints = parameter.ConstraintTypes
+                .Where(constraint => !constraint.IsInterface
+                    && !constraint.IsValueType
+                    && constraint.FullName is not ("System.ValueType" or "System.Enum"))
+                .ToArray();
+
+            if (classConstraints.Length != 1)
+                return null;
+
+            return GetVTableLookupType(classConstraints[0], visiting);
+        }
+        finally
+        {
+            visiting.Remove(parameter);
+        }
+    }
+
     private static MethodAnalysisContext? ResolveVTableSlot(ApplicationAnalysisContext appContext, TypeAnalysisContext type, int slot)
     {
-        var definition = (type as GenericInstanceTypeAnalysisContext)?.GenericType.Definition ?? type.Definition;
+        var lookupType = GetVTableLookupType(type);
+        if (lookupType == null)
+            return null;
+
+        var definition = (lookupType as GenericInstanceTypeAnalysisContext)?.GenericType.Definition
+            ?? lookupType.Definition;
 
         if (definition == null || slot >= definition.VtableCount)
             return null;
@@ -3945,8 +8065,9 @@ public static class MetadataResolver
         if (appContext.ResolveContextForMethod(definition.VTable[slot]) is { } implementation)
             return implementation;
 
-        // an abstract method has no implementation, try to resolve it
-        for (var declarer = type; declarer != null; declarer = declarer.BaseType)
+        // An abstract method has no implementation, try to resolve it on the
+        // proven class constraint. The final IL call remains virtual.
+        for (var declarer = lookupType; declarer != null; declarer = declarer.BaseType)
         {
             if (declarer.Methods.FirstOrDefault(m => m.Definition?.slot == slot) is { } declaration)
                 return declaration;
@@ -3963,10 +8084,8 @@ public static class MetadataResolver
         var firstArg = call.OpCode == OpCode.CallVoid ? 1 : 2;
         RuntimeMethodInfoAnalysisContext? callerFallback = null;
 
-        // A call can keep the caller MethodInfo live beside the callee MethodInfo, and
-        // may also carry unrelated MethodInfo values in stack-spilled temporaries.
-        // Do not choose merely the last typed value. A callee candidate is accepted only
-        // when it occupies the exact hidden MethodInfo slot computed from its signature.
+        // Only the MethodInfo in the signature-derived ABI slot can identify the target.
+        // Other typed MethodInfo values may be stale values left in unrelated registers.
         for (var i = call.Operands.Count - 1; i >= firstArg; i--)
         {
             if (ResolveMethodInfo(call.Operands[i], definitions, []) is not { } candidate)
@@ -3979,22 +8098,6 @@ public static class MetadataResolver
             }
 
             var representedMethod = candidate.RepresentedMethod;
-            if (!IsMethodInfoCompatibleWithCallResult(call, representedMethod))
-            {
-                if (caller.FullName == "COW.RoomCreateRuleDataManager::LoadRoomCreateCSShop")
-                {
-                    var actualReturn = call.Operands.Count > 1
-                        ? (call.Operands[1] as LocalVariable)?.Type?.FullName ?? "<unknown>"
-                        : "<missing>";
-                    Console.Error.WriteLine(
-                        $"[FFNOVA_METHODINFO_REJECTED_RETURN] caller={caller.FullName}; call={call}; " +
-                        $"operandIndex={i}; candidate={representedMethod.FullNameWithSignature}; " +
-                        $"candidateReturn={representedMethod.ReturnType?.FullName ?? "<void>"}; " +
-                        $"actualReturn={actualReturn}");
-                }
-                continue;
-            }
-
             var hiddenIndex = -1;
             var returnsViaHiddenBuffer =
                 representedMethod.AppContext.InstructionSet.CallingConventionResolver?
@@ -4019,15 +8122,76 @@ public static class MetadataResolver
                 continue;
 
             var hiddenMethodInfo = ResolveMethodInfo(call.Operands[hiddenIndex], definitions, []);
-            if (IsCalleeMethodInfoCandidate(
+            if (!IsCalleeMethodInfoCandidate(
                     candidate, caller, i, hiddenIndex, hiddenMethodInfo))
-                return candidate;
+                continue;
+
+            if (!IsMethodInfoCandidateCompatibleWithNativeTarget(
+                    caller.AppContext, call.Operands[0], representedMethod))
+            {
+                if (caller.FullName == "COW.COWGameEntry::RefreshConfigData")
+                {
+                    var nativeTarget = call.Operands[0] is Immediate address
+                        ? $"0x{address.UnsignedValue:X8}" : call.Operands[0].ToString();
+                    Console.Error.WriteLine(
+                        $"[FFNOVA_METHODINFO_REJECTED_NATIVE_TARGET] caller={caller.FullName}; "
+                        + $"target={nativeTarget}; candidate={representedMethod.FullNameWithSignature}; "
+                        + $"candidatePointer=0x{representedMethod.UnderlyingPointer:X8}; "
+                        + $"hiddenIndex={hiddenIndex}; candidateOperandIndex={i}");
+                }
+                continue;
+            }
+
+            // Check the ABI-proven hidden MethodInfo slot before applying any return-type
+            // constraint. A concrete generic getter can carry the authoritative closed T
+            // even when an earlier shared-body address guess polluted the destination local.
+            if (!IsMethodInfoCompatibleWithCallResult(call, representedMethod)
+                && !TryRefineConcreteGenericCallResultType(call, representedMethod))
+            {
+                if (caller.FullName == "COW.RoomCreateRuleDataManager::LoadRoomCreateCSShop")
+                {
+                    var actualReturn = call.Operands.Count > 1
+                        ? (call.Operands[1] as LocalVariable)?.Type?.FullName ?? "<unknown>"
+                        : "<missing>";
+                    Console.Error.WriteLine(
+                        $"[FFNOVA_METHODINFO_REJECTED_RETURN] caller={caller.FullName}; call={call}; " +
+                        $"operandIndex={i}; candidate={representedMethod.FullNameWithSignature}; " +
+                        $"candidateReturn={representedMethod.ReturnType?.FullName ?? "<void>"}; " +
+                        $"actualReturn={actualReturn}");
+                }
+                continue;
+            }
+
+            return candidate;
         }
 
         // A caller MethodInfo is retained only as a fallback for recursive/self calls.
         // The outer resolver still rejects it as a new target, so it cannot relabel
         // an unrelated shared native body.
         return callerFallback;
+    }
+
+    internal static bool TryRefineConcreteGenericCallResultType(
+        Instruction call, MethodAnalysisContext candidate)
+    {
+        if (call.OpCode != OpCode.Call
+            || call.Operands.Count <= 1
+            || call.Operands[1] is not LocalVariable result
+            || candidate is not ConcreteGenericMethodAnalysisContext concrete
+            || concrete.BaseMethodContext.ReturnType is not GenericParameterTypeAnalysisContext
+            || concrete.BaseMethodContext.GenericParameters.Count != 0
+            || concrete.TypeGenericParameters.Count == 0
+            || concrete.MethodGenericParameters.Count != 0
+            || concrete.ReturnType is GenericParameterTypeAnalysisContext
+                or ByRefTypeAnalysisContext or PointerTypeAnalysisContext
+            || concrete.ReturnType.IsValueType)
+            return false;
+
+        // Limit this to a closed reference-type T returned by a non-generic method
+        // on a generic declaring type (e.g. SingletonModule<T>.get_instance).
+        // The exact hidden MethodInfo slot has already been proven by the caller.
+        result.Type = concrete.ReturnType;
+        return true;
     }
 
     internal static bool IsMethodInfoCompatibleWithCallResult(

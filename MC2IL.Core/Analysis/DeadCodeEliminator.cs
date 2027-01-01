@@ -42,6 +42,15 @@ public static class DeadCodeEliminator
             }
         }
 
+        // Stack-slot SSA versions alias only when their physical address is exposed.
+        // Ordinary reads of one SSA version must not keep unrelated/dead writes alive.
+        var addressTakenStackSlots = new HashSet<string>();
+        foreach (var instruction in cfg.Instructions)
+        foreach (var operand in instruction.Operands)
+            if (operand is AddressOf { Target: LocalVariable addressed }
+                && addressed.Register.Name.StartsWith("stack_", System.StringComparison.Ordinal))
+                addressTakenStackSlots.Add(addressed.Register.Name);
+
         var stackSlotVersions = new Dictionary<string, List<LocalVariable>>();
         foreach (var local in definitions.Keys)
         {
@@ -113,6 +122,7 @@ public static class DeadCodeEliminator
             // every version's write when any version of that slot is observed through an
             // address, then follow the ordinary source dependencies above.
             if (local.Register.Name.StartsWith("stack_", System.StringComparison.Ordinal)
+                && addressTakenStackSlots.Contains(local.Register.Name)
                 && stackSlotVersions.TryGetValue(local.Register.Name, out var versions))
                 foreach (var version in versions)
                     if (live.Add(version))

@@ -450,11 +450,50 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // Delete inlined GC write barriers
         WriteBarrierRecovery.Run(this);
 
+        // Interface slow-path operands can be loaded from Il2CppClass* metadata
+        // slots. Resolve those local memory-read types before matching the helper's
+        // interface argument; ResolveAll runs earlier while several such locals
+        // still have no managed type attached.
+        LocalVariables.ResolveTypesAndFields(this);
+        TraceFfnovaCallTargets("LOCAL_TYPES_FIELDS_BEFORE_INTERFACE_DISPATCH");
+
         InterfaceDispatchRecovery.Run(this);
         TraceFfnovaCallTargets("INTERFACE_DISPATCH_RECOVERY");
 
+        // Re-run the type fixpoint after direct interface calls have replaced the
+        // native VirtualInvokeData dispatch sequence.
         LocalVariables.ResolveTypesAndFields(this);
         TraceFfnovaCallTargets("LOCAL_TYPES_FIELDS");
+
+        // Recover the opaque ARMv7 il2cpp_vm_object_is_inst helper after runtime
+        // Il2CppClass pointers have converged to represented managed types.
+        var recoveredArmV7IsInstanceHelpers = MetadataResolver.ResolveArmV7IsInstanceHelpers(this);
+        if (recoveredArmV7IsInstanceHelpers > 0)
+        {
+            TraceFfnovaCallTargets("ARMV7_ISINSTANCE_HELPER_RECOVERY");
+            LocalVariables.ResolveTypesAndFields(this);
+        }
+
+        // Resolve the stripped FF 1.62.2 Class::Init helper after class-pointer
+        // locals and static fields have received their managed types. Resolving it
+        // earlier can lose this exact type evidence and leaves stale ABI spill args.
+        if (MetadataResolver.ResolveVerifiedArmV7ClassInitCalls(this))
+        {
+            TraceFfnovaCallTargets("LATE_CLASS_INIT_RECOVERY");
+            DeadCodeEliminator.Run(this);
+        }
+
+        // Revisit Unity 2018 ARMv7 Class::Init guards after the verified native
+        // helper calls have been removed. This is deliberately later than helper
+        // elision: the duplicate GameFacade slow path may now contain only the
+        // repeated CurrentGame field load/null-check. The same-field dominance,
+        // null-edge, phi, and side-effect proofs still gate removal; a later
+        // guard after a virtual call remains intact.
+        if (MetadataInitGuardRemover.RemoveVerifiedArmV7CctorGuardsAfterFieldResolution(this))
+        {
+            TraceFfnovaCallTargets("POST_CLASS_INIT_ELISION_CCTOR_GUARD_RECOVERY");
+            DeadCodeEliminator.Run(this);
+        }
 
         // Some ARMv7 null-check helpers are only provable after receiver type propagation.
         // Retry the exact single-predecessor null-edge proof now that reference types are known.
@@ -495,6 +534,30 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         MetadataResolver.ResolveFieldOffsets(this);
         TraceFfnovaSemantic("FIELD_OFFSETS_RESOLVED");
         TraceFfnovaCallTargets("FIELD_OFFSETS_RESOLVED");
+
+        // C# generic code can contain a redundant isinst T on a value already
+        // returned as T (for example Activator.CreateInstance<T> in UI view
+        // construction). Preserve null semantics, then fold later contradictory
+        // null branches only when a dominating CFG edge proves the same SSA value
+        // non-null on every path.
+        var identityInstanceCasts = MetadataResolver.ResolveIdentityIsInstanceCasts(this);
+        var dominatedNullBranches = MetadataResolver.SimplifyDominatedNullCheckBranches(this);
+        if (identityInstanceCasts != 0 || dominatedNullBranches != 0)
+        {
+            TraceFfnovaCallTargets("IDENTITY_ISINSTANCE_AND_DOMINATED_NULL_GUARD");
+            DeadCodeEliminator.Run(this);
+        }
+
+        // ARMv7 object-header reads are typed as virtual-dispatch-only runtime-class
+        // handles by ResolveFieldOffsets. Resolve their vtable calls only after those
+        // managed receiver types are known; the earlier ResolveAll pass cannot see them.
+        if (MetadataResolver.ResolveVirtualCalls(this))
+        {
+            TraceFfnovaCallTargets("LATE_VIRTUAL_DISPATCH_RECOVERY");
+            MetadataResolver.RevalidatePostSsaInstanceCallReceivers(this);
+            DeadCodeEliminator.Run(this);
+            TraceFfnovaCallTargets("LATE_VIRTUAL_DISPATCH_VALIDATION");
+        }
         FloatLiteralRecovery.RecoverTypedBitCopies(this);
         Arm64FloatFieldAddressRecovery.Run(this);
         ValueTypeReceiverRecovery.ResolveRefArgumentFieldAddresses(this);
@@ -634,9 +697,10 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
             if (!string.Equals(Environment.GetEnvironmentVariable("MC2IL_FFNOVA_SEMANTIC_TRACE"), "1", StringComparison.Ordinal))
                 return false;
 
-            var explicitTarget = Environment.GetEnvironmentVariable("MC2IL_FFNOVA_SEMANTIC_TRACE_TARGET");
-            if (!string.IsNullOrWhiteSpace(explicitTarget)
-                && string.Equals(FullName, explicitTarget, StringComparison.Ordinal))
+            var explicitTargets = Environment.GetEnvironmentVariable("MC2IL_FFNOVA_SEMANTIC_TRACE_TARGET");
+            if (!string.IsNullOrWhiteSpace(explicitTargets)
+                && explicitTargets.Split(';').Any(target =>
+                    string.Equals(FullName, target.Trim(), StringComparison.Ordinal)))
                 return true;
 
             return (DeclaringType?.FullName is "COW.UISutoritoMainController" or "COW.UIWeaponSkinLobbyMainController")

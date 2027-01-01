@@ -14,11 +14,21 @@ namespace MC2IL.Core.Model.Contexts;
 /// It has no fields of its own, so it never produces (bogus) managed field accesses, and it lowers to
 /// <see cref="System.IntPtr"/> in emitted IL since there is no managed type behind it.
 /// </summary>
-public class RuntimeClassTypeAnalysisContext(TypeAnalysisContext representedType, AssemblyAnalysisContext referencedFrom)
+public class RuntimeClassTypeAnalysisContext(
+    TypeAnalysisContext representedType,
+    AssemblyAnalysisContext referencedFrom,
+    bool isVirtualDispatchOnly = false)
     : ReferencedTypeAnalysisContext(referencedFrom)
 {
-    /// <summary>The managed type whose runtime class this value points to.</summary>
+    /// <summary>The managed type used to resolve this runtime class pointer's vtable slots.</summary>
     public TypeAnalysisContext RepresentedType { get; } = representedType;
+
+    /// <summary>
+    /// True when the pointer came from an object's class header and the represented
+    /// type is only the receiver's static upper bound. It is safe for base-slot
+    /// virtual dispatch, but not for class initialization or RuntimeTypeHandle creation.
+    /// </summary>
+    public bool IsVirtualDispatchOnly { get; } = isVirtualDispatchOnly;
 
     // A pointer-sized runtime handle; there is no Il2CppType enum value for the Il2CppClass struct.
     public override Il2CppTypeEnum Type => Il2CppTypeEnum.IL2CPP_TYPE_I;

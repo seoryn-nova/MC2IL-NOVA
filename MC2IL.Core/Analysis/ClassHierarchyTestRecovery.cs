@@ -25,6 +25,10 @@ internal static class ClassHierarchyTestRecovery
             foreach (var block in graph.Blocks.ToArray())
                 if (graph.Blocks.Contains(block) && block.BlockType == BlockType.TwoWay)
                     RecoverArmV7Guard(method, graph, block);
+
+            // COWGameEntry.Awake uses a direct Il2CppClass* equality check
+            // before throwing for a failed ShaderVariantCollection cast.
+            RecoverArmV7KnownDirectRuntimeTypeCasts(method, graph);
             return;
         }
 
@@ -140,35 +144,72 @@ internal static class ClassHierarchyTestRecovery
 
         var depthInstructions = depthBlock.Instructions.Where(i => i.OpCode != OpCode.Nop).ToArray();
         Trace("DEPTH_BLOCK", $"type={depthBlock.BlockType} predecessors={depthBlock.Predecessors.Count} successors={depthBlock.Successors.Count} instructions={string.Join(" || ", depthInstructions.Select(i => i.ToString()))}");
-        // The 1.62.2 native sequence loads targetDepth before objectDepth:
-        //   [targetClass + 0xB8] -> targetDepth
-        //   [objectClass + 0xB8] -> objectDepth
-        // Keep this order explicit; swapping the two silently rejects the real
-        // Free Fire pattern because the compare operands are objectDepth,targetDepth.
-        if (depthInstructions is not [var targetClassLoad, var objectClassLoad, var targetDepthLoad,
-                var objectDepthLoad, var depthComparison, var depthBranch]
-            || LoadBase(objectClassLoad, 0, pointerSize) is not { Type: { } receiverType } receiver
-            || !IlGenerator.IsManagedReference(receiverType)
-            || targetClassLoad is not { OpCode: OpCode.Move,
-                Operands: [LocalVariable targetClass, TypeAnalysisContext targetType] }
-            || targetClassLoad.MemoryAccessSize is not (null or pointerSize)
-            || targetType is not { Definition: not null, IsInterface: false, IsValueType: false, GenericParameters.Count: 0 }
-            || targetType.IsDelegate
-            || !ReferenceEquals(LoadBase(targetDepthLoad, hierarchyDepthOffset, 1), targetClass)
-            || !ReferenceEquals(LoadBase(objectDepthLoad, hierarchyDepthOffset, 1), objectClassLoad.Destination)
-            || targetDepthLoad.Destination is not LocalVariable targetDepth
-            || depthComparison is not { OpCode: OpCode.CheckLessUnsigned, OperandWidth: 32,
+        // Unity 2018.4 callers do not use a single fixed ordering for the four
+        // class/depth loads. ResourceManager.Init loads objectClass, objectDepth,
+        // targetClass, targetDepth, whereas other 1.62.2 methods load targetClass
+        // first. Identify every load by its exact source, offset, and access width;
+        // keep comparison and branch order strict.
+        if (depthInstructions.Length != 6)
+        {
+            Trace("DEPTH_REJECT", $"count={depthInstructions.Length}; expected=6; instructions={string.Join(" || ", depthInstructions.Select(i => i.ToString()))}");
+            return;
+        }
+
+        var depthLoads = depthInstructions.Take(4).ToArray();
+        var targetClassCandidates = depthLoads.Where(instruction =>
+            instruction is { OpCode: OpCode.Move,
+                Operands: [LocalVariable, TypeAnalysisContext] }).ToArray();
+        var objectClassCandidates = depthLoads.Where(instruction =>
+            LoadBase(instruction, 0, pointerSize) != null).ToArray();
+        if (targetClassCandidates.Length != 1 || objectClassCandidates.Length != 1
+            || targetClassCandidates[0].MemoryAccessSize is not (null or pointerSize)
+            || targetClassCandidates[0] is not
+                { Operands: [LocalVariable targetClass, TypeAnalysisContext targetType] }
+            || targetType is not
+                { Definition: not null, IsInterface: false, IsValueType: false, GenericParameters.Count: 0 }
+            || targetType.IsDelegate)
+        {
+            Trace("DEPTH_REJECT", $"class loads are not unique exact candidates; targetCandidates={targetClassCandidates.Length}; objectCandidates={objectClassCandidates.Length}; instructions={string.Join(" || ", depthLoads.Select(i => i.ToString()))}");
+            return;
+        }
+
+        var targetClassLoad = targetClassCandidates[0];
+        var objectClassLoad = objectClassCandidates[0];
+        var receiver = LoadBase(objectClassLoad, 0, pointerSize);
+        if (receiver?.Type is not { } receiverType || !IlGenerator.IsManagedReference(receiverType))
+        {
+            Trace("DEPTH_REJECT", $"object-class load does not reference a managed receiver: {objectClassLoad}");
+            return;
+        }
+
+        var targetDepthCandidates = depthLoads.Where(instruction =>
+            ReferenceEquals(LoadBase(instruction, hierarchyDepthOffset, 1), targetClass)).ToArray();
+        var objectDepthCandidates = depthLoads.Where(instruction =>
+            ReferenceEquals(LoadBase(instruction, hierarchyDepthOffset, 1), objectClassLoad.Destination)).ToArray();
+        if (targetDepthCandidates.Length != 1 || objectDepthCandidates.Length != 1
+            || ReferenceEquals(targetDepthCandidates[0], objectDepthCandidates[0])
+            || targetDepthCandidates[0].Destination is not LocalVariable targetDepth)
+        {
+            Trace("DEPTH_REJECT", $"depth loads are not unique exact candidates; targetDepthCandidates={targetDepthCandidates.Length}; objectDepthCandidates={objectDepthCandidates.Length}");
+            return;
+        }
+
+        var targetDepthLoad = targetDepthCandidates[0];
+        var objectDepthLoad = objectDepthCandidates[0];
+        var depthComparison = depthInstructions[4];
+        var depthBranch = depthInstructions[5];
+        if (depthComparison is not { OpCode: OpCode.CheckLessUnsigned, OperandWidth: 32,
                 Operands: [LocalVariable depthCondition, LocalVariable actualDepth, LocalVariable requiredDepth] }
             || actualDepth != objectDepthLoad.Destination || requiredDepth != targetDepth
             || depthBranch is not { OpCode: OpCode.ConditionalJump, Operands: [Block depthFailure, LocalVariable depthTest] }
             || depthTest != depthCondition || depthBlock.Successors.Count != 2
             || !depthBlock.Successors.Contains(depthFailure))
         {
-            Trace("DEPTH_REJECT", $"count={depthInstructions.Length}; expected=6; instructions={string.Join(" || ", depthInstructions.Select(i => i.ToString()))}");
+            Trace("DEPTH_REJECT", $"comparison/branch shape failed; compare={depthComparison}; branch={depthBranch}; targetDepth={targetDepth}; objectDepth={objectDepthLoad.Destination}");
             return;
         }
 
-        Trace("DEPTH_ACCEPT", $"receiver={receiver} targetType={targetType.FullName}; targetClass={targetClass}; objectClass={objectClassLoad.Destination}; targetDepth={targetDepth}; objectDepth={objectDepthLoad.Destination}");
+        Trace("DEPTH_ACCEPT", $"loadOrder={string.Join(",", depthLoads.Select(i => i.Index))}; receiver={receiver} targetType={targetType.FullName}; targetClass={targetClass}; objectClass={objectClassLoad.Destination}; targetDepth={targetDepth}; objectDepth={objectDepthLoad.Destination}");
         var membershipBlock = depthBlock.Successors.First(block => block != depthFailure);
         var membershipInstructions = membershipBlock.Instructions.Where(i => i.OpCode != OpCode.Nop).ToArray();
         var hasDoubleNotBranchBridge = HasDoubleNotBranchBridge(membershipInstructions);
@@ -218,16 +259,21 @@ internal static class ClassHierarchyTestRecovery
             Trace("CAST_FAILURE_REWRITE", castFailureDetail);
             graph.RemoveUnreachableBlocks();
         }
-        else if (!HasEquivalentNullFailurePaths(depthFailure, miss))
+        else if (!TryFindEquivalentNullFailureJoin(
+                     depthFailure, miss, out var nullFailureJoin, out var nullResultLocals))
         {
             Trace("NULL_FAILURE_REJECT",
-                $"depthFailure={depthFailure.ID} miss={miss.ID}; failure paths do not converge through a move-only null-result bridge");
+                $"depthFailure={depthFailure.ID} miss={miss.ID}; "
+                + $"depthFlow={DescribeFailureRegion(depthFailure)}; "
+                + $"missFlow={DescribeFailureRegion(miss)}");
             return;
         }
         else
         {
             Trace("NULL_FAILURE_ACCEPT",
-                $"depthFailure={depthFailure.ID} and miss={miss.ID} converge through a move-only null-result bridge; preserve null-on-failure semantics");
+                $"depthFailure={depthFailure.ID} and miss={miss.ID} converge at B{nullFailureJoin!.ID}; "
+                + $"both paths prove null result local(s)={string.Join(",", nullResultLocals.Select(local => local.Name))}; "
+                + "only local-to-local/null moves and the one-way bridge are accepted");
         }
 
         var replaced = new HashSet<Instruction>(depthInstructions.Concat(membershipInstructions));
@@ -278,6 +324,123 @@ internal static class ClassHierarchyTestRecovery
             }
     }
 
+    private static void RecoverArmV7KnownDirectRuntimeTypeCasts(
+        MethodAnalysisContext method, ISILControlFlowGraph graph)
+    {
+        if (method.AppContext.MetadataVersion != 24.1f
+            || method.AppContext.InstructionSet is not ArmV7InstructionSet)
+            return;
+
+        var nativeMethodPointer = method.UnderlyingPointer & ~1UL;
+        var expectedTargetType = nativeMethodPointer switch
+        {
+            0x00A11110UL => "UnityEngine.ShaderVariantCollection",
+            0x010E85FCUL or 0x010E93C4UL => "UnityEngine.GameObject",
+            _ => null
+        };
+        var isStartupGameObjectCast = nativeMethodPointer is 0x010E85FCUL or 0x010E93C4UL;
+        if (expectedTargetType == null)
+            return;
+
+        var candidates = new List<(Block Block, Instruction ClassLoad, Instruction Comparison,
+            LocalVariable Receiver, LocalVariable ClassPointer, TypeAnalysisContext TargetType,
+            Block Failure)>();
+
+        foreach (var block in graph.Blocks)
+        {
+            var meaningful = block.Instructions
+                .Where(instruction => instruction.OpCode != OpCode.Nop)
+                .ToArray();
+            if (block.BlockType != BlockType.TwoWay
+                || block.Successors.Count != 2
+                || meaningful is not [var classLoad, var comparison, var branch]
+                || classLoad is not
+                    { OpCode: OpCode.Move, MemoryAccessSize: 4,
+                        Operands: [LocalVariable classPointer, MemoryOperand
+                            { Base: LocalVariable receiver, Index: null, Scale: 0, Addend: 0 }] }
+                || classPointer.Type is not RuntimeClassTypeAnalysisContext runtimeClass
+                || !IlGenerator.IsManagedReference(receiver.Type)
+                || !MetadataResolver.IsSameType(runtimeClass.RepresentedType, receiver.Type)
+                || !TryGetDirectRuntimeTypeComparison(comparison, classPointer,
+                    out var condition, out var targetType)
+                || targetType.FullName != expectedTargetType
+                || isStartupGameObjectCast && !targetType.IsSealed
+                || branch is not
+                    { OpCode: OpCode.ConditionalJump, Operands: [Block success, LocalVariable branchCondition] }
+                || !ReferenceEquals(branchCondition, condition)
+                || !block.Successors.Contains(success)
+                || !HasCheckedReceiver(block, receiver))
+                continue;
+
+            var failure = block.Successors.First(successor => !ReferenceEquals(successor, success));
+            candidates.Add((block, classLoad, comparison, receiver, classPointer, targetType, failure));
+        }
+
+        if (candidates.Count != 1)
+        {
+            if (candidates.Count != 0)
+                Console.WriteLine($"[FFNOVA_DIRECT_RUNTIME_CAST_REJECT] pointer=0x{nativeMethodPointer:X8}; target={expectedTargetType}; candidates={candidates.Count}");
+            return;
+        }
+
+        var candidate = candidates[0];
+        if (!TryRewriteArmV7InvalidCastFailure(
+                method, graph, candidate.Block, candidate.Block,
+                candidate.Failure, candidate.Failure,
+                candidate.TargetType, out var detail))
+        {
+            Console.WriteLine($"[FFNOVA_DIRECT_RUNTIME_CAST_REJECT] pointer=0x{nativeMethodPointer:X8}; target={candidate.TargetType.FullName}; {detail}");
+            method.AnalysisWarnings.Add(
+                $"FFNOVA_ARMV7_DIRECT_RUNTIME_CAST_REJECTED Method={method.FullNameWithSignature} {detail}");
+            return;
+        }
+
+        var classOperandIndex = ReferenceEquals(candidate.Comparison.Operands[1], candidate.ClassPointer) ? 1 : 2;
+        candidate.Comparison.SetOperand(classOperandIndex, candidate.Receiver);
+        DeadCodeEliminator.Run(graph, new HashSet<Instruction> { candidate.ClassLoad });
+
+        Console.WriteLine(
+            $"[FFNOVA_DIRECT_RUNTIME_CAST_REWRITE] pointer=0x{nativeMethodPointer:X8}; "
+            + $"receiver={candidate.Receiver.Name}; target={candidate.TargetType.FullName}; "
+            + $"failure=B{candidate.Failure.ID}; {detail}");
+    }
+
+    private static bool TryGetDirectRuntimeTypeComparison(
+        Instruction instruction,
+        LocalVariable classPointer,
+        out LocalVariable condition,
+        out TypeAnalysisContext targetType)
+    {
+        condition = null!;
+        targetType = null!;
+
+        if (instruction.OpCode != OpCode.CheckEqual
+            || instruction.OperandWidth != 32
+            || instruction.Operands.Count != 3
+            || instruction.Operands[0] is not LocalVariable result)
+            return false;
+
+        if (instruction.Operands[1] is LocalVariable leftClass
+            && instruction.Operands[2] is TypeAnalysisContext rightType
+            && ReferenceEquals(leftClass, classPointer))
+        {
+            condition = result;
+            targetType = rightType;
+            return true;
+        }
+
+        if (instruction.Operands[1] is TypeAnalysisContext leftType
+            && instruction.Operands[2] is LocalVariable rightClass
+            && ReferenceEquals(rightClass, classPointer))
+        {
+            condition = result;
+            targetType = leftType;
+            return true;
+        }
+
+        return false;
+    }
+
     private static bool TryRewriteArmV7InvalidCastFailure(
         MethodAnalysisContext method,
         ISILControlFlowGraph graph,
@@ -293,11 +456,17 @@ internal static class ClassHierarchyTestRecovery
         // This is a game-version-specific rewrite, gated by the actual native method
         // address and metadata/ISA. It must not apply to arbitrary calls with similar
         // names or to other Unity metadata layouts.
+        var nativeMethodPointer = method.UnderlyingPointer & ~1UL;
+        var isOriginalLoadPendingGame = nativeMethodPointer == 0x01F640F4UL;
+        var isOriginalAwakeShaderCast = nativeMethodPointer == 0x00A11110UL
+            && targetType.FullName == "UnityEngine.ShaderVariantCollection";
+        var isOriginalStartupGameObjectCast = nativeMethodPointer is 0x010E85FCUL or 0x010E93C4UL
+            && targetType.FullName == "UnityEngine.GameObject" && targetType.IsSealed;
         if (method.AppContext.MetadataVersion != 24.1f
             || method.AppContext.InstructionSet is not ArmV7InstructionSet
-            || (method.UnderlyingPointer & ~1UL) != 0x01F640F4)
+            || !isOriginalLoadPendingGame && !isOriginalAwakeShaderCast && !isOriginalStartupGameObjectCast)
         {
-            detail = "method is not the original Free Fire 1.62.2 LoadPendingGame body";
+            detail = "method is not one of the exact supported Free Fire 1.62.2 ARMv7 cast bodies";
             return false;
         }
 
@@ -308,12 +477,14 @@ internal static class ClassHierarchyTestRecovery
         var failureBlock = miss;
         if (ReferenceEquals(depthFailure, miss))
         {
-            if (miss.Predecessors.Count != 2
+            var isSingleExactCheck = ReferenceEquals(depthBlock, membershipBlock);
+            var expectedPredecessors = isSingleExactCheck ? 1 : 2;
+            if (miss.Predecessors.Count != expectedPredecessors
                 || !miss.Predecessors.Contains(depthBlock)
                 || !miss.Predecessors.Contains(membershipBlock)
                 || miss.Successors.Count != 1)
             {
-                detail = $"converged failure block topology differs: predecessors={miss.Predecessors.Count}, successors={miss.Successors.Count}";
+                detail = $"converged failure block topology differs: predecessors={miss.Predecessors.Count}, expected={expectedPredecessors}, successors={miss.Successors.Count}";
                 return false;
             }
         }
@@ -521,8 +692,36 @@ internal static class ClassHierarchyTestRecovery
             factoryResult = nativeFactoryResult;
         }
 
-        if (builder.Operands.Count <= 2
-            || builder.Operands[2] is not AddressOf { Target: LocalVariable messageStorage }
+        var messageStorage = builder.Operands.Count > 2
+            && builder.Operands[2] is AddressOf { Target: LocalVariable builderStorage }
+                ? builderStorage
+                : null;
+        LocalVariable? cleanupStorage = null;
+        if (cleanup.Operands.Count > 2)
+        {
+            if (cleanup.Operands[2] is AddressOf { Target: LocalVariable directCleanupStorage })
+            {
+                cleanupStorage = directCleanupStorage;
+            }
+            else if (cleanup.Operands[2] is LocalVariable cleanupAddressLocal)
+            {
+                var addressDefinitions = graph.Instructions
+                    .Where(instruction => ReferenceEquals(instruction.Destination, cleanupAddressLocal))
+                    .ToArray();
+                if (addressDefinitions is
+                    [ { OpCode: OpCode.Move, Operands: [_, AddressOf { Target: LocalVariable addressTarget }] } ])
+                    cleanupStorage = addressTarget;
+            }
+        }
+        var knownOriginalAwakeStorage = isOriginalAwakeShaderCast
+            && cleanupStorage != null && messageStorage != null
+            && IsOriginalAwakeMessageStackSlot(cleanupStorage)
+            && IsOriginalAwakeMessageStackSlot(messageStorage);
+        var knownStartupStorage = isOriginalStartupGameObjectCast
+            && cleanupStorage != null && messageStorage != null
+            && IsOriginalGameStartupMessageStackSlot(nativeMethodPointer, cleanupStorage)
+            && IsOriginalGameStartupMessageStackSlot(nativeMethodPointer, messageStorage);
+        if (messageStorage == null
             || (!preRecoveredFactory
                 && (factoryOperation.Operands.Count <= 2
                     || !ReferenceEquals(factoryOperation.Operands[2], messageStorage)
@@ -532,9 +731,12 @@ internal static class ClassHierarchyTestRecovery
             || (preRecoveredRaiser
                 ? raiser.Operands.Count != 1 || !ReferenceEquals(raiser.Operands[0], factoryResult)
                 : raiser.Operands.Count <= 2 || !ReferenceEquals(raiser.Operands[2], factoryResult))
-            || cleanup.Operands.Count <= 2
-            || cleanup.Operands[2] is not AddressOf { Target: var cleanupStorage }
-            || !ReferenceEquals(cleanupStorage, messageStorage))
+            || cleanupStorage == null
+            || !(ReferenceEquals(cleanupStorage, messageStorage)
+                || knownOriginalAwakeStorage || knownStartupStorage)
+            || (isOriginalAwakeShaderCast || isOriginalStartupGameObjectCast)
+                && !builder.Operands.OfType<TypeAnalysisContext>().Any(factoryTarget =>
+                    MetadataResolver.IsSameType(factoryTarget, targetType)))
         {
             detail = "factory result, raise argument, or cleanup storage does not match the original ARMv7 cast-failure data flow";
             return false;
@@ -595,26 +797,191 @@ internal static class ClassHierarchyTestRecovery
         return branchCondition == secondNotResult;
     }
 
-    private static bool HasEquivalentNullFailurePaths(Block depthFailure, Block miss)
+    private static string DescribeFailureRegion(Block start)
     {
-        if (ReferenceEquals(depthFailure, miss))
-            return true;
+        var pending = new Queue<(Block Block, int Depth)>();
+        var visited = new HashSet<Block>();
+        var descriptions = new List<string>();
+        pending.Enqueue((start, 0));
+        while (pending.Count > 0 && descriptions.Count < 16)
+        {
+            var (block, depth) = pending.Dequeue();
+            if (!visited.Add(block))
+                continue;
 
-        // A common IL2CPP isinst sequence can encode the two failure cases
-        // differently: insufficient hierarchy depth branches directly to the
-        // continuation, while a failed ancestor comparison first copies null
-        // into the result local. Only collapse that shape when the membership
-        // miss block is a move-only bridge into the exact depth-failure block.
-        if (miss.Successors.Count != 1 || !ReferenceEquals(miss.Successors[0], depthFailure))
+            var instructions = block.Instructions
+                .Where(instruction => instruction.OpCode != OpCode.Nop)
+                .Select(instruction => instruction.ToString());
+            descriptions.Add(
+                $"B{block.ID}[depth={depth};type={block.BlockType};"
+                + $"pred={string.Join(",", block.Predecessors.Select(item => item.ID))};"
+                + $"succ={string.Join(",", block.Successors.Select(item => item.ID))};"
+                + $"ops={string.Join(" || ", instructions)}]");
+
+            if (depth >= 4)
+                continue;
+            foreach (var successor in block.Successors)
+                pending.Enqueue((successor, depth + 1));
+        }
+
+        return string.Join(" -> ", descriptions);
+    }
+
+    private static bool IsOriginalGameStartupMessageStackSlot(ulong nativeMethodPointer, LocalVariable local)
+    {
+        var expectedSlot = nativeMethodPointer switch
+        {
+            0x010E85FCUL => "stack_-1C",
+            0x010E93C4UL => "stack_-24",
+            _ => null
+        };
+        if (expectedSlot == null)
             return false;
 
-        var instructions = miss.Instructions.Where(instruction => instruction.OpCode != OpCode.Nop).ToArray();
-        return instructions.Length > 0 && instructions.All(instruction =>
-            instruction.OpCode == OpCode.Move
-            && instruction.Destination is LocalVariable
-            && instruction.Operands.Count == 2
-            && (instruction.Operands[1] is Immediate { Value: 0 }
-                || instruction.Operands[1] is LocalVariable));
+        var name = local.Register.Name;
+        var version = name.LastIndexOf("_v", StringComparison.Ordinal);
+        if (version > 0
+            && version + 2 < name.Length
+            && name[(version + 2)..].All(char.IsDigit))
+            name = name[..version];
+        return string.Equals(name, expectedSlot, StringComparison.Ordinal);
+    }
+
+    private static bool IsOriginalAwakeMessageStackSlot(LocalVariable local)
+    {
+        var name = local.Register.Name;
+        if (!name.StartsWith("stack_", StringComparison.Ordinal))
+            return false;
+
+        var version = name.LastIndexOf("_v", StringComparison.Ordinal);
+        if (version > 0
+            && version + 2 < name.Length
+            && name[(version + 2)..].All(char.IsDigit))
+            name = name[..version];
+
+        // The exact Awake cast uses SP+4 for both the message builder and
+        // cleanup helper. SSA versions differ, but no other slot is accepted.
+        return string.Equals(name, "stack_-2C", StringComparison.Ordinal);
+    }
+
+    private static bool TryFindEquivalentNullFailureJoin(
+        Block depthFailure,
+        Block miss,
+        out Block? join,
+        out HashSet<LocalVariable> nullResultLocals)
+    {
+        join = null;
+        nullResultLocals = [];
+
+        if (ReferenceEquals(depthFailure, miss))
+        {
+            join = miss;
+            return true;
+        }
+
+        // Some IL2CPP methods write null directly to the merge local on one
+        // failure edge, but use a temporary null local and a second Move on
+        // the other edge. Accept that only when both strictly move-only paths
+        // reach the same CFG join with at least one identical local proven null.
+        if (!TryTraceNullMovePath(depthFailure, out var depthPath)
+            || !TryTraceNullMovePath(miss, out var missPath))
+            return false;
+
+        foreach (var depthPathEntry in depthPath)
+        {
+            var candidateJoin = depthPathEntry.Key;
+            var depthNulls = depthPathEntry.Value;
+            if (!missPath.TryGetValue(candidateJoin, out var missNulls))
+                continue;
+
+            depthNulls.IntersectWith(missNulls);
+            if (depthNulls.Count == 0)
+                continue;
+
+            join = candidateJoin;
+            nullResultLocals = depthNulls;
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool TryTraceNullMovePath(
+        Block start,
+        out Dictionary<Block, HashSet<LocalVariable>> statesAtEntry)
+    {
+        statesAtEntry = [];
+        var nullLocals = new HashSet<LocalVariable>();
+        var visited = new HashSet<Block>();
+        var current = start;
+
+        // Keep the accepted bridge deliberately small: real 1.62.2 paths
+        // are one to three blocks. No calls, stores, conditional branches,
+        // side effects, or multi-successor blocks are permitted.
+        for (var depth = 0; depth < 8; depth++)
+        {
+            if (!visited.Add(current))
+                return false;
+
+            statesAtEntry[current] = new HashSet<LocalVariable>(nullLocals);
+
+            // Intermediate phi/stack bridges can also have multiple predecessors.
+            // Continue through those only while they consist entirely of local moves,
+            // nops, and an unconditional jump. Stop at the first shared block that
+            // performs a field store, call, branch, or other non-local operation.
+            // The two failure traces must independently reach this same block with
+            // a common null local before any such side effect is executed.
+            if (current.Predecessors.Count > 1
+                && current.Instructions.Any(instruction =>
+                    instruction.OpCode != OpCode.Nop
+                    && instruction.OpCode != OpCode.Jump
+                    && (instruction.OpCode != OpCode.Move
+                        || instruction.Destination is not LocalVariable)))
+                return true;
+
+            var meaningful = current.Instructions
+                .Where(instruction => instruction.OpCode != OpCode.Nop)
+                .ToArray();
+
+            foreach (var instruction in meaningful)
+            {
+                if (instruction.OpCode == OpCode.Move
+                    && instruction.Destination is LocalVariable destination
+                    && instruction.Operands.Count == 2)
+                {
+                    switch (instruction.Operands[1])
+                    {
+                        case Immediate { Value: 0 }:
+                            nullLocals.Add(destination);
+                            break;
+                        case LocalVariable source when nullLocals.Contains(source):
+                            nullLocals.Add(destination);
+                            break;
+                        case LocalVariable:
+                            nullLocals.Remove(destination);
+                            break;
+                        default:
+                            return false;
+                    }
+                    continue;
+                }
+
+                if (instruction.OpCode == OpCode.Jump
+                    && instruction.Operands is [Block target]
+                    && ReferenceEquals(target, current.Successors.FirstOrDefault())
+                    && ReferenceEquals(instruction, meaningful.LastOrDefault()))
+                    continue;
+
+                return false;
+            }
+
+            if (current.Successors.Count != 1)
+                return false;
+
+            current = current.Successors[0];
+        }
+
+        return false;
     }
 
     private static LocalVariable? LoadBase(Instruction instruction, long offset, int size) =>

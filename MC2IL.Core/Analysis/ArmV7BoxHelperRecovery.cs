@@ -230,18 +230,101 @@ internal static class ArmV7BoxHelperRecovery
         }
     }
 
-    private static TypeAnalysisContext? ResolveBoxedType(MethodAnalysisContext method, IOperand typeOperand)
+    internal static TypeAnalysisContext? UnwrapRuntimeClassType(TypeAnalysisContext? type)
     {
-        return typeOperand switch
+        var visited = new HashSet<RuntimeClassTypeAnalysisContext>();
+        while (type is RuntimeClassTypeAnalysisContext runtimeClass)
         {
-            RuntimeClassTypeAnalysisContext runtimeClass => runtimeClass.RepresentedType,
-            LocalVariable { Type: RuntimeClassTypeAnalysisContext runtimeClass } => runtimeClass.RepresentedType,
-            TypeAnalysisContext type when type is not RuntimeClassTypeAnalysisContext => type,
-            LocalVariable { Type: { } type } => type is RuntimeClassTypeAnalysisContext runtimeClass
-                ? runtimeClass.RepresentedType
-                : type,
-            _ => null
-        };
+            // An object-header class pointer is only a dispatch upper bound. It is
+            // not a typeof/Il2CppClass token and must not become an isinst/cctor target.
+            if (runtimeClass.IsVirtualDispatchOnly || !visited.Add(runtimeClass))
+                return null;
+
+            type = runtimeClass.RepresentedType;
+        }
+
+        return type;
+    }
+
+    internal static TypeAnalysisContext? ResolveBoxedType(MethodAnalysisContext method, IOperand typeOperand)
+        => ResolveBoxedType(
+            method, typeOperand, new HashSet<LocalVariable>(), 0);
+
+    private static TypeAnalysisContext? ResolveBoxedType(
+        MethodAnalysisContext method,
+        IOperand typeOperand,
+        HashSet<LocalVariable> visiting,
+        int depth)
+    {
+        if (depth >= 16)
+            return null;
+
+        switch (typeOperand)
+        {
+            case RuntimeClassTypeAnalysisContext runtimeClass:
+                return UnwrapRuntimeClassType(runtimeClass);
+
+            case TypeAnalysisContext type when type is not RuntimeClassTypeAnalysisContext:
+                return UnwrapRuntimeClassType(type);
+
+            case LocalVariable local:
+            {
+                if (local.Type is RuntimeClassTypeAnalysisContext localRuntimeClass)
+                    return UnwrapRuntimeClassType(localRuntimeClass);
+                if (local.Type is { } knownType)
+                    return UnwrapRuntimeClassType(knownType);
+
+                // The native typeof lowering creates an explicit Move from the
+                // RuntimeClassTypeAnalysisContext into a temporary. Resolve that
+                // exact definition even when the local's type has not converged
+                // yet. Loop/SSA Phi aliases are accepted only when every input
+                // resolves to the same represented managed type.
+                if (!visiting.Add(local))
+                    return null;
+
+                try
+                {
+                    var definitions = method.ControlFlowGraph!.Instructions
+                        .Where(instruction => ReferenceEquals(instruction.Destination, local))
+                        .ToArray();
+                    if (definitions.Length == 0)
+                        return null;
+
+                    TypeAnalysisContext? resolved = null;
+                    foreach (var definition in definitions)
+                    {
+                        if (definition.OpCode is not (OpCode.Move or OpCode.Phi)
+                            || definition.Operands.Count < 2
+                            || !ReferenceEquals(definition.Operands[0], local))
+                            return null;
+
+                        for (var i = 1; i < definition.Operands.Count; i++)
+                        {
+                            var candidate = ResolveBoxedType(
+                                method, definition.Operands[i], visiting, depth + 1);
+                            if (candidate == null)
+                                return null;
+
+                            if (resolved != null
+                                && (!string.Equals(resolved.FullName, candidate.FullName, StringComparison.Ordinal)
+                                    || resolved.IsValueType != candidate.IsValueType))
+                                return null;
+
+                            resolved ??= candidate;
+                        }
+                    }
+
+                    return resolved;
+                }
+                finally
+                {
+                    visiting.Remove(local);
+                }
+            }
+
+            default:
+                return null;
+        }
     }
 
     private static LocalVariable? ResolveAddressedStorageLocal(MethodAnalysisContext method, LocalVariable addressLocal)

@@ -38,9 +38,63 @@ public static class IlGenerator
             [appContext.SystemTypes.SystemStringType]);
     }
 
+    // A TypeInfo operand is an Il2CppClass* analysis wrapper, not the managed
+    // target type accepted by CIL isinst. Preserve the wrapper for native metadata
+    // operations, but unwrap it at this operation boundary where the CLR requires
+    // a real managed TypeDefOrRef and an object-reference result local.
+    private static void NormalizeRuntimeClassIsInstanceTargets(
+        MethodAnalysisContext context, ISILControlFlowGraph graph)
+    {
+        foreach (var instruction in graph.Instructions)
+        {
+            if (instruction is not
+                {
+                    OpCode: OpCode.IsInstance,
+                    Operands: [LocalVariable destination, _, RuntimeClassTypeAnalysisContext runtimeClass]
+                })
+                continue;
+
+            var representedType = ArmV7BoxHelperRecovery.UnwrapRuntimeClassType(runtimeClass);
+            if (representedType == null || !MetadataResolver.IsDefinitelyReferenceType(representedType))
+                continue;
+
+            // The result of isinst is either an instance of the represented managed
+            // type or null. Only retag a destination whose previous type is unknown,
+            // the exact same runtime-class wrapper, or a safe object supertype.
+            if (destination.Type is RuntimeClassTypeAnalysisContext destinationRuntimeClass
+                && (destinationRuntimeClass.IsVirtualDispatchOnly
+                    || !MetadataResolver.IsSameType(destinationRuntimeClass.RepresentedType, representedType)))
+                continue;
+
+            if (destination.Type is { } destinationType
+                && destinationType is not RuntimeClassTypeAnalysisContext
+                && !MetadataResolver.IsSameType(destinationType, representedType)
+                && destinationType.FullName != "System.Object")
+                continue;
+
+            // IsInstance destinations are SSA results. If multiple instructions define
+            // this local, changing its local signature could reinterpret unrelated data.
+            if (graph.Instructions.Count(candidate => ReferenceEquals(candidate.Destination, destination)) != 1)
+                continue;
+
+            instruction.SetOperand(2, representedType);
+            destination.Type = representedType;
+
+            if (context.ShouldTraceFfnovaSemantic)
+                Console.WriteLine(
+                    $"[RUNTIME_CLASS_ISINSTANCE_UNWRAPPED] method={context.FullNameWithSignature}; "
+                    + $"destination={destination.Name}; target={representedType.FullName}");
+        }
+    }
+
     public static void GenerateIl(MethodAnalysisContext context, MethodDefinition definition)
     {
         var graph = context.ControlFlowGraph!;
+        // CFG transforms may leave detached blocks behind after a proven branch/slow-path
+        // excision. Never emit instructions from those blocks: a dead native null read can
+        // still make otherwise valid CIL fail verification even though no entry path reaches it.
+        graph.RemoveUnreachableBlocks();
+
         // Diagnostic-only switch used to separate ISIL-to-CIL generation defects from
         // defects introduced by optional post-generation expression/branch optimizers.
         var disableCilOptimizations = string.Equals(
@@ -113,6 +167,20 @@ public static class IlGenerator
             if (local.Type == null && InferUnknownMemoryLoadType(local, context) is { } inferredType)
                 local.Type = inferredType;
 
+        // Recover scalar integer results of native Add/Subtract operations when
+        // every definition preserves the same known integral operand type. This
+        // prevents stack-category mismatches for 32-bit counters loaded from
+        // iterator fields, while explicitly excluding IntPtr/UIntPtr arithmetic.
+        foreach (var local in context.Locals)
+            if ((local.Type == null || local.Type.FullName == "System.Object")
+                && InferUnknownIntegerArithmeticType(local, context) is { } arithmeticType)
+                local.Type = arithmeticType;
+
+        // Fold only the exact 32-bit IL2CPP SZ-array data-vector pattern after
+        // its index has been proven to be Int32. This removes the native +0x10
+        // array-data pointer and emits a managed ldelem for reference elements.
+        FoldArmV7ReferenceArrayDataPointerLoads(context, graph);
+
         // ARMv7 IL2CPP frequently scales a type-hierarchy depth by four before
         // adding it to an unknown native hierarchy pointer. Keep that scaled
         // offset an I4 local instead of falling back to System.Object. Require
@@ -121,35 +189,55 @@ public static class IlGenerator
             if (local.Type == null && InferUnknownArmV7ScaledPointerOffsetType(local, context) is { } offsetType)
                 local.Type = offsetType;
 
+        // Stack-slot SSA repair can produce a small cycle of Move aliases around
+        // iterator field addresses. Resolve address candidates to a fixpoint so a
+        // derived address (for example, this+52 then +4) can use a base inferred
+        // later in the local list.
+        bool inferredNativeAddress;
+        do
+        {
+            inferredNativeAddress = false;
+            foreach (var local in context.Locals)
+            {
+                if (local.Type != null && local.Type.FullName != "System.Object")
+                    continue;
+                if (!IsUnknownNativeAddress(local, context))
+                    continue;
+
+                local.Type = context.AppContext.SystemTypes.SystemIntPtrType;
+                inferredNativeAddress = true;
+            }
+        } while (inferredNativeAddress);
+
         var traceUnknownNativeAddress = string.Equals(
             Environment.GetEnvironmentVariable("MC2IL_TRACE_UNKNOWN_NATIVE_ADDRESS"),
             "1",
             StringComparison.Ordinal)
             && context.Name == "MoveNext"
-            && context.DeclaringType?.FullName?.Contains("LoadPreloadResource") == true;
-        foreach (var local in context.Locals)
+            && (context.DeclaringType?.FullName?.Contains("LoadPreloadResource") == true
+                || context.DeclaringType?.FullName?.Contains("LoadGameProcess") == true);
+        if (traceUnknownNativeAddress)
         {
-            var unknownNativeAddress = IsUnknownNativeAddress(local, context);
-            if (traceUnknownNativeAddress)
+            foreach (var local in context.Locals)
             {
                 var localDefinitions = graph.Instructions
                     .Where(instruction => ReferenceEquals(instruction.Destination, local))
                     .ToArray();
+                var aliasGroup = GetNativeAddressMoveAliasGroup(local, graph.Instructions);
                 var hasMemoryUse = graph.Instructions.Any(instruction =>
                     instruction.Operands.Any(operand => operand is MemoryOperand memory
-                        && ReferenceEquals(memory.Base, local)));
+                        && memory.Base is LocalVariable baseLocal
+                        && aliasGroup.Contains(baseLocal)));
                 if (localDefinitions.Any(instruction =>
-                        instruction.OpCode is OpCode.Add or OpCode.Subtract) || hasMemoryUse)
+                        instruction.OpCode is OpCode.Add or OpCode.Subtract or OpCode.Move) || hasMemoryUse)
                 {
                     Console.WriteLine(
-                        $"[FFNOVA_UNKNOWN_NATIVE_ADDRESS_DIAG] local={local.Name}; register={local.Register.Name}; type={local.Type?.FullName ?? "<null>"}; isThis={local.IsThis}; inferred={unknownNativeAddress}; memoryUse={hasMemoryUse}; definitions={string.Join(" || ", localDefinitions.Select(instruction => instruction.ToString()))}");
+                        $"[FFNOVA_UNKNOWN_NATIVE_ADDRESS_DIAG] local={local.Name}; register={local.Register.Name}; type={local.Type?.FullName ?? "<null>"}; isThis={local.IsThis}; inferred={local.Type?.FullName is "System.IntPtr"}; memoryUse={hasMemoryUse}; aliasGroup={string.Join(",", aliasGroup.Select(alias => alias.Name))}; definitions={string.Join(" || ", localDefinitions.Select(instruction => instruction.ToString()))}");
                 }
             }
-
-            if ((local.Type == null || local.Type.FullName == "System.Object")
-                && unknownNativeAddress)
-                local.Type = context.AppContext.SystemTypes.SystemIntPtrType;
         }
+
+        NormalizeRuntimeClassIsInstanceTargets(context, graph);
 
         // Map ISIL locals to IL
         Dictionary<LocalVariable, CilLocalVariable> locals = [];
@@ -231,6 +319,8 @@ public static class IlGenerator
                 pendingBlockBranchFixups.Add((bridge, fallthrough));
             }
         }
+
+        RemoveUnusedArmV7CctorFinishedHalfwordReads(context, graph, instructionMap);
 
         if (!disableCilOptimizations)
         {
@@ -1424,12 +1514,58 @@ public static class IlGenerator
         return true;
     }
 
-    internal static bool IsManagedReference(TypeAnalysisContext type) =>
-        !type.IsValueType && type is not (GenericParameterTypeAnalysisContext or ByRefTypeAnalysisContext
-            or PointerTypeAnalysisContext or RuntimeClassTypeAnalysisContext
+    internal static bool IsManagedReference(TypeAnalysisContext type)
+    {
+        if (type is GenericParameterTypeAnalysisContext genericParameter)
+            return IsReferenceConstrainedGenericParameter(genericParameter, []);
+
+        return !type.IsValueType && type is not (
+            ByRefTypeAnalysisContext or PointerTypeAnalysisContext or RuntimeClassTypeAnalysisContext
             or RuntimeMethodInfoAnalysisContext or RuntimeFieldInfoAnalysisContext
             or RgctxTableTypeAnalysisContext or MethodRgctxTableTypeAnalysisContext
             or StaticFieldStorageTypeAnalysisContext);
+    }
+
+    private static bool IsReferenceConstrainedGenericParameter(
+        GenericParameterTypeAnalysisContext parameter,
+        HashSet<GenericParameterTypeAnalysisContext> visiting)
+    {
+        if (!visiting.Add(parameter))
+            return false;
+
+        try
+        {
+            if (parameter.Attributes.HasFlag(GenericParameterAttributes.ReferenceTypeConstraint))
+                return true;
+
+            if (parameter.Attributes.HasFlag(GenericParameterAttributes.NotNullableValueTypeConstraint))
+                return false;
+
+            // Interface-only constraints do not prove a reference type: structs can
+            // implement interfaces. Follow one unambiguous class constraint, including
+            // a generic parameter constrained by another generic parameter.
+            var classConstraints = parameter.ConstraintTypes
+                .Where(constraint => !constraint.IsInterface
+                    && !constraint.IsValueType
+                    && constraint.FullName is not ("System.ValueType" or "System.Enum"))
+                .ToArray();
+
+            if (classConstraints.Length != 1)
+                return false;
+
+            return classConstraints[0] switch
+            {
+                GenericParameterTypeAnalysisContext nested =>
+                    IsReferenceConstrainedGenericParameter(nested, visiting),
+                { IsInterface: false, IsValueType: false } => true,
+                _ => false
+            };
+        }
+        finally
+        {
+            visiting.Remove(parameter);
+        }
+    }
 
     private static bool HasOnlyPureLoadsBefore(List<CilInstruction> instructions, int index)
     {
@@ -1570,6 +1706,46 @@ public static class IlGenerator
         }
 
         return true;
+    }
+
+    private static void RemoveUnusedArmV7CctorFinishedHalfwordReads(
+        MethodAnalysisContext context,
+        ISILControlFlowGraph graph,
+        Dictionary<Instruction, List<CilInstruction>> instructionMap)
+    {
+        // Unity 2018.4 / metadata 24.1 ARMv7 reads the has_cctor flag as a
+        // halfword beginning at Il2CppClass+0xBE (mask 0x0200). A native
+        // load whose result has no ISIL consumers is a dead metadata read,
+        // not a required class-init operation: Class::Init is represented
+        // by its separately verified helper call and guard recovery.
+        if (context.AppContext.InstructionSet is not ArmV7InstructionSet
+            || context.AppContext.MetadataVersion != 24.1f
+            || !context.AppContext.Binary.is32Bit)
+            return;
+
+        foreach (var instruction in graph.Instructions)
+        {
+            if (instruction is not
+                {
+                    OpCode: OpCode.Move,
+                    MemoryAccessSize: 2,
+                    Operands:
+                    [
+                        LocalVariable destination,
+                        MemoryOperand
+                        {
+                            Base: LocalVariable { Type: RuntimeClassTypeAnalysisContext },
+                            Index: null,
+                            Scale: 0,
+                            Addend: 0xBE
+                        }
+                    ]
+                }
+                || CountLocalUses(graph, destination) != 0)
+                continue;
+
+            SuppressGeneratedInstructions(instruction, instructionMap);
+        }
     }
 
     private static void SuppressGeneratedInstructions(Instruction instruction,
@@ -1757,19 +1933,37 @@ public static class IlGenerator
 
     private static IEnumerable<Block> GetCilBlockOrder(ISILControlFlowGraph graph, bool isIteratorMoveNext)
     {
+        // CFG rewriting can leave detached blocks in the block list after a guard
+        // or slow path is excised. They are not executable from the method entry,
+        // and emitting them can reintroduce invalid native-pointer instructions
+        // into an otherwise clean CIL body (the branch/return path itself is sound).
+        var reachable = new HashSet<Block> { graph.EntryBlock };
+        var pending = new Queue<Block>();
+        pending.Enqueue(graph.EntryBlock);
+        while (pending.Count != 0)
+        {
+            var current = pending.Dequeue();
+            foreach (var successor in current.Successors)
+                if (reachable.Add(successor))
+                    pending.Enqueue(successor);
+        }
+
         // Analysis can move the entry's first real block to the end when it splits
-        // edges. Start there, while preserving the relative layout of other blocks.
+        // edges. Start there, while preserving the relative layout of other reachable blocks.
         var first = graph.EntryBlock;
         var visited = new HashSet<Block>();
-        while (first.Instructions.Count == 0 && first.Successors is [var successor] && visited.Add(first))
+        while (first.Instructions.Count == 0 && first.Successors is [var successor]
+            && reachable.Contains(successor) && visited.Add(first))
             first = successor;
 
-        if (first != graph.EntryBlock && first != graph.ExitBlock && graph.Blocks.Contains(first))
+        if (first != graph.EntryBlock && first != graph.ExitBlock && reachable.Contains(first)
+            && graph.Blocks.Contains(first))
         {
             yield return first;
             // Metadata initialization can leave a trampoline at the entry of MoveNext.
             // Keep the state dispatch at the front where C# decompilers look for it.
             while (isIteratorMoveNext && first.Successors is [var next] && next != graph.ExitBlock
+                && reachable.Contains(next)
                 && first.Instructions.All(instruction => instruction.OpCode is OpCode.Nop or OpCode.Jump)
                 && visited.Add(first) && !visited.Contains(next))
             {
@@ -1779,7 +1973,8 @@ public static class IlGenerator
         }
 
         foreach (var block in graph.Blocks)
-            if (block != first && (!isIteratorMoveNext || !visited.Contains(block)))
+            if (reachable.Contains(block) && block != first
+                && (!isIteratorMoveNext || !visited.Contains(block)))
                 yield return block;
     }
 
@@ -2128,18 +2323,37 @@ public static class IlGenerator
                     break;
                 }
 
-                // Recreate the native ARMv7 argument lanes from the typed formal
-                // parameter in the generated CIL signature. The method's managed
-                // signature already carries the original struct/Int64/UInt64 value;
-                // the low-level body still reads individual rN/stack_N locals.
-                LoadLocalAddress(source, method, locals);
-                if (byteOffset.Value != 0)
+                // A scalar Int64/UInt64 formal is already a typed 64-bit CIL
+                // value. Extracting its ARMv7 low/high lane with shifts avoids
+                // manufacturing a native pointer to a managed local. Preserve the
+                // address-based fallback for structs and other aggregate formals,
+                // whose ABI lanes still need their original byte layout.
+                if (source.Type?.FullName is "System.Int64" or "System.UInt64"
+                    && byteOffset.Value is 0 or 4)
                 {
-                    instructions.Add(CilOpCodes.Conv_I);
-                    instructions.Add(CilOpCodes.Ldc_I4, unchecked((int)byteOffset.Value));
-                    instructions.Add(CilOpCodes.Add);
+                    LoadOperand(source, method, locals, writeLine, source.Type);
+                    if (byteOffset.Value == 4)
+                    {
+                        instructions.Add(CilOpCodes.Ldc_I4, 32);
+                        instructions.Add(CilOpCodes.Shr_Un);
+                    }
+                    instructions.Add(CilOpCodes.Conv_I4);
                 }
-                instructions.Add(CilOpCodes.Ldind_I4);
+                else
+                {
+                    // Recreate the native ARMv7 argument lanes from the typed formal
+                    // parameter in the generated CIL signature. The method's managed
+                    // signature carries the original aggregate value; read its
+                    // individual rN/stack_N word without changing aggregate layout.
+                    LoadLocalAddress(source, method, locals);
+                    if (byteOffset.Value != 0)
+                    {
+                        instructions.Add(CilOpCodes.Conv_I);
+                        instructions.Add(CilOpCodes.Ldc_I4, unchecked((int)byteOffset.Value));
+                        instructions.Add(CilOpCodes.Add);
+                    }
+                    instructions.Add(CilOpCodes.Ldind_I4);
+                }
                 StoreToOperand(destination, method, locals, writeLine);
                 break;
             }
@@ -2386,6 +2600,24 @@ public static class IlGenerator
 
             case OpCode.Call:
             case OpCode.CallVoid:
+                if (instruction.Operands is
+                    [RuntimeHelpersRunClassConstructorReference, TypeAnalysisContext representedClassType])
+                {
+                    var coreLibrary = module.CorLibTypeFactory;
+                    var runtimeTypeHandle = coreLibrary.CorLibScope
+                        .CreateTypeReference("System", "RuntimeTypeHandle").ToTypeSignature(isValueType: true);
+                    var runtimeHelpers = coreLibrary.CorLibScope
+                        .CreateTypeReference("System.Runtime.CompilerServices", "RuntimeHelpers");
+                    var runClassConstructor = runtimeHelpers.CreateMemberReference(
+                        "RunClassConstructor",
+                        MethodSignature.CreateStatic(coreLibrary.Void, [runtimeTypeHandle]));
+
+                    instructions.Add(CilOpCodes.Ldtoken,
+                        representedClassType.ToTypeSignature().ToTypeDefOrRef());
+                    instructions.Add(CilOpCodes.Call, runClassConstructor);
+                    break;
+                }
+
                 if (instruction.Operands[0] is not MethodAnalysisContext targetMethod)
                 {
                     var unresolvedTarget = instruction.Operands[0] is Immediate targetAddress
@@ -3164,7 +3396,8 @@ public static class IlGenerator
         if (OperandType(destination) is { IsValueType: true, IsEnumType: false } valueType
             && valueType.Type is LibMC2IL.BinaryStructures.Il2CppTypeEnum.IL2CPP_TYPE_VALUETYPE
                 or LibMC2IL.BinaryStructures.Il2CppTypeEnum.IL2CPP_TYPE_GENERICINST
-            && MetadataResolver.IsSameType(valueType, OperandType(move.Operands[1])))
+            && (MetadataResolver.IsSameType(valueType, OperandType(move.Operands[1]))
+                || IsAddressOfSameArrayValueType(move.Operands[1], valueType)))
             return;
 
         // CIL uses the same stack width for both signed and unsigned 32-bit values.
@@ -3373,10 +3606,19 @@ public static class IlGenerator
                 }
                 break;
             case AddressOf { Target: ArrayAccess elementAddress }:
+                var elementType = ((SzArrayTypeAnalysisContext)elementAddress.Array.Type!).ElementType;
                 LoadLocal(elementAddress.Array, method, locals);
                 LoadOperand(elementAddress.Index, method, locals, writeLine);
-                instructions.Add(CilOpCodes.Ldelema,
-                    ((SzArrayTypeAnalysisContext)elementAddress.Array.Type!).ElementType.ToTypeSignature().ToTypeDefOrRef());
+                instructions.Add(CilOpCodes.Ldelema, elementType.ToTypeSignature().ToTypeDefOrRef());
+                if (expectedType is { IsValueType: true } and not ByRefTypeAnalysisContext
+                    && MetadataResolver.IsSameType(elementType, expectedType))
+                {
+                    // Native ARMv7 can use the address of an array element as a
+                    // temporary while still passing the value-type element by value.
+                    // Materialize that value with ldobj; only an expected ByRef<T>
+                    // argument should retain the managed pointer from ldelema.
+                    instructions.Add(CilOpCodes.Ldobj, elementType.ToTypeSignature().ToTypeDefOrRef());
+                }
                 break;
             case AddressOf { Target: FieldReference fieldAddress }:
                 if (fieldAddress.Parent == null && fieldAddress.Field.IsStatic)
@@ -3457,6 +3699,15 @@ public static class IlGenerator
                 instructions.Add(CilOpCodes.Ldc_I4_0);
                 instructions.Add(CilOpCodes.Conv_I);
                 break;
+            case RuntimeClassTypeAnalysisContext runtimeClass
+                when !runtimeClass.IsVirtualDispatchOnly && expectedType?.FullName == "System.RuntimeTypeHandle":
+                // A RuntimeClassTypeAnalysisContext is an Il2CppClass* carrying the
+                // managed type it describes. When the native code passes that value to
+                // Type.GetTypeFromHandle, emit the equivalent managed generic/type token
+                // (ldtoken T) instead of the zero native-pointer placeholder.
+                instructions.Add(CilOpCodes.Ldtoken,
+                    runtimeClass.RepresentedType.ToTypeSignature().ToTypeDefOrRef());
+                break;
             case RuntimeClassTypeAnalysisContext or RgctxTableTypeAnalysisContext
                 or MethodRgctxTableTypeAnalysisContext or StaticFieldStorageTypeAnalysisContext:
                 instructions.Add(CilOpCodes.Ldc_I4_0);
@@ -3499,9 +3750,9 @@ public static class IlGenerator
         IOperand typeOperand;
         LocalVariable objLocal;
 
-        if (left is TypeAnalysisContext && IsKlassPointerLoad(right, out var rightLocal))
+        if (left is TypeAnalysisContext && TryGetExactTypeComparisonObject(right, out var rightLocal))
             (typeOperand, objLocal) = (left, rightLocal);
-        else if (right is TypeAnalysisContext && IsKlassPointerLoad(left, out var leftLocal))
+        else if (right is TypeAnalysisContext && TryGetExactTypeComparisonObject(left, out var leftLocal))
             (typeOperand, objLocal) = (right, leftLocal);
         else
             return false;
@@ -3580,6 +3831,25 @@ public static class IlGenerator
                 return true;
         }
 
+        return false;
+    }
+
+    private static bool TryGetExactTypeComparisonObject(IOperand operand, out LocalVariable local)
+    {
+        if (IsKlassPointerLoad(operand, out local))
+            return true;
+
+        // A verified ARMv7 cast recovery may replace an Il2CppClass* comparison
+        // with its already null-checked managed receiver. The equivalent managed
+        // operation is receiver.GetType() == typeof(T).
+        if (operand is LocalVariable referenceLocal
+            && ReferenceComparisonType(referenceLocal) is not null)
+        {
+            local = referenceLocal;
+            return true;
+        }
+
+        local = null!;
         return false;
     }
 
@@ -3662,6 +3932,322 @@ public static class IlGenerator
         instructions.Add(CilOpCodes.Initobj, type.ToTypeSignature().ToTypeDefOrRef());
         instructions.Add(CilOpCodes.Ldloc, value);
     }
+
+    private static void FoldArmV7ReferenceArrayDataPointerLoads(
+        MethodAnalysisContext context, ISILControlFlowGraph graph)
+    {
+        if (context.AppContext.InstructionSet is not ArmV7InstructionSet
+            || context.AppContext.MetadataVersion != 24.1f
+            || !context.AppContext.Binary.is32Bit)
+            return;
+
+        foreach (var load in graph.Instructions.ToArray())
+        {
+            if (load is not
+                {
+                    OpCode: OpCode.Move,
+                    OperandWidth: 32,
+                    MemoryAccessSize: 4,
+                    Operands:
+                    [
+                        LocalVariable destination,
+                        MemoryOperand
+                        {
+                            Base: LocalVariable dataAddress,
+                            Index: LocalVariable index,
+                            Scale: 4,
+                            Addend: 0
+                        }
+                    ]
+                }
+                || index.Type?.FullName != "System.Int32"
+                || CountLocalUses(graph, dataAddress) != 1)
+                continue;
+
+            var addressDefinitions = graph.Instructions
+                .Where(instruction => ReferenceEquals(instruction.Destination, dataAddress))
+                .ToArray();
+            if (addressDefinitions is not
+                [
+                    {
+                        OpCode: OpCode.Add,
+                        OperandWidth: 32,
+                        Operands:
+                        [
+                            LocalVariable,
+                            LocalVariable array,
+                            Immediate { Value: 16 }
+                        ]
+                    } addressProducer
+                ]
+                || array.Type is not SzArrayTypeAnalysisContext { ElementType: { } elementType }
+                || !IsManagedReference(elementType)
+                || !MetadataResolver.IsSameType(OperandType(destination), elementType))
+                continue;
+
+            var producerBlock = graph.Blocks.FirstOrDefault(block =>
+                block.Instructions.Contains(addressProducer));
+            if (producerBlock == null)
+                continue;
+
+            // The pointer's only use is this one 4-byte reference load, and its
+            // sole producer is array + 16. Never fold struct arrays, stores,
+            // alternate offsets, unknown index scales, or aliased pointers.
+            if (graph.Instructions.Count(instruction =>
+                    instruction.Operands.Any(operand => operand is MemoryOperand
+                        { Base: LocalVariable baseAddress }
+                        && ReferenceEquals(baseAddress, dataAddress))) != 1)
+                continue;
+
+            load.SetOperand(1, new ArrayAccess(array, index));
+            load.MemoryAccessSize = null;
+            load.OperandWidth = null;
+            producerBlock.Instructions.Remove(addressProducer);
+            context.Locals.Remove(dataAddress);
+        }
+    }
+
+    private static TypeAnalysisContext? InferUnknownIntegerArithmeticType(
+        LocalVariable local, MethodAnalysisContext context)
+    {
+        var instructions = context.ControlFlowGraph!.Instructions;
+        // A value used as a native-memory base or indirect-call target is an
+        // address candidate, never a scalar arithmetic result. Leave such
+        // values to the stricter pointer inference path below.
+        if (instructions.Any(instruction => instruction is
+                { OpCode: OpCode.IndirectCall, Operands: [LocalVariable target, ..] }
+                && ReferenceEquals(target, local)
+            || instruction.Operands.Any(operand => operand is MemoryOperand
+                { Base: LocalVariable baseLocal } && ReferenceEquals(baseLocal, local))))
+            return null;
+
+        var definitions = instructions
+            .Where(instruction => ReferenceEquals(instruction.Destination, local))
+            .ToArray();
+        if (definitions.Length == 0)
+            return null;
+
+        TypeAnalysisContext? inferredType = null;
+        var hasArithmeticDefinition = false;
+        foreach (var instruction in definitions)
+        {
+            // ARMv7 loop counters commonly have an explicit zero initializer
+            // in addition to their typed ADD definition. Treat only an I4-sized
+            // immediate initializer as compatible with the arithmetic result.
+            if (instruction is { OpCode: OpCode.Move,
+                    Operands: [LocalVariable, Immediate { Value: >= int.MinValue and <= int.MaxValue }] })
+                continue;
+
+            if (instruction is not
+                {
+                    OpCode: OpCode.Add or OpCode.Subtract,
+                    Operands: [LocalVariable, var left, var right]
+                })
+                return null;
+
+            var leftType = OperandType(left);
+            var rightType = OperandType(right);
+            TypeAnalysisContext? candidate = null;
+
+            if (right is Immediate && IsIntegralArithmeticType(leftType))
+                candidate = leftType;
+            else if (left is Immediate && IsIntegralArithmeticType(rightType))
+                candidate = rightType;
+            else if (ReferenceEquals(left, local) && right is Immediate
+                && instruction.OperandWidth == 32)
+                candidate = InferArmV7ArrayCounterComparisonType(local, context, instructions);
+            else if (ReferenceEquals(right, local) && left is Immediate
+                && instruction.OperandWidth == 32)
+                candidate = InferArmV7ArrayCounterComparisonType(local, context, instructions);
+            else if (IsIntegralArithmeticType(leftType)
+                && IsIntegralArithmeticType(rightType)
+                && leftType!.FullName == rightType!.FullName)
+                candidate = leftType;
+
+            if (candidate == null)
+                return null;
+
+            if (inferredType != null && inferredType.FullName != candidate.FullName)
+                return null;
+
+            inferredType = candidate;
+            hasArithmeticDefinition = true;
+        }
+
+        // Do not use an integer-looking definition alone as evidence: every
+        // consumer must also treat the value as a scalar. This deliberately
+        // rejects calls, boxing, reference comparisons, object stores, and
+        // unknown operations. It accepts the exact iterator-counter pattern:
+        // typed ADD, comparison, and a four-byte native-memory store.
+        return hasArithmeticDefinition && inferredType != null
+            && HasOnlyIntegralArithmeticUses(local, context, instructions)
+                ? inferredType
+                : null;
+    }
+
+    private static TypeAnalysisContext? InferArmV7ArrayCounterComparisonType(
+        LocalVariable local, MethodAnalysisContext context, List<Instruction> instructions)
+    {
+        if (context.AppContext.InstructionSet is not ArmV7InstructionSet
+            || context.AppContext.MetadataVersion != 24.1f
+            || !context.AppContext.Binary.is32Bit)
+            return null;
+
+        var comparisonTypes = new List<TypeAnalysisContext>();
+        foreach (var instruction in instructions)
+        {
+            if (instruction is not
+                {
+                    OpCode: OpCode.CheckEqual or OpCode.CheckNotEqual
+                        or OpCode.CheckGreater or OpCode.CheckGreaterOrEqual
+                        or OpCode.CheckLess or OpCode.CheckLessOrEqual
+                        or OpCode.CheckGreaterUnsigned or OpCode.CheckGreaterOrEqualUnsigned
+                        or OpCode.CheckLessUnsigned or OpCode.CheckLessOrEqualUnsigned,
+                    Operands: [_, var left, var right]
+                })
+                continue;
+
+            var other = ReferenceEquals(left, local) ? right
+                : ReferenceEquals(right, local) ? left : null;
+            if (other == null)
+                continue;
+
+            var otherType = OperandType(other);
+            if (otherType?.FullName != "System.Int32")
+                return null;
+
+            comparisonTypes.Add(otherType);
+        }
+
+        return comparisonTypes.Count > 0
+            && comparisonTypes.All(type => type.FullName == "System.Int32")
+            ? comparisonTypes[0]
+            : null;
+    }
+
+    private static bool IsVerifiedArmV7ReferenceArrayElementIndexUse(
+        LocalVariable index, MethodAnalysisContext context, Instruction instruction)
+    {
+        if (context.AppContext.InstructionSet is not ArmV7InstructionSet
+            || context.AppContext.MetadataVersion != 24.1f
+            || !context.AppContext.Binary.is32Bit
+            || instruction is not
+                {
+                    OpCode: OpCode.Move,
+                    OperandWidth: 32,
+                    MemoryAccessSize: 4,
+                    Operands:
+                    [
+                        LocalVariable destination,
+                        MemoryOperand
+                        {
+                            Base: LocalVariable dataAddress,
+                            Index: LocalVariable memoryIndex,
+                            Scale: 4,
+                            Addend: 0
+                        }
+                    ]
+                }
+            || !ReferenceEquals(memoryIndex, index)
+            || context.ControlFlowGraph == null
+            || CountLocalUses(context.ControlFlowGraph, dataAddress) != 1)
+            return false;
+
+        var addressDefinitions = context.ControlFlowGraph.Instructions
+            .Where(candidate => ReferenceEquals(candidate.Destination, dataAddress))
+            .ToArray();
+        if (addressDefinitions is not
+            [
+                {
+                    OpCode: OpCode.Add,
+                    OperandWidth: 32,
+                    Operands:
+                    [
+                        LocalVariable,
+                        LocalVariable array,
+                        Immediate { Value: 16 }
+                    ]
+                }
+            ]
+            || array.Type is not SzArrayTypeAnalysisContext { ElementType: { } elementType }
+            || !IsManagedReference(elementType)
+            || !MetadataResolver.IsSameType(OperandType(destination), elementType))
+            return false;
+
+        // The exact 16-byte IL2CPP array header is admitted only for a 32-bit
+        // reference-element vector. Struct arrays and other offsets remain native.
+        return context.ControlFlowGraph.Instructions.Count(candidate =>
+            candidate.Operands.Any(operand => operand is MemoryOperand
+                { Base: LocalVariable baseAddress } && ReferenceEquals(baseAddress, dataAddress))) == 1;
+    }
+
+    private static bool IsIntegralArithmeticType(TypeAnalysisContext? type) =>
+        type?.FullName is "System.Byte" or "System.SByte"
+            or "System.Int16" or "System.UInt16"
+            or "System.Int32" or "System.UInt32"
+            or "System.Int64" or "System.UInt64";
+
+    private static bool HasOnlyIntegralArithmeticUses(
+        LocalVariable local, MethodAnalysisContext context, List<Instruction> instructions)
+    {
+        var sawUse = false;
+        foreach (var instruction in instructions)
+        {
+            if (!InstructionUsesLocal(instruction, local))
+                continue;
+
+            sawUse = true;
+            switch (instruction)
+            {
+                case { OpCode: OpCode.Add or OpCode.Subtract,
+                    Operands: [LocalVariable, var left, var right] }
+                    when (ReferenceEquals(left, local) || ReferenceEquals(right, local))
+                    && (ReferenceEquals(left, local)
+                        ? IsIntegralArithmeticOperand(right)
+                        : IsIntegralArithmeticOperand(left)):
+                    continue;
+
+                case { OpCode: OpCode.CheckEqual or OpCode.CheckNotEqual
+                    or OpCode.CheckGreater or OpCode.CheckGreaterOrEqual
+                    or OpCode.CheckLess or OpCode.CheckLessOrEqual
+                    or OpCode.CheckGreaterUnsigned or OpCode.CheckGreaterOrEqualUnsigned
+                    or OpCode.CheckLessUnsigned or OpCode.CheckLessOrEqualUnsigned,
+                    Operands: [LocalVariable, var left, var right] }
+                    when (ReferenceEquals(left, local) || ReferenceEquals(right, local))
+                    && (ReferenceEquals(left, local)
+                        ? IsIntegralArithmeticOperand(right)
+                        : IsIntegralArithmeticOperand(left)):
+                    continue;
+
+                case { OpCode: OpCode.Move, Operands: [MemoryOperand, LocalVariable source] }
+                    when ReferenceEquals(source, local)
+                    && (instruction.OperandWidth == 32 || instruction.MemoryAccessSize == 4):
+                    continue;
+
+                case { OpCode: OpCode.Move, Operands: [LocalVariable destination, LocalVariable source] }
+                    when ReferenceEquals(source, local) && IsIntegralArithmeticType(destination.Type):
+                    continue;
+
+                case { OpCode: OpCode.Move, Operands: [LocalVariable, MemoryOperand { Index: LocalVariable memoryIndex }] }
+                    when ReferenceEquals(memoryIndex, local)
+                    && IsVerifiedArmV7ReferenceArrayElementIndexUse(local, context, instruction):
+                    continue;
+
+                case { OpCode: OpCode.Return, Operands: [LocalVariable returned] }
+                    when ReferenceEquals(returned, local) && IsIntegralArithmeticType(context.ReturnType):
+                    continue;
+
+                default:
+                    return false;
+            }
+        }
+
+        return sawUse;
+    }
+
+    private static bool IsIntegralArithmeticOperand(IOperand operand) =>
+        operand is Immediate { Value: >= int.MinValue and <= int.MaxValue }
+        || IsIntegralArithmeticType(OperandType(operand));
 
     private static TypeAnalysisContext? InferUnknownMemoryLoadType(LocalVariable local, MethodAnalysisContext context)
     {
@@ -3785,19 +4371,81 @@ public static class IlGenerator
     private static bool IsUnknownNativeAddress(LocalVariable local, MethodAnalysisContext context)
     {
         var instructions = context.ControlFlowGraph!.Instructions;
-        var definitions = instructions.Where(instruction => ReferenceEquals(instruction.Destination, local)).ToArray();
-        if (definitions.Length == 0 || definitions.Any(instruction =>
-                instruction.OpCode is not (OpCode.Add or OpCode.Subtract)
-                || instruction.Operands is not [LocalVariable, var left, var right]
-                || !IsPointerArithmetic(left, right, local, instructions)
-                    && !IsPointerArithmetic(right, left, local, instructions)))
+        var aliasGroup = GetNativeAddressMoveAliasGroup(local, instructions);
+        var definitions = instructions
+            .Where(instruction => instruction.Destination is LocalVariable destination
+                && aliasGroup.Contains(destination))
+            .ToArray();
+        if (definitions.Length == 0)
             return false;
 
+        var definedLocals = new HashSet<LocalVariable>(
+            definitions
+                .Select(instruction => instruction.Destination)
+                .OfType<LocalVariable>());
+        if (aliasGroup.Any(alias => !definedLocals.Contains(alias)
+                && !alias.IsThis
+                && (alias.Type == null || !IsNativePointerType(alias.Type))))
+            return false;
+
+        var pointerArithmeticDefinitions = 0;
+        foreach (var instruction in definitions)
+        {
+            if (instruction.OpCode is OpCode.Add or OpCode.Subtract
+                && instruction.Operands is [LocalVariable destination, var left, var right]
+                && (IsPointerArithmetic(left, right, destination, instructions)
+                    || IsPointerArithmetic(right, left, destination, instructions)))
+            {
+                pointerArithmeticDefinitions++;
+                continue;
+            }
+
+            // Moves are accepted only when they transfer a value within the same
+            // alias component. Any external value, constant initialization, load,
+            // call result, or unrelated operation invalidates the whole component.
+            if (instruction.OpCode == OpCode.Move
+                && instruction.Operands is [LocalVariable moveDestination, LocalVariable source]
+                && aliasGroup.Contains(moveDestination)
+                && aliasGroup.Contains(source))
+                continue;
+
+            return false;
+        }
+
+        if (pointerArithmeticDefinitions == 0)
+            return false;
+
+        // A group becomes a native address only when one of its aliases is actually
+        // dereferenced or used as an indirect-call target.
         return instructions.Any(instruction => instruction is
                 { OpCode: OpCode.IndirectCall, Operands: [LocalVariable target, ..] }
-                && ReferenceEquals(target, local)
-            || instruction.Operands.Any(operand => operand is MemoryOperand { Base: LocalVariable baseLocal }
-                && ReferenceEquals(baseLocal, local)));
+                && aliasGroup.Contains(target)
+            || instruction.Operands.Any(operand => operand is MemoryOperand
+                { Base: LocalVariable baseLocal } && aliasGroup.Contains(baseLocal)));
+    }
+
+    private static HashSet<LocalVariable> GetNativeAddressMoveAliasGroup(
+        LocalVariable local, List<Instruction> instructions)
+    {
+        var aliases = new HashSet<LocalVariable> { local };
+        bool changed;
+        do
+        {
+            changed = false;
+            foreach (var instruction in instructions)
+            {
+                if (instruction.OpCode != OpCode.Move
+                    || instruction.Operands is not [LocalVariable destination, LocalVariable source])
+                    continue;
+
+                if (aliases.Contains(destination) && aliases.Add(source))
+                    changed = true;
+                if (aliases.Contains(source) && aliases.Add(destination))
+                    changed = true;
+            }
+        } while (changed);
+
+        return aliases;
     }
 
     private static bool IsPointerArithmetic(IOperand pointerCandidate, IOperand offsetCandidate,
@@ -3859,6 +4507,18 @@ public static class IlGenerator
             ? type
             : null;
     }
+
+    private static bool IsAddressOfSameArrayValueType(
+        IOperand operand, TypeAnalysisContext expectedType) =>
+        operand is AddressOf
+        {
+            Target: ArrayAccess
+            {
+                Array.Type: SzArrayTypeAnalysisContext { ElementType: { } elementType }
+            }
+        }
+        && expectedType.IsValueType
+        && MetadataResolver.IsSameType(elementType, expectedType);
 
     private static TypeAnalysisContext? OperandType(IOperand operand) =>
         operand switch

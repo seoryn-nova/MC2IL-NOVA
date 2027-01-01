@@ -21,8 +21,11 @@ jobs:
         with:
           dotnet-version: 10.x
 
+      - name: Build pinned Disarm package from source
+        run: bash scripts/build-disarm-package.sh
+
       - name: Restore dependencies
-        run: dotnet restore MC2IL.slnx
+        run: dotnet restore MC2IL.slnx --configfile nuget.recovery.config
 
       - name: Build solution
         run: dotnet build MC2IL.slnx --configuration Release --no-restore
