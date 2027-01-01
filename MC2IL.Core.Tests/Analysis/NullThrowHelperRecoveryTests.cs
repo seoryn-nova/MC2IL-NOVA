@@ -6,6 +6,11 @@ namespace MC2IL.Core.Tests.Analysis;
 
 public class NullThrowHelperRecoveryTests
 {
+    private static LocalVariable Local(string name)
+        => new(name, new Register(null, name));
+
+    private static Immediate Imm(long value) => new(value);
+
     [Test]
     public void ResolvesZeroThroughSsaMoveCopies()
     {
