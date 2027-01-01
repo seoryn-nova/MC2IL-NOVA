@@ -71,7 +71,7 @@ public static class InterfaceDispatchRecovery
 
     public static void Run(MethodAnalysisContext method)
     {
-        var pointerSize = method.AppContext.Binary.PointerSizeBytes;
+        var pointerSize = (method.AppContext.InstructionSet is ArmV7InstructionSet ? 4 : 8);
         var isArmV7 = pointerSize == 4
             && method.AppContext.InstructionSet is ArmV7InstructionSet
             && method.AppContext.MetadataVersion == 24.1f;
