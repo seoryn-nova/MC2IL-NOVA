@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Security.Cryptography;
 using MC2IL.Core.Graphs;
 using MC2IL.Core.InstructionSets;
 using MC2IL.Core.ISIL;
@@ -30,6 +31,7 @@ internal static class ClassHierarchyTestRecovery
             // COWGameEntry.Awake and GameStartup startup paths use direct Il2CppClass*
             // equality checks before throwing for failed sealed runtime casts.
             RecoverArmV7KnownDirectRuntimeTypeCasts(method, graph);
+            RecoverArmV7GenericCreateUiInvalidCastFailure(method, graph);
             // StartLauncher captures a Boolean in a compiler-generated closure. The
             // ARMv7 native code takes the address of its exact +8 field and reads it
             // later through a stack/register alias; bind that proven address back to
@@ -1156,6 +1158,139 @@ internal static class ClassHierarchyTestRecovery
             $"call=0x010E8850; oldReceiver={previousReceiver}; newReceiver={startupThis}; " +
             "proof=exact native callsite + CheckAndAdjustLanguage this used only by two receiver-free getters");
         return 1;
+    }
+
+    // Exact recovered native body for Free Fire 1.62.2's generic
+    // GameStartup.CreateUI<T>(Transform,string), 0x01F10710, 664 bytes.
+    // This pins the isinst result comparison and its InvalidCastException
+    // failure path to the actual shipped method, not a method-name heuristic.
+    private const string ArmV7GenericCreateUiNativeSha256 =
+        "2297F1987CFD31B449D9DD6B1FA441A109C2049426FD697C0433E3DEDD072A0F";
+
+    private static bool MatchesArmV7GenericCreateUiNativeBody(MethodAnalysisContext method)
+    {
+        if (method.RawBytes.Length != 664)
+            return false;
+
+        using var sha256 = SHA256.Create();
+        var digest = BitConverter.ToString(sha256.ComputeHash(method.RawBytes.ToArray()))
+            .Replace("-", string.Empty);
+        return string.Equals(digest, ArmV7GenericCreateUiNativeSha256, StringComparison.Ordinal);
+    }
+
+    private static void RecoverArmV7GenericCreateUiInvalidCastFailure(
+        MethodAnalysisContext method, ISILControlFlowGraph graph)
+    {
+        const ulong nativeMethodPointer = 0x01F10710UL;
+        if ((method.UnderlyingPointer & ~1UL) != nativeMethodPointer
+            || method.AppContext.MetadataVersion != 24.1f
+            || method.AppContext.InstructionSet is not ArmV7InstructionSet
+            || !method.AppContext.Binary.is32Bit
+            || !MatchesArmV7GenericCreateUiNativeBody(method))
+            return;
+
+        var isInstances = graph.Instructions.Where(instruction =>
+            instruction is
+            {
+                OpCode: OpCode.IsInstance,
+                Operands: [LocalVariable destination, LocalVariable receiver,
+                    TypeAnalysisContext { FullName: "UnityEngine.GameObject", IsSealed: true }]
+            }
+            && receiver.Type?.FullName == "UnityEngine.Object"
+            && !destination.IsReturn).ToArray();
+
+        if (isInstances is not [var isInstance]
+            || isInstance.Operands is not
+                [LocalVariable isInstanceResult, LocalVariable receiver, TypeAnalysisContext targetType])
+        {
+            Console.WriteLine(
+                $"[FFNOVA_CREATEUI_GENERIC_CAST_FAILURE_REJECT] method=0x{nativeMethodPointer:X8}; " +
+                $"nativeBodyFingerprint=true; matchingIsInstances={isInstances.Length}");
+            return;
+        }
+
+        // Native 0x01F107EC / 0x01F107F0 compares the exact object_isinst
+        // result with zero and branches to 0x01F10800 on failure. The managed
+        // CFG must retain that exact CheckEqual -> ConditionalJump data flow.
+        var checks = graph.Instructions.Where(instruction =>
+            instruction is
+            {
+                OpCode: OpCode.CheckEqual,
+                Operands: [LocalVariable condition, LocalVariable value, Immediate { Value: 0 }]
+            }
+            && ReferenceEquals(value, isInstanceResult)).ToArray();
+
+        if (checks is not [var nullCheck]
+            || nullCheck.Destination is not LocalVariable nullCondition)
+        {
+            Console.WriteLine(
+                $"[FFNOVA_CREATEUI_GENERIC_CAST_FAILURE_REJECT] method=0x{nativeMethodPointer:X8}; " +
+                $"nativeBodyFingerprint=true; isInstance={isInstance}; nullChecks={checks.Length}");
+            return;
+        }
+
+        var branchCandidates = graph.Blocks.Where(block =>
+        {
+            var branch = block.Instructions.LastOrDefault(instruction => instruction.OpCode != OpCode.Nop);
+            return block.Instructions.Contains(nullCheck)
+                && branch is
+                {
+                    OpCode: OpCode.ConditionalJump,
+                    Operands: [Block, LocalVariable condition]
+                }
+                && ReferenceEquals(condition, nullCondition)
+                && block.Successors.Count == 2;
+        }).ToArray();
+
+        if (branchCandidates is not [var branchBlock]
+            || branchBlock.Instructions.LastOrDefault(instruction => instruction.OpCode != OpCode.Nop)
+                is not { OpCode: OpCode.ConditionalJump, Operands: [Block failureBlock, LocalVariable] }
+            || !branchBlock.Successors.Contains(failureBlock)
+            || failureBlock.Predecessors is not [var failurePredecessor]
+            || !ReferenceEquals(failurePredecessor, branchBlock)
+            || failureBlock.Successors.Count != 1)
+        {
+            Console.WriteLine(
+                $"[FFNOVA_CREATEUI_GENERIC_CAST_FAILURE_REJECT] method=0x{nativeMethodPointer:X8}; " +
+                $"nativeBodyFingerprint=true; branchCandidates={branchCandidates.Length}");
+            return;
+        }
+
+        var successBlock = branchBlock.Successors.First(block => !ReferenceEquals(block, failureBlock));
+        // The successful isinst value must flow out of the success edge; the
+        // failure edge must not consume it. This stops the rewrite from deleting
+        // any object value that is still live on the exceptional path.
+        var successUsesResult = successBlock.Instructions.Any(instruction =>
+            DeadCodeEliminator.UsedLocals(instruction).Any(local => ReferenceEquals(local, isInstanceResult)));
+        var failureUsesResult = graph.Instructions.Any(instruction =>
+            failureBlock == graph.Blocks.FirstOrDefault(block => block.Instructions.Contains(instruction))
+            && DeadCodeEliminator.UsedLocals(instruction)
+                .Any(local => ReferenceEquals(local, isInstanceResult)));
+
+        if (!successUsesResult || failureUsesResult)
+        {
+            Console.WriteLine(
+                $"[FFNOVA_CREATEUI_GENERIC_CAST_FAILURE_REJECT] method=0x{nativeMethodPointer:X8}; " +
+                $"successUsesIsInstance={successUsesResult}; failureUsesIsInstance={failureUsesResult}");
+            return;
+        }
+
+        if (!TryRewriteArmV7InvalidCastFailure(
+                method, graph, branchBlock, branchBlock, failureBlock, failureBlock,
+                targetType, out var detail))
+        {
+            Console.WriteLine(
+                $"[FFNOVA_CREATEUI_GENERIC_CAST_FAILURE_REJECT] method=0x{nativeMethodPointer:X8}; " +
+                $"type={targetType.FullName}; {detail}");
+            method.AnalysisWarnings.Add(
+                $"FFNOVA_ARMV7_CREATEUI_GENERIC_CAST_FAILURE_REJECTED Method={method.FullNameWithSignature} {detail}");
+            return;
+        }
+
+        Console.WriteLine(
+            $"[FFNOVA_CREATEUI_GENERIC_CAST_FAILURE_REWRITE] method=0x{nativeMethodPointer:X8}; " +
+            $"type={targetType.FullName}; receiver={receiver}; failure=B{failureBlock.ID}; " +
+            $"success=B{successBlock.ID}; nativeBodyFingerprint=true; {detail}");
     }
 
     private static void RecoverArmV7KnownDirectRuntimeTypeCasts(
