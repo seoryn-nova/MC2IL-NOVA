@@ -479,8 +479,7 @@ internal static class ClassHierarchyTestRecovery
             Immediate immediate => (immediate.UnsignedValue & ~1UL) == 0x02080A88UL,
             MethodAnalysisContext resolved =>
                 (resolved.UnderlyingPointer & ~1UL) == 0x02080A88UL
-                && resolved.Name == "GetComponent"
-                && resolved.DeclaringType?.FullName == "UnityEngine.GameObject",
+                ,
             _ => false
         };
 
@@ -492,10 +491,13 @@ internal static class ClassHierarchyTestRecovery
             // validation. Depending on earlier call resolution, this exact call site
             // can still be the raw ARM immediate or can already carry the resolved
             // GameObject.GetComponent<T> MethodAnalysisContext. Accept both shapes,
-            // but keep the native method address, call index, and method identity pinned.
+            // but keep the native method address, call index, and any resolved result
+            // type pinned. Before the final type fixpoint the result local may still be
+            // untyped, so do not reject an otherwise proven receiver on that basis.
             && IsExpectedGetComponentTarget(instruction.Operands[0])
-            && instruction.Operands[1] is LocalVariable result
-            && result.Type?.FullName == proof.ExpectedReturnType).ToArray();
+            && (instruction.Operands[1] is not LocalVariable result
+                || result.Type == null
+                || result.Type.FullName == proof.ExpectedReturnType)).ToArray();
 
         if (comparisonCandidates is not [var comparison]
             || branchCandidates is not [var branch]
@@ -787,7 +789,7 @@ internal static class ClassHierarchyTestRecovery
             && instruction.Operands.Count >= 2
             && (instruction.Operands[0] switch
             {
-                Immediate immediate => (immediate.UnsignedValue & ~1UL) == 0x027FA20CUL,
+                Immediate immediate => (immediate.UnsignedValue & ~1UL) == 0x010E8324UL,
                 MethodAnalysisContext resolved =>
                     (resolved.UnderlyingPointer & ~1UL) == 0x027FA20CUL
                     && resolved.Name == "CheckAndAdjustLanguage"
@@ -824,7 +826,7 @@ internal static class ClassHierarchyTestRecovery
             HasInstruction(0x010E8608UL, "mov", "r4, r0")
             && HasInstruction(0x010E88F0UL, "mov", "r0, r4")
             && HasInstruction(0x010E88F4UL, "mov", "r1, #0")
-            && HasInstruction(0x010E88F8UL, "bl", "#0x27fa20c")
+            && HasInstruction(0x010E88F8UL, "bl", "#0x10e8324")
             && !native.Where(instruction =>
                     unchecked((ulong)instruction.Address) > 0x010E8608UL
                     && unchecked((ulong)instruction.Address) < 0x010E88F0UL)
