@@ -419,26 +419,35 @@ internal static class ClassHierarchyTestRecovery
             if (candidateClass == null || ReferenceEquals(candidateClass, objectClass))
                 continue;
 
-            var typeDefinitions = graph.Instructions.Where(instruction =>
-                instruction.OpCode == OpCode.Move
-                && ReferenceEquals(instruction.Destination, candidateClass)
-                && instruction.Operands.Count == 2
-                && instruction.Operands[1] is TypeAnalysisContext candidateType
-                && (candidateType is
+            var typeDefinitions = new List<(Instruction Load, TypeAnalysisContext Type)>();
+            foreach (var instruction in graph.Instructions)
+            {
+                if (instruction.OpCode != OpCode.Move
+                    || !ReferenceEquals(instruction.Destination, candidateClass)
+                    || instruction.Operands.Count != 2
+                    || instruction.Operands[1] is not TypeAnalysisContext candidateType)
+                    continue;
+
+                var resolvedType = ArmV7BoxHelperRecovery.UnwrapRuntimeClassType(candidateType)
+                    ?? candidateType;
+                var isConcreteReferenceType = resolvedType is
                     {
                         Definition: not null,
                         IsInterface: false,
                         IsValueType: false,
                         GenericParameters.Count: 0
                     }
-                    && !candidateType.IsDelegate
-                    || loadScriptObjectGenericType != null
-                        && MetadataResolver.IsSameType(candidateType, loadScriptObjectGenericType))).ToArray();
-            if (typeDefinitions is not [var typeLoad]
-                || typeLoad.Operands[1] is not TypeAnalysisContext type)
+                    && !resolvedType.IsDelegate;
+                var isPinnedGenericLoadScriptType = loadScriptObjectGenericType != null
+                    && MetadataResolver.IsSameType(resolvedType, loadScriptObjectGenericType);
+                if (isConcreteReferenceType || isPinnedGenericLoadScriptType)
+                    typeDefinitions.Add((instruction, resolvedType));
+            }
+
+            if (typeDefinitions is not [var typeDefinition])
                 continue;
 
-            targetPairs.Add((candidateDepthLoad, candidateClass, typeLoad, type));
+            targetPairs.Add((candidateDepthLoad, candidateClass, typeDefinition.Load, typeDefinition.Type));
         }
 
         if (targetPairs is not [var targetPair]
