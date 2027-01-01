@@ -955,6 +955,7 @@ public static class LocalVariables
 
         TypeAnalysisContext? resultType = null;
         var hasUnknownLocal = false;
+        var hasBooleanArithmeticOperand = false;
 
         for (var i = 1; i < instruction.Operands.Count; i++)
         {
@@ -981,7 +982,11 @@ public static class LocalVariables
             if (type == null)
                 return false;
 
-            var integerType = IntegerResultType(operand, method);
+            var booleanArithmeticOperand = IsBooleanArithmeticOperand(operand, instruction);
+            hasBooleanArithmeticOperand |= booleanArithmeticOperand;
+            var integerType = booleanArithmeticOperand
+                ? method.AppContext.SystemTypes.SystemInt32Type
+                : IntegerResultType(operand, method);
             if (integerType == null)
                 return false;
             if (resultType != null && !ReferenceEquals(resultType, integerType))
@@ -994,7 +999,9 @@ public static class LocalVariables
             return false;
 
         if (hasUnknownLocal
-            && (instruction.OperandWidth != 32 || resultType.FullName != "System.Int32"))
+            && (instruction.OperandWidth != 32
+                || resultType.FullName != "System.Int32"
+                || hasBooleanArithmeticOperand))
             return false;
 
         if (destinationTypeIsStaleReference)
@@ -1053,7 +1060,9 @@ public static class LocalVariables
             {
                 if (refined.Contains(instruction)
                     || !instruction.Operands.Skip(1).All(operand =>
-                        operand is Immediate || IntegerResultType(operand, method) != null))
+                        operand is Immediate
+                        || IsBooleanArithmeticOperand(operand, instruction)
+                        || IntegerResultType(operand, method) != null))
                     continue;
 
                 if (!PropagateIntegerArithmetic(instruction, method))
@@ -1066,6 +1075,20 @@ public static class LocalVariables
         while (changed && ++passes <= eligible.Length);
 
         return refined.Count;
+    }
+
+    private static bool IsBooleanArithmeticOperand(IOperand operand, Instruction instruction)
+    {
+        if (instruction.OperandWidth != 32
+            || instruction.OpCode is not (OpCode.Add or OpCode.Subtract or OpCode.Multiply))
+            return false;
+
+        return operand switch
+        {
+            LocalVariable { Type: { FullName: "System.Boolean" } } => true,
+            FieldReference { Field.FieldType: { FullName: "System.Boolean" } } => true,
+            _ => false,
+        };
     }
 
     private static bool IsRefinableStaleArithmeticReference(TypeAnalysisContext type) =>
