@@ -19,6 +19,77 @@ public class IntegerArithmeticTypeRefinementTests
         new(0, OpCode.Subtract, destination, left, right) { OperandWidth = 32 };
 
     [Test]
+    public void RefinesStaleObjectWhenBitwiseInputsProveInt32()
+    {
+        var destination = new LocalVariable("result", new Register(null, "r0"), Types.SystemObjectType);
+        var integer = new LocalVariable("integer", new Register(null, "r4"), Types.SystemInt32Type);
+        var bitwiseAnd = new Instruction(0, OpCode.And, destination, integer, new Immediate(255))
+        {
+            OperandWidth = 32
+        };
+
+        Assert.That(LocalVariables.PropagateIntegerResult(bitwiseAnd, Method), Is.True);
+        Assert.That(destination.Type, Is.SameAs(Types.SystemInt32Type));
+    }
+
+    [Test]
+    public void DoesNotRefineStaleObjectForBitwiseOperationWithUnknownOperand()
+    {
+        var destination = new LocalVariable("result", new Register(null, "r0"), Types.SystemObjectType);
+        var integer = new LocalVariable("integer", new Register(null, "r4"), Types.SystemInt32Type);
+        var unknown = new LocalVariable("unknown", new Register(null, "r5"));
+        var bitwiseAnd = new Instruction(0, OpCode.And, destination, integer, unknown)
+        {
+            OperandWidth = 32
+        };
+
+        Assert.That(LocalVariables.PropagateIntegerResult(bitwiseAnd, Method), Is.False);
+        Assert.That(destination.Type, Is.SameAs(Types.SystemObjectType));
+    }
+
+    [Test]
+    public void DoesNotRefineRuntimeClassHandleForBitwiseIntegerOperation()
+    {
+        var runtimeClass = new RuntimeClassTypeAnalysisContext(
+            Types.SystemObjectType, Types.SystemObjectType.DeclaringAssembly);
+        var destination = new LocalVariable("result", new Register(null, "r0"), runtimeClass);
+        var integer = new LocalVariable("integer", new Register(null, "r4"), Types.SystemInt32Type);
+        var bitwiseAnd = new Instruction(0, OpCode.And, destination, integer, new Immediate(255))
+        {
+            OperandWidth = 32
+        };
+
+        Assert.That(LocalVariables.PropagateIntegerResult(bitwiseAnd, Method), Is.False);
+        Assert.That(destination.Type, Is.SameAs(runtimeClass));
+    }
+
+    [Test]
+    public void NumericConversionRefinesStaleObjectDestinationToProvenNumericType()
+    {
+        var destination = new LocalVariable("result", new Register(null, "r0"), Types.SystemObjectType);
+        var source = new LocalVariable("source", new Register(null, "r1"), Types.SystemSingleType);
+        var conversion = new Instruction(0, OpCode.Convert, destination, source,
+            new NumericConversion(NumericConversionKind.Float32ToInt32Truncate));
+
+        Assert.That(LocalVariables.PropagateNumericConversion(conversion, Types), Is.True);
+        Assert.That(destination.Type, Is.SameAs(Types.SystemInt32Type));
+    }
+
+    [Test]
+    public void NumericConversionDoesNotReplaceRuntimeClassHandle()
+    {
+        var runtimeClass = new RuntimeClassTypeAnalysisContext(
+            Types.SystemObjectType, Types.SystemObjectType.DeclaringAssembly);
+        var destination = new LocalVariable("result", new Register(null, "r0"), runtimeClass);
+        var source = new LocalVariable("source", new Register(null, "r1"), Types.SystemSingleType);
+        var conversion = new Instruction(0, OpCode.Convert, destination, source,
+            new NumericConversion(NumericConversionKind.Float32ToInt32Truncate));
+
+        Assert.That(LocalVariables.PropagateNumericConversion(conversion, Types), Is.False);
+        Assert.That(destination.Type, Is.SameAs(runtimeClass));
+    }
+
+    [Test]
     public void RefinesStaleManagedReferenceWhenBothArithmeticInputsAreProvenInt32()
     {
         var destination = new LocalVariable("r0", new Register(null, "r0"), Types.SystemObjectType);
