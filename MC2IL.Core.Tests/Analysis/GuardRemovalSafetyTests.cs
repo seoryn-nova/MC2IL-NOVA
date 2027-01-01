@@ -823,4 +823,97 @@ public class GuardRemovalSafetyTests
         Assert.That(discardable, Does.Not.Contain(ordinaryObjectLoad));
     }
 
+
+    [Test]
+    public void RemovesDeadGenericClassInitByteReadAfterVerifiedGuardRewrite()
+    {
+        var appContext = TestGameLoader.LoadSimple2019Game();
+        var representedType = appContext.Assemblies.SelectMany(assembly => assembly.Types).First();
+        var klass = Local("klass");
+        var flag = Local("hasCctor");
+        var masked = Local("masked");
+        var predicate = Local("hasCctorSet");
+        var nativeR0 = new LocalVariable("nativeR0", new Register(null, "r0"));
+        var merge = new Instruction(0, OpCode.Nop);
+        var flagLoad = new Instruction(0, OpCode.Move, flag,
+            new MemoryOperand(klass, null, 0xBE)) { MemoryAccessSize = 1 };
+        var mask = new Instruction(0, OpCode.And, masked, flag, new Immediate(1));
+        var compare = new Instruction(0, OpCode.CheckNotEqual, predicate, masked, new Immediate(0));
+        var branch = new Instruction(0, OpCode.ConditionalJump, merge, predicate);
+        var nativeArgumentMove = new Instruction(0, OpCode.Move, nativeR0, klass);
+        var classInitCall = new Instruction(0, OpCode.CallVoid,
+            RuntimeHelpersRunClassConstructorReference.Instance, representedType);
+
+        var graph = Build([
+            new Instruction(0, OpCode.Move, klass, new MemoryOperand(null, null, 0x5000)),
+            flagLoad,
+            mask,
+            compare,
+            branch,
+            nativeArgumentMove,
+            classInitCall,
+            merge,
+            new Instruction(0, OpCode.Return),
+        ]);
+
+        Assert.That(MetadataResolver.TryRemoveVerifiedArmV7InitializedFlagGuard(
+            graph, classInitCall), Is.True);
+
+        Assert.That(graph.Instructions.Contains(classInitCall), Is.True,
+            "The managed RunClassConstructor call must remain reachable.");
+        Assert.That(classInitCall.OpCode, Is.EqualTo(OpCode.CallVoid));
+        Assert.That(graph.Instructions.Any(instruction =>
+            instruction.OpCode != OpCode.Nop
+            && instruction.Operands.Any(operand => operand is MemoryOperand
+                { Base: LocalVariable, Addend: 0xBE })), Is.False,
+            "The proven-dead native Il2CppClass +0xBE flag read must not survive the rewrite.");
+        Assert.That(graph.Instructions.Any(instruction =>
+            instruction.OpCode == OpCode.And && instruction.Destination is LocalVariable
+                { Name: "masked" }), Is.False,
+            "The old has_cctor mask computation is dead after both states enter the managed initializer.");
+        Assert.That(graph.Instructions.Any(instruction =>
+            instruction.OpCode == OpCode.Move && instruction.Destination is LocalVariable
+                { Register.Name: "r0" }), Is.False,
+            "The native R0 argument staging move must be removed after its original helper is lowered.");
+        Assert.That(graph.Instructions.Any(instruction =>
+            instruction.OpCode == OpCode.ConditionalJump), Is.False);
+    }
+
+    [TestCase(0xBF, 1, 1)]
+    [TestCase(0xBE, 1, 2)]
+    public void KeepsGenericClassInitGuardWhenFlagLayoutOrMaskDoesNotMatch(
+        long flagOffset, int flagWidth, long maskValue)
+    {
+        var appContext = TestGameLoader.LoadSimple2019Game();
+        var representedType = appContext.Assemblies.SelectMany(assembly => assembly.Types).First();
+        var klass = Local("klass");
+        var flag = Local("hasCctor");
+        var masked = Local("masked");
+        var predicate = Local("hasCctorSet");
+        var nativeR0 = new LocalVariable("nativeR0", new Register(null, "r0"));
+        var merge = new Instruction(0, OpCode.Nop);
+        var flagLoad = new Instruction(0, OpCode.Move, flag,
+            new MemoryOperand(klass, null, flagOffset)) { MemoryAccessSize = flagWidth };
+        var classInitCall = new Instruction(0, OpCode.CallVoid,
+            RuntimeHelpersRunClassConstructorReference.Instance, representedType);
+        var graph = Build([
+            new Instruction(0, OpCode.Move, klass, new MemoryOperand(null, null, 0x5000)),
+            flagLoad,
+            new Instruction(0, OpCode.And, masked, flag, new Immediate(maskValue)),
+            new Instruction(0, OpCode.CheckNotEqual, predicate, masked, new Immediate(0)),
+            new Instruction(0, OpCode.ConditionalJump, merge, predicate),
+            new Instruction(0, OpCode.Move, nativeR0, klass),
+            classInitCall,
+            merge,
+            new Instruction(0, OpCode.Return),
+        ]);
+
+        Assert.That(MetadataResolver.TryRemoveVerifiedArmV7InitializedFlagGuard(
+            graph, classInitCall), Is.False);
+        Assert.That(graph.Instructions.Contains(flagLoad), Is.True);
+        Assert.That(graph.Instructions.Contains(classInitCall), Is.True);
+        Assert.That(graph.Instructions.Any(instruction =>
+            instruction.OpCode == OpCode.ConditionalJump), Is.True);
+    }
+
 }
