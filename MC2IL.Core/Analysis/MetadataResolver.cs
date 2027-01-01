@@ -511,7 +511,34 @@ public static class MetadataResolver
             return null;
 
         var indirect = libContext.GetAnyGlobalByAddress(indirectAddress);
-        return indirect != null && IsValidMetadataUsage(libContext, indirect) ? indirect : null;
+        if (indirect != null && IsValidMetadataUsage(libContext, indirect))
+            return indirect;
+
+        // FFNOVA's ARMv7 ELF has globals which point at an R_ARM_RELATIVE record
+        // in .rel.dyn; that record's r_offset is the actual IL2CPP metadata-usage
+        // slot. Resolve only the exact relative-relocation form (symbol index 0).
+        if (binary is LibMC2IL.Elf.ElfFile elf
+            && elf.TryResolveArmV7RelativeRelocationTarget(indirectAddress, out var relocationTarget))
+        {
+            var relocatedGlobal = libContext.GetAnyGlobalByAddress(relocationTarget);
+            if (relocatedGlobal != null && IsValidMetadataUsage(libContext, relocatedGlobal))
+                return relocatedGlobal;
+
+            // Some entries use r_offset as a pointer cell rather than the metadata
+            // usage slot itself. Follow one more pointer only when the resulting
+            // address independently resolves to a valid usage.
+            if (binary.TryMapVirtualAddressToRaw(relocationTarget, out var targetRaw)
+                && targetRaw >= 0
+                && targetRaw <= binary.RawLength - binary.PointerSizeBytes)
+            {
+                var relocatedPointer = binary.ReadPointerAtVirtualAddress(relocationTarget);
+                var relocatedIndirect = libContext.GetAnyGlobalByAddress(relocatedPointer);
+                if (relocatedIndirect != null && IsValidMetadataUsage(libContext, relocatedIndirect))
+                    return relocatedIndirect;
+            }
+        }
+
+        return null;
     }
 
     private static bool IsValidMetadataUsage(LibMC2ILContext libContext, MetadataUsage usage)
@@ -736,6 +763,22 @@ public static class MetadataResolver
                 continue;
 
             var usage = libContext.GetAnyGlobalByAddress(usageSlotAddress);
+            if (usage == null
+                && binary is LibMC2IL.Elf.ElfFile armElf
+                && armElf.TryResolveArmV7RelativeRelocationTarget(usageSlotAddress, out var relocationTarget))
+            {
+                usageSlotAddress = relocationTarget;
+                usage = libContext.GetAnyGlobalByAddress(usageSlotAddress);
+                if (usage == null
+                    && binary.TryMapVirtualAddressToRaw(usageSlotAddress, out var targetRaw)
+                    && targetRaw >= 0
+                    && targetRaw <= binary.RawLength - binary.PointerSizeBytes)
+                {
+                    var relocatedPointer = binary.ReadPointerAtVirtualAddress(usageSlotAddress);
+                    usage = libContext.GetAnyGlobalByAddress(relocatedPointer);
+                }
+            }
+
             if (usage == null || !IsValidMetadataUsage(libContext, usage))
                 continue;
 
