@@ -1060,7 +1060,6 @@ internal static class ClassHierarchyTestRecovery
             || startupThis == null
             || !exactNativeCallSite
             || call.Operands[1] is not LocalVariable previousReceiver
-            || previousReceiver.Type?.FullName == "COW.GameStartup"
             || call.Operands[0] is not MethodAnalysisContext checkAndAdjust
                 || !ProvenReceiverFreeCallChain(checkAndAdjust))
         {
