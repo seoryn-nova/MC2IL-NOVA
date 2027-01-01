@@ -77,4 +77,29 @@ public class ElfArmV7RelativeRelocationTests
             Is.False);
     }
 
+    [Test]
+    public void SelfRelocationRecordPointerRequiresMatchingSlotAndRelativeRecord()
+    {
+        var matching = new ElfRelEntry { Offset = 0x0409690Cu, Info = 0x17u };
+        var mismatchedSlot = new ElfRelEntry { Offset = 0x04096910u, Info = 0x17u };
+        var wrongType = new ElfRelEntry { Offset = 0x0409690Cu, Info = 0x03u };
+        var symbolReference = new ElfRelEntry { Offset = 0x0409690Cu, Info = 0x00000117u };
+
+        Assert.That(
+            ElfFile.IsArmV7SelfRelocationRecordPointer(0x0409690Cu, 0x040EAE80u, matching),
+            Is.True);
+        Assert.That(
+            ElfFile.IsArmV7SelfRelocationRecordPointer(0x0409690Cu, 0, matching),
+            Is.False);
+        Assert.That(
+            ElfFile.IsArmV7SelfRelocationRecordPointer(0x0409690Cu, 0x040EAE80u, mismatchedSlot),
+            Is.False);
+        Assert.That(
+            ElfFile.IsArmV7SelfRelocationRecordPointer(0x0409690Cu, 0x040EAE80u, wrongType),
+            Is.False);
+        Assert.That(
+            ElfFile.IsArmV7SelfRelocationRecordPointer(0x0409690Cu, 0x040EAE80u, symbolReference),
+            Is.False);
+    }
+
 }
