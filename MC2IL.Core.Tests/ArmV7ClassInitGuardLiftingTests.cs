@@ -492,6 +492,29 @@ public class ArmV7ClassInitGuardLiftingTests
         Assert.That(test.Branch.Operands, Is.EqualTo(new IOperand[] { test.Slow }));
     }
 
+    [Test]
+    public void AcceptsNamedR0RegisterWhenNumericRegisterIdIsHashed()
+    {
+        var test = BuildVerifiedInitializedFlagGuardGraph();
+        var r0 = new Register(null, "r0");
+        Assert.That(r0.Name, Is.EqualTo("r0"));
+        Assert.That(r0.Number, Is.Not.EqualTo(0),
+            "The real ARM lifter may create named registers with a hash-based numeric identifier.");
+
+        var stagedClass = new LocalVariable(
+            "stagedClass", r0, _appContext.SystemTypes.SystemObjectType);
+        var nativeArgumentMove = new Instruction(22, OpCode.Move, stagedClass, test.ClassPointer);
+        test.Slow.Instructions.Insert(0, nativeArgumentMove);
+        var classInitCall = test.Slow.Instructions.Single(instruction =>
+            instruction.Operands.FirstOrDefault() is RuntimeHelpersRunClassConstructorReference);
+
+        Assert.That(MetadataResolver.TryRemoveVerifiedArmV7InitializedFlagGuard(
+            test.Graph, classInitCall), Is.True);
+        Assert.That(test.Slow.Instructions, Does.Not.Contain(nativeArgumentMove));
+        Assert.That(test.Branch.OpCode, Is.EqualTo(OpCode.Jump));
+        Assert.That(test.Branch.Operands, Is.EqualTo(new IOperand[] { test.Slow }));
+    }
+
     [TestCase(false, true)]
     [TestCase(true, false)]
     public void RejectsStagingMoveUnlessItCopiesTheTestedClassIntoDeadR0(
