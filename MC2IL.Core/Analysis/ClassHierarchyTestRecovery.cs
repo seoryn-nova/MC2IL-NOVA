@@ -382,31 +382,9 @@ internal static class ClassHierarchyTestRecovery
         if (depthInstructions.Any(instruction => !IsPureRecoveryOperation(instruction)))
             return;
 
-        var targetClassLoads = depthInstructions.Where(instruction =>
-            instruction is
-            {
-                OpCode: OpCode.Move,
-                Operands: [LocalVariable targetClassLocal, TypeAnalysisContext targetType]
-            }
-            && targetType is
-            {
-                Definition: not null,
-                IsInterface: false,
-                IsValueType: false,
-                GenericParameters.Count: 0
-            }
-            && !targetType.IsDelegate
-            && depthInstructions.Any(candidate =>
-                ReferenceEquals(LoadBase(candidate, hierarchyDepthOffset, 1), targetClassLocal))).ToArray();
-
         var objectClassLoads = depthInstructions.Where(instruction =>
             LoadBase(instruction, 0, pointerSize) != null).ToArray();
-
-        if (targetClassLoads is not [var targetClassLoad]
-            || targetClassLoad.Operands is not
-                [LocalVariable targetClass, TypeAnalysisContext targetType]
-            || targetClassLoad.MemoryAccessSize is not (null or pointerSize)
-            || objectClassLoads is not [var objectClassLoad]
+        if (objectClassLoads is not [var objectClassLoad]
             || objectClassLoad.Destination is not LocalVariable objectClass)
             return;
 
@@ -415,13 +393,55 @@ internal static class ClassHierarchyTestRecovery
             || !IlGenerator.IsManagedReference(receiverType))
             return;
 
-        var targetDepthLoads = depthInstructions.Where(instruction =>
-            ReferenceEquals(LoadBase(instruction, hierarchyDepthOffset, 1), targetClass)).ToArray();
+        // In several lobby methods, typeof(T) is loaded in a dominating
+        // preheader, while the +0xB8 depth byte is read in the two-way block.
+        // Pair the depth load with the unique metadata type definition for that
+        // exact SSA class local across the whole method CFG.
+        var targetPairs = new List<(
+            Instruction DepthLoad,
+            LocalVariable ClassLocal,
+            Instruction TypeLoad,
+            TypeAnalysisContext Type)>();
+        foreach (var candidateDepthLoad in depthInstructions)
+        {
+            var candidateClass = LoadBase(candidateDepthLoad, hierarchyDepthOffset, 1);
+            if (candidateClass == null || ReferenceEquals(candidateClass, objectClass))
+                continue;
+
+            var typeDefinitions = graph.Instructions.Where(instruction =>
+                instruction.OpCode == OpCode.Move
+                && ReferenceEquals(instruction.Destination, candidateClass)
+                && instruction.Operands.Count == 2
+                && instruction.Operands[1] is TypeAnalysisContext
+                {
+                    Definition: not null,
+                    IsInterface: false,
+                    IsValueType: false,
+                    GenericParameters.Count: 0
+                } candidateType
+                && !candidateType.IsDelegate).ToArray();
+            if (typeDefinitions is not [var typeLoad]
+                || typeLoad.Operands[1] is not TypeAnalysisContext type)
+                continue;
+
+            targetPairs.Add((candidateDepthLoad, candidateClass, typeLoad, type));
+        }
+
+        if (targetPairs is not [var targetPair]
+            || targetPair.DepthLoad.MemoryAccessSize != 1)
+            return;
+
+        var targetDepthLoad = targetPair.DepthLoad;
+        var targetClass = targetPair.ClassLocal;
+        var targetClassLoad = targetPair.TypeLoad;
+        var targetType = targetPair.Type;
+        if (targetClassLoad.MemoryAccessSize is not (null or pointerSize)
+            || targetDepthLoad.Destination is not LocalVariable targetDepth)
+            return;
+
         var objectDepthLoads = depthInstructions.Where(instruction =>
             ReferenceEquals(LoadBase(instruction, hierarchyDepthOffset, 1), objectClass)).ToArray();
-        if (targetDepthLoads is not [var targetDepthLoad]
-            || targetDepthLoad.Destination is not LocalVariable targetDepth
-            || objectDepthLoads is not [var objectDepthLoad]
+        if (objectDepthLoads is not [var objectDepthLoad]
             || ReferenceEquals(targetDepthLoad, objectDepthLoad))
             return;
 
