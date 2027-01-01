@@ -803,7 +803,7 @@ internal static class ClassHierarchyTestRecovery
             && instruction.OpCode == OpCode.CallVoid
             && instruction.NativeAddress == 0x010E8850UL
             && instruction.Operands.Count == 2
-            && instruction.Operands[0] switch
+            && (instruction.Operands[0] switch
             {
                 Immediate immediate => (immediate.UnsignedValue & ~1UL) == targetPointer,
                 MethodAnalysisContext resolved =>
@@ -812,7 +812,7 @@ internal static class ClassHierarchyTestRecovery
                     && resolved.DeclaringType?.FullName == "COW.GameStartup"
                     && !resolved.IsStatic,
                 _ => false
-            }).ToArray();
+            })).ToArray();
 
         var native = ArmV7Utils.Decode(method.AppContext, method.UnderlyingPointer, method.RawBytes);
         static string Normalize(string operand) =>
@@ -867,7 +867,7 @@ internal static class ClassHierarchyTestRecovery
             return aliases;
         }
 
-        static bool HasNoReceiverUses(MethodAnalysisContext target)
+        bool HasNoReceiverUses(MethodAnalysisContext target)
         {
             if (target.IsStatic || !AnalyzeOnce(target))
                 return false;
