@@ -226,72 +226,61 @@ public sealed class ElfFile : ElfStyleRelocationsBinary
     }
 
     /// <summary>
-    /// Resolves an ARMv7 pointer which refers to either word of an R_ARM_RELATIVE
-    /// record in .rel.dyn. Some Unity 2018.4 IL2CPP metadata slots point at these
-    /// records instead of directly at their relocation target slot.
+    /// Confirms that an absolute ARMv7 address is the destination slot (r_offset)
+    /// of exactly one symbol-free R_ARM_RELATIVE entry in .rel.dyn.
+    /// The input is not an address of the relocation record itself.
     /// </summary>
-    public bool TryResolveArmV7RelativeRelocationTarget(ulong recordWordAddress, out ulong targetAddress)
+    public bool TryResolveArmV7RelativeRelocationTarget(ulong targetSlotAddress, out ulong targetAddress)
     {
         targetAddress = 0;
         if (!is32Bit || _elfHeader?.Machine != (ushort)ElfMachine.EM_ARM)
             return false;
 
         var section = _elfSectionHeaderEntries.FirstOrDefault(entry => entry.Name == ".rel.dyn");
-        if (section == null || section.Size < (ulong)ElfRelEntry.StructSize32Bit || _globalOffset < 0)
+        if (section == null
+            || section.Size < (ulong)ElfRelEntry.StructSize32Bit
+            || section.Size % (ulong)ElfRelEntry.StructSize32Bit != 0
+            || section.RawAddress > long.MaxValue)
             return false;
 
-        // The original FF 1.62.2 ELF has image-relative PT_LOAD addresses, while
-        // native/decompiler references can contain Android's 0x04000000 load bias.
-        // Match direct ELF VAs first, then the ELF's global offset, and only then the
-        // known Android ARMv7 load-bias candidate used by the independent audit tool.
-        var sectionStarts = new HashSet<ulong> { section.VirtualAddress };
-        if (_globalOffset >= 0)
-            sectionStarts.Add(checked((ulong)_globalOffset + section.VirtualAddress));
-        sectionStarts.Add(checked(0x04000000UL + section.VirtualAddress));
-        if (section.RawAddress != section.VirtualAddress)
-            sectionStarts.Add(checked(0x04000000UL + section.RawAddress));
+        var entryCount = section.Size / (ulong)ElfRelEntry.StructSize32Bit;
+        if (entryCount > int.MaxValue)
+            return false;
 
-        ulong relativeOffset = 0;
-        var mapped = false;
-        foreach (var sectionStart in sectionStarts)
+        var entries = ReadReadableArrayAtRawAddr<ElfRelEntry>(
+            checked((long)section.RawAddress), checked((int)entryCount));
+        return TryFindArmV7RelativeRelocationTarget(entries, targetSlotAddress, out targetAddress);
+    }
+
+    /// <summary>
+    /// Matches the relocation destination address against r_offset, not against
+    /// the in-memory address of a .rel.dyn record. This distinction matters for
+    /// FF 1.62.2: native static slots such as 0x0404C344 are r_offset values.
+    /// </summary>
+    public static bool TryFindArmV7RelativeRelocationTarget(
+        IEnumerable<ElfRelEntry> entries, ulong targetSlotAddress, out ulong targetAddress)
+    {
+        targetAddress = 0;
+        ElfRelEntry? match = null;
+        foreach (var entry in entries)
         {
-            if (recordWordAddress < sectionStart)
+            if (entry.Offset != targetSlotAddress || !IsArmV7RelativeRelocationInfo(entry.Info))
                 continue;
 
-            var candidateOffset = recordWordAddress - sectionStart;
-            if (candidateOffset >= section.Size)
-                continue;
-
-            relativeOffset = candidateOffset;
-            mapped = true;
-            break;
+            // Duplicate matching relocation destinations are ambiguous. Keep the
+            // resolver fail-closed rather than selecting an arbitrary record.
+            if (match != null)
+                return false;
+            match = entry;
         }
 
-        if (!mapped)
+        if (match == null)
             return false;
 
-        var wordOffset = relativeOffset % (ulong)ElfRelEntry.StructSize32Bit;
-        // Callers may hold a pointer to r_offset or to r_info, but not an arbitrary
-        // byte inside the relocation record.
-        if (wordOffset is not (0 or sizeof(uint)))
-            return false;
-
-        var recordIndex = relativeOffset / (ulong)ElfRelEntry.StructSize32Bit;
-        var rawRecordAddress = checked(section.RawAddress + recordIndex * (ulong)ElfRelEntry.StructSize32Bit);
-        if (rawRecordAddress > long.MaxValue)
-            return false;
-
-        var record = ReadReadableArrayAtRawAddr<ElfRelEntry>(checked((long)rawRecordAddress), 1).Single();
-        if (!IsArmV7RelativeRelocationInfo(record.Info) || record.Offset == 0)
-            return false;
-
-        targetAddress = record.Offset;
+        targetAddress = match.Offset;
         return true;
     }
 
-    public static bool IsArmV7RelativeRelocationInfo(ulong info)
-        => (info & 0xFF) == (uint)ElfRelocationType.R_ARM_RELATIVE
-            && (info >> 8) == 0;
 
     public string? GetArm64PltImport(ulong address)
     {
