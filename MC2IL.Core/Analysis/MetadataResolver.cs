@@ -2791,6 +2791,24 @@ public static class MetadataResolver
         var rewrittenGenericClassInitCalls = new List<Instruction>();
         foreach (var instruction in method.ControlFlowGraph.Instructions.ToArray())
         {
+            // ResolveCalls may already have converted the exact fingerprinted
+            // 0x75B2C8 generic-class helper into this managed external reference.
+            // It no longer carries an Immediate ARM target, so collect it here too;
+            // otherwise the verified +0xBE has_cctor guard remains even though
+            // its only slow-path call has already been safely lowered.
+            if (instruction is
+                {
+                    OpCode: OpCode.CallVoid,
+                    Operands:
+                    [
+                        RuntimeHelpersRunClassConstructorReference,
+                        TypeAnalysisContext
+                    ]
+                })
+            {
+                rewrittenGenericClassInitCalls.Add(instruction);
+                continue;
+            }
             if (instruction.OpCode is not (OpCode.Call or OpCode.CallVoid)
                 || instruction.Operands.Count == 0
                 || instruction.Operands[0] is not Immediate target
