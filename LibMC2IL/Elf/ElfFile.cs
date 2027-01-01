@@ -23,6 +23,9 @@ public sealed class ElfFile : ElfStyleRelocationsBinary
     private readonly Dictionary<ulong, ElfSymbolTableEntry> _exportAddressTable = new();
     private readonly Dictionary<ulong, string> _arm64PltImports = new();
     private List<long>? _initializerPointers;
+    private readonly object _armV7RelativeRelocationTargetsLock = new();
+    private HashSet<ulong>? _armV7RelativeRelocationTargets;
+    private HashSet<ulong>? _ambiguousArmV7RelativeRelocationTargets;
 
     private long _globalOffset;
 
@@ -236,20 +239,54 @@ public sealed class ElfFile : ElfStyleRelocationsBinary
         if (!is32Bit || _elfHeader?.Machine != (ushort)ElfMachine.EM_ARM)
             return false;
 
-        var section = _elfSectionHeaderEntries.FirstOrDefault(entry => entry.Name == ".rel.dyn");
-        if (section == null
-            || section.Size < (ulong)ElfRelEntry.StructSize32Bit
-            || section.Size % (ulong)ElfRelEntry.StructSize32Bit != 0
-            || section.RawAddress > long.MaxValue)
+        HashSet<ulong> targets;
+        HashSet<ulong> ambiguous;
+        lock (_armV7RelativeRelocationTargetsLock)
+        {
+            if (_armV7RelativeRelocationTargets == null
+                || _ambiguousArmV7RelativeRelocationTargets == null)
+            {
+                var resolvedTargets = new HashSet<ulong>();
+                var duplicateTargets = new HashSet<ulong>();
+                var section = _elfSectionHeaderEntries.FirstOrDefault(entry => entry.Name == ".rel.dyn");
+                if (section != null
+                    && section.Size >= (ulong)ElfRelEntry.StructSize32Bit
+                    && section.Size % (ulong)ElfRelEntry.StructSize32Bit == 0
+                    && section.RawAddress <= (ulong)_raw.Length
+                    && section.Size <= (ulong)_raw.Length - section.RawAddress)
+                {
+                    var entryCount = section.Size / (ulong)ElfRelEntry.StructSize32Bit;
+                    if (entryCount <= int.MaxValue)
+                    {
+                        var entries = ReadReadableArrayAtRawAddr<ElfRelEntry>(
+                            checked((long)section.RawAddress), checked((int)entryCount));
+                        foreach (var entry in entries)
+                        {
+                            if (!IsArmV7RelativeRelocationInfo(entry.Info))
+                                continue;
+
+                            if (!resolvedTargets.Add(entry.Offset))
+                                duplicateTargets.Add(entry.Offset);
+                        }
+                    }
+                }
+
+                // Cache one compact index per ELF image. Metadata resolution asks
+                // about many slots; reparsing 700k+ .rel.dyn entries per operand is
+                // both wasteful and unnecessary.
+                _armV7RelativeRelocationTargets = resolvedTargets;
+                _ambiguousArmV7RelativeRelocationTargets = duplicateTargets;
+            }
+
+            targets = _armV7RelativeRelocationTargets;
+            ambiguous = _ambiguousArmV7RelativeRelocationTargets;
+        }
+
+        if (!targets.Contains(targetSlotAddress) || ambiguous.Contains(targetSlotAddress))
             return false;
 
-        var entryCount = section.Size / (ulong)ElfRelEntry.StructSize32Bit;
-        if (entryCount > int.MaxValue)
-            return false;
-
-        var entries = ReadReadableArrayAtRawAddr<ElfRelEntry>(
-            checked((long)section.RawAddress), checked((int)entryCount));
-        return TryFindArmV7RelativeRelocationTarget(entries, targetSlotAddress, out targetAddress);
+        targetAddress = targetSlotAddress;
+        return true;
     }
 
     /// <summary>
