@@ -936,24 +936,84 @@ public static class LocalVariables
     }
 
     // An integer operand makes the result an integer. Excludes bool operands so flag logic stays boolean.
-    private static bool PropagateIntegerResult(Instruction instruction, MethodAnalysisContext method)
+    internal static bool PropagateIntegerResult(Instruction instruction, MethodAnalysisContext method)
     {
-        if (instruction.Operands[0] is not LocalVariable { Type: null } destination)
+        if (instruction.Operands[0] is not LocalVariable destination)
+            return false;
+
+        var staleReferenceType = destination.Type is { } priorType
+            && IsRefinableStaleArithmeticReference(priorType);
+        if (destination.Type != null && !staleReferenceType)
             return false;
 
         if (instruction.OperandWidth == 64)
         {
+            TypeAnalysisContext? wideResult = null;
             if (instruction.OpCode is OpCode.ShiftLeft or OpCode.ShiftRight or OpCode.ShiftRightUnsigned)
-                return SetTypeIfUnknown(destination, method.AppContext.SystemTypes.SystemInt64Type);
-            if (instruction is { OpCode: OpCode.Or, Operands: [_, _, Immediate] })
-                return SetTypeIfUnknown(destination, method.AppContext.SystemTypes.SystemUInt64Type);
+                wideResult = method.AppContext.SystemTypes.SystemInt64Type;
+            else if (instruction is { OpCode: OpCode.Or, Operands: [_, _, Immediate] })
+                wideResult = method.AppContext.SystemTypes.SystemUInt64Type;
+
+            if (wideResult != null)
+                return SetOrRefineType(destination, wideResult, staleReferenceType);
         }
 
-        for (var i = 1; i < instruction.Operands.Count; i++)
-            if (IntegerResultType(instruction.Operands[i], method) is { } integerType)
-                return SetTypeIfUnknown(destination, integerType);
+        if (!staleReferenceType)
+        {
+            for (var i = 1; i < instruction.Operands.Count; i++)
+                if (IntegerResultType(instruction.Operands[i], method) is { } integerType)
+                    return SetTypeIfUnknown(destination, integerType);
 
-        return false;
+            return false;
+        }
+
+        // An ordinary object/ref local can be a stale ARM register type. Reclassify it
+        // only when every non-constant operand is a proven integer of a compatible
+        // promoted type; do not infer through unknowns, Boolean flags, pointers or refs.
+        TypeAnalysisContext? resultType = null;
+        var valueOperandIndex = instruction.OpCode is OpCode.ShiftLeft or OpCode.ShiftRight
+            or OpCode.ShiftRightUnsigned ? 1 : -1;
+        for (var i = 1; i < instruction.Operands.Count; i++)
+        {
+            var operand = instruction.Operands[i];
+            if (operand is Immediate)
+                continue;
+
+            var integerType = IntegerResultType(operand, method);
+            if (integerType == null)
+                return false;
+
+            if (valueOperandIndex == i)
+            {
+                resultType = integerType;
+                continue;
+            }
+
+            // Shift-count operands are Int32 regardless of the shifted value width.
+            if (valueOperandIndex >= 0)
+            {
+                if (integerType.FullName != "System.Int32")
+                    return false;
+                continue;
+            }
+
+            if (resultType != null && !ReferenceEquals(resultType, integerType))
+                return false;
+            resultType ??= integerType;
+        }
+
+        return resultType != null && SetOrRefineType(destination, resultType, staleReferenceType);
+    }
+
+    private static bool SetOrRefineType(
+        LocalVariable destination, TypeAnalysisContext type, bool staleReferenceType)
+    {
+        if (staleReferenceType)
+        {
+            destination.Type = type;
+            return true;
+        }
+        return SetTypeIfUnknown(destination, type);
     }
 
     // Integer arithmetic often has an unknown accumulator on one side and a resolved field or
@@ -1174,7 +1234,7 @@ public static class LocalVariables
             && SetBooleanType();
     }
 
-    private static bool PropagateNumericConversion(Instruction instruction, SystemTypesContext types)
+    internal static bool PropagateNumericConversion(Instruction instruction, SystemTypesContext types)
     {
         if (instruction.Operands is not [var destinationOperand, var sourceOperand, NumericConversion conversion])
             return false;
@@ -1184,8 +1244,12 @@ public static class LocalVariables
         var changed = false;
         if (sourceOperand is LocalVariable source)
             changed |= SetTypeIfUnknown(source, sourceType);
-        if (destinationOperand is LocalVariable destination)
-            changed |= SetTypeIfUnknown(destination, destinationType);
+        if (destinationOperand is LocalVariable destination && destinationType != null)
+        {
+            var staleReferenceType = destination.Type is { } priorType
+                && IsRefinableStaleArithmeticReference(priorType);
+            changed |= SetOrRefineType(destination, destinationType, staleReferenceType);
+        }
         return changed;
     }
 
