@@ -103,6 +103,41 @@ public class IntegerArithmeticTypeRefinementTests
     }
 
     [Test]
+    public void DeclaredCallResultRefinesStaleObjectLocalToInt32()
+    {
+        var destination = new LocalVariable("returnValue", new Register(null, "r0"), Types.SystemObjectType);
+
+        var changed = LocalVariables.PropagateCallResultType(destination, Types.SystemInt32Type);
+
+        Assert.That(changed, Is.True);
+        Assert.That(destination.Type, Is.SameAs(Types.SystemInt32Type));
+    }
+
+    [Test]
+    public void DeclaredCallResultRefinesStaleObjectLocalToBoolean()
+    {
+        var destination = new LocalVariable("returnValue", new Register(null, "r0"), Types.SystemObjectType);
+
+        var changed = LocalVariables.PropagateCallResultType(destination, Types.SystemBooleanType);
+
+        Assert.That(changed, Is.True);
+        Assert.That(destination.Type, Is.SameAs(Types.SystemBooleanType));
+    }
+
+    [Test]
+    public void DeclaredCallResultDoesNotReplaceSyntheticRuntimeClassHandle()
+    {
+        var runtimeClass = new RuntimeClassTypeAnalysisContext(
+            Types.SystemObjectType, Types.SystemObjectType.DeclaringAssembly);
+        var destination = new LocalVariable("returnValue", new Register(null, "r0"), runtimeClass);
+
+        var changed = LocalVariables.PropagateCallResultType(destination, Types.SystemInt32Type);
+
+        Assert.That(changed, Is.False);
+        Assert.That(destination.Type, Is.SameAs(runtimeClass));
+    }
+
+    [Test]
     public void RefinesStaleManagedReferenceWhenBothArithmeticInputsAreProvenInt32()
     {
         var destination = new LocalVariable("r0", new Register(null, "r0"), Types.SystemObjectType);
