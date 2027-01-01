@@ -13,7 +13,7 @@ public class ArmV7VmovCorePairTests
     private static readonly ApplicationAnalysisContext App = TestGameLoader.LoadSimple2019Game();
     private static readonly SystemTypesContext Types = App.SystemTypes;
 
-    private sealed class SyntheticMethod
+    private sealed class SyntheticMethod()
         : MethodAnalysisContext(null, App.SystemTypes.SystemObjectType)
     {
         public override ulong UnderlyingPointer => 0x1000;
