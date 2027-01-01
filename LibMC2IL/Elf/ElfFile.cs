@@ -257,7 +257,7 @@ public sealed class ElfFile : ElfStyleRelocationsBinary
         if (rawRecordAddress > long.MaxValue)
             return false;
 
-        var record = ReadReadableArrayAtRawAddr<ElfRelEntry>(rawRecordAddress, 1).Single();
+        var record = ReadReadableArrayAtRawAddr<ElfRelEntry>(checked((long)rawRecordAddress), 1).Single();
         if (!IsArmV7RelativeRelocationInfo(record.Info) || record.Offset == 0)
             return false;
 
