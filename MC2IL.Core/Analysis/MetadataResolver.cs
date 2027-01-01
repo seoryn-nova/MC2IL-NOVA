@@ -345,6 +345,28 @@ public static class MetadataResolver
                     ? null
                     : ResolveMetadataGlobalAtAddress(libContext, address, isLocalMoveSource);
 
+                // FF 1.62.2 contains exact static pointer cells whose relocated value
+                // is the address of their own R_ARM_RELATIVE record in .rel.dyn.
+                // When the record's r_offset and r_info both match, the loaded value
+                // is a native pointer to an ELF relocation record, not System.Object.
+                // This proof repairs stale ARMv7 object locals without guessing from
+                // pointer width alone; all nonmatching addresses remain unchanged.
+                if (metadataGlobal == null
+                    && isLocalMoveSource
+                    && operand is MemoryOperand { Base: null, Index: null, Scale: 0 }
+                    && instruction.MemoryAccessSize == method.AppContext.Binary.PointerSizeBytes
+                    && instruction.Operands[0] is LocalVariable relocationRecordPointer
+                    && (relocationRecordPointer.Type == null
+                        || relocationRecordPointer.Type.FullName == "System.Object")
+                    && method.AppContext.Binary is LibMC2IL.Elf.ElfFile armElf
+                    && armElf.TryResolveArmV7SelfRelocationRecordPointer(address))
+                {
+                    relocationRecordPointer.Type = method.AppContext.SystemTypes.SystemIntPtrType;
+                    TraceFfnovaFieldResolution(method,
+                        $"RELATIVE_RECORD_POINTER slot=0x{address:X}; local={relocationRecordPointer.Name}; type=System.IntPtr");
+                    continue;
+                }
+
                 // String/type/field globals are handled for the established Move-local pattern.
                 // A direct delegate pointer argument is only meaningful as a method metadata global.
                 if (isLocalMoveSource)
