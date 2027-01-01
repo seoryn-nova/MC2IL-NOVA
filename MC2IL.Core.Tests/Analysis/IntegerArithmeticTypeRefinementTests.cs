@@ -148,4 +148,55 @@ public class IntegerArithmeticTypeRefinementTests
         Assert.That(destination.Type, Is.SameAs(runtimeClass));
     }
 
+
+    [Test]
+    public void RefinesArithmeticResultWhenAddingCanonicalBooleanFlag()
+    {
+        var destination = new LocalVariable("result", new Register(null, "r0"), Types.SystemObjectType);
+        var integer = new LocalVariable("integer", new Register(null, "r4"), Types.SystemInt32Type);
+        var flag = new LocalVariable("flag", new Register(null, "r5"), Types.SystemBooleanType);
+        var add = new Instruction(0, OpCode.Add, destination, integer, flag) { OperandWidth = 32 };
+
+        Assert.That(LocalVariables.PropagateIntegerArithmetic(add, Method), Is.True);
+        Assert.That(destination.Type, Is.SameAs(Types.SystemInt32Type));
+    }
+
+    [Test]
+    public void RefinesArithmeticResultWhenSubtractingCanonicalBooleanFlag()
+    {
+        var destination = new LocalVariable("result", new Register(null, "r0"));
+        var integer = new LocalVariable("integer", new Register(null, "r4"), Types.SystemInt32Type);
+        var flag = new LocalVariable("flag", new Register(null, "r5"), Types.SystemBooleanType);
+        var subtract = new Instruction(0, OpCode.Subtract, destination, integer, flag) { OperandWidth = 32 };
+
+        Assert.That(LocalVariables.PropagateIntegerArithmetic(subtract, Method), Is.True);
+        Assert.That(destination.Type, Is.SameAs(Types.SystemInt32Type));
+    }
+
+    [Test]
+    public void DoesNotInferBooleanArithmeticResultWhenOtherInputIsUnknown()
+    {
+        var destination = new LocalVariable("result", new Register(null, "r0"), Types.SystemObjectType);
+        var flag = new LocalVariable("flag", new Register(null, "r4"), Types.SystemBooleanType);
+        var unknown = new LocalVariable("unknown", new Register(null, "r5"));
+        var add = new Instruction(0, OpCode.Add, destination, flag, unknown) { OperandWidth = 32 };
+
+        Assert.That(LocalVariables.PropagateIntegerArithmetic(add, Method), Is.False);
+        Assert.That(destination.Type, Is.SameAs(Types.SystemObjectType));
+    }
+
+    [Test]
+    public void PostSsaRefinementAcceptsKnownBooleanAndInt32Operands()
+    {
+        var destination = new LocalVariable("result", new Register(null, "r0"), Types.SystemObjectType);
+        var integer = new LocalVariable("integer", new Register(null, "r4"), Types.SystemInt32Type);
+        var flag = new LocalVariable("flag", new Register(null, "r5"), Types.SystemBooleanType);
+        var add = new Instruction(0, OpCode.Add, destination, integer, flag) { OperandWidth = 32 };
+
+        var refined = LocalVariables.RefineProvenIntegerArithmeticAfterSsa(
+            new List<Instruction> { add }, Method);
+
+        Assert.That(refined, Is.EqualTo(1));
+        Assert.That(destination.Type, Is.SameAs(Types.SystemInt32Type));
+    }
 }
