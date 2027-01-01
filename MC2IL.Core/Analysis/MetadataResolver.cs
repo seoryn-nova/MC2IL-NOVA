@@ -2765,7 +2765,7 @@ public static class MetadataResolver
         foreach (var classInitCall in rewrittenGenericClassInitCalls)
         {
             var removedGuard = TryRemoveVerifiedArmV7InitializedFlagGuard(
-                cfg, classInitCall, method.ShouldTraceFfnovaSemantic);
+                cfg, classInitCall, method);
             if (method.ShouldTraceFfnovaSemantic)
                 Console.WriteLine(
                     $"[ARMV7_INITIALIZED_FLAG_GUARD] method={method.FullName}; "
