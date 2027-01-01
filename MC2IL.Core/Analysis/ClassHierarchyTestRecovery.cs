@@ -28,7 +28,7 @@ internal static class ClassHierarchyTestRecovery
 
             // COWGameEntry.Awake uses a direct Il2CppClass* equality check
             // before throwing for a failed ShaderVariantCollection cast.
-            RecoverArmV7AwakeShaderCollectionCast(method, graph);
+            RecoverArmV7KnownDirectRuntimeTypeCasts(method, graph);
             return;
         }
 
@@ -324,12 +324,22 @@ internal static class ClassHierarchyTestRecovery
             }
     }
 
-    private static void RecoverArmV7AwakeShaderCollectionCast(
+    private static void RecoverArmV7KnownDirectRuntimeTypeCasts(
         MethodAnalysisContext method, ISILControlFlowGraph graph)
     {
-        if ((method.UnderlyingPointer & ~1UL) != 0x00A11110UL
-            || method.AppContext.MetadataVersion != 24.1f
+        if (method.AppContext.MetadataVersion != 24.1f
             || method.AppContext.InstructionSet is not ArmV7InstructionSet)
+            return;
+
+        var nativeMethodPointer = method.UnderlyingPointer & ~1UL;
+        var expectedTargetType = nativeMethodPointer switch
+        {
+            0x00A11110UL => "UnityEngine.ShaderVariantCollection",
+            0x010E85FCUL or 0x010E93C4UL => "UnityEngine.GameObject",
+            _ => null
+        };
+        var isStartupGameObjectCast = nativeMethodPointer is 0x010E85FCUL or 0x010E93C4UL;
+        if (expectedTargetType == null)
             return;
 
         var candidates = new List<(Block Block, Instruction ClassLoad, Instruction Comparison,
@@ -351,9 +361,10 @@ internal static class ClassHierarchyTestRecovery
                 || classPointer.Type is not RuntimeClassTypeAnalysisContext runtimeClass
                 || !IlGenerator.IsManagedReference(receiver.Type)
                 || !MetadataResolver.IsSameType(runtimeClass.RepresentedType, receiver.Type)
-                || !TryGetAwakeRuntimeTypeComparison(comparison, classPointer,
+                || !TryGetDirectRuntimeTypeComparison(comparison, classPointer,
                     out var condition, out var targetType)
-                || targetType.FullName != "UnityEngine.ShaderVariantCollection"
+                || targetType.FullName != expectedTargetType
+                || isStartupGameObjectCast && !targetType.IsSealed
                 || branch is not
                     { OpCode: OpCode.ConditionalJump, Operands: [Block success, LocalVariable branchCondition] }
                 || !ReferenceEquals(branchCondition, condition)
@@ -368,7 +379,7 @@ internal static class ClassHierarchyTestRecovery
         if (candidates.Count != 1)
         {
             if (candidates.Count != 0)
-                Console.WriteLine($"[FFNOVA_AWAKE_SHADER_CAST_REJECT] pointer=0x{(method.UnderlyingPointer & ~1UL):X8}; expectedOneExactBlock={candidates.Count}");
+                Console.WriteLine($"[FFNOVA_DIRECT_RUNTIME_CAST_REJECT] pointer=0x{nativeMethodPointer:X8}; target={expectedTargetType}; candidates={candidates.Count}");
             return;
         }
 
@@ -378,9 +389,9 @@ internal static class ClassHierarchyTestRecovery
                 candidate.Failure, candidate.Failure,
                 candidate.TargetType, out var detail))
         {
-            Console.WriteLine($"[FFNOVA_AWAKE_SHADER_CAST_REJECT] pointer=0x{(method.UnderlyingPointer & ~1UL):X8}; {detail}");
+            Console.WriteLine($"[FFNOVA_DIRECT_RUNTIME_CAST_REJECT] pointer=0x{nativeMethodPointer:X8}; target={candidate.TargetType.FullName}; {detail}");
             method.AnalysisWarnings.Add(
-                $"FFNOVA_ARMV7_AWAKE_SHADER_CAST_REJECTED Method={method.FullNameWithSignature} {detail}");
+                $"FFNOVA_ARMV7_DIRECT_RUNTIME_CAST_REJECTED Method={method.FullNameWithSignature} {detail}");
             return;
         }
 
@@ -389,11 +400,12 @@ internal static class ClassHierarchyTestRecovery
         DeadCodeEliminator.Run(graph, new HashSet<Instruction> { candidate.ClassLoad });
 
         Console.WriteLine(
-            $"[FFNOVA_AWAKE_SHADER_CAST_REWRITE] receiver={candidate.Receiver.Name}; "
-            + $"target={candidate.TargetType.FullName}; failure=B{candidate.Failure.ID}; {detail}");
+            $"[FFNOVA_DIRECT_RUNTIME_CAST_REWRITE] pointer=0x{nativeMethodPointer:X8}; "
+            + $"receiver={candidate.Receiver.Name}; target={candidate.TargetType.FullName}; "
+            + $"failure=B{candidate.Failure.ID}; {detail}");
     }
 
-    private static bool TryGetAwakeRuntimeTypeComparison(
+    private static bool TryGetDirectRuntimeTypeComparison(
         Instruction instruction,
         LocalVariable classPointer,
         out LocalVariable condition,
@@ -448,9 +460,11 @@ internal static class ClassHierarchyTestRecovery
         var isOriginalLoadPendingGame = nativeMethodPointer == 0x01F640F4UL;
         var isOriginalAwakeShaderCast = nativeMethodPointer == 0x00A11110UL
             && targetType.FullName == "UnityEngine.ShaderVariantCollection";
+        var isOriginalStartupGameObjectCast = nativeMethodPointer is 0x010E85FCUL or 0x010E93C4UL
+            && targetType.FullName == "UnityEngine.GameObject" && targetType.IsSealed;
         if (method.AppContext.MetadataVersion != 24.1f
             || method.AppContext.InstructionSet is not ArmV7InstructionSet
-            || !isOriginalLoadPendingGame && !isOriginalAwakeShaderCast)
+            || !isOriginalLoadPendingGame && !isOriginalAwakeShaderCast && !isOriginalStartupGameObjectCast)
         {
             detail = "method is not one of the exact supported Free Fire 1.62.2 ARMv7 cast bodies";
             return false;
@@ -678,8 +692,36 @@ internal static class ClassHierarchyTestRecovery
             factoryResult = nativeFactoryResult;
         }
 
-        if (builder.Operands.Count <= 2
-            || builder.Operands[2] is not AddressOf { Target: LocalVariable messageStorage }
+        var messageStorage = builder.Operands.Count > 2
+            && builder.Operands[2] is AddressOf { Target: LocalVariable builderStorage }
+                ? builderStorage
+                : null;
+        LocalVariable? cleanupStorage = null;
+        if (cleanup.Operands.Count > 2)
+        {
+            if (cleanup.Operands[2] is AddressOf { Target: LocalVariable directCleanupStorage })
+            {
+                cleanupStorage = directCleanupStorage;
+            }
+            else if (cleanup.Operands[2] is LocalVariable cleanupAddressLocal)
+            {
+                var addressDefinitions = graph.Instructions
+                    .Where(instruction => ReferenceEquals(instruction.Destination, cleanupAddressLocal))
+                    .ToArray();
+                if (addressDefinitions is
+                    [ { OpCode: OpCode.Move, Operands: [_, AddressOf { Target: LocalVariable addressTarget }] } ])
+                    cleanupStorage = addressTarget;
+            }
+        }
+        var knownOriginalAwakeStorage = isOriginalAwakeShaderCast
+            && cleanupStorage != null && messageStorage != null
+            && IsOriginalAwakeMessageStackSlot(cleanupStorage)
+            && IsOriginalAwakeMessageStackSlot(messageStorage);
+        var knownStartupStorage = isOriginalStartupGameObjectCast
+            && cleanupStorage != null && messageStorage != null
+            && IsOriginalGameStartupMessageStackSlot(nativeMethodPointer, cleanupStorage)
+            && IsOriginalGameStartupMessageStackSlot(nativeMethodPointer, messageStorage);
+        if (messageStorage == null
             || (!preRecoveredFactory
                 && (factoryOperation.Operands.Count <= 2
                     || !ReferenceEquals(factoryOperation.Operands[2], messageStorage)
@@ -689,13 +731,10 @@ internal static class ClassHierarchyTestRecovery
             || (preRecoveredRaiser
                 ? raiser.Operands.Count != 1 || !ReferenceEquals(raiser.Operands[0], factoryResult)
                 : raiser.Operands.Count <= 2 || !ReferenceEquals(raiser.Operands[2], factoryResult))
-            || cleanup.Operands.Count <= 2
-            || cleanup.Operands[2] is not AddressOf { Target: LocalVariable cleanupStorage }
+            || cleanupStorage == null
             || !(ReferenceEquals(cleanupStorage, messageStorage)
-                || isOriginalAwakeShaderCast
-                    && IsOriginalAwakeMessageStackSlot(cleanupStorage)
-                    && IsOriginalAwakeMessageStackSlot(messageStorage))
-            || isOriginalAwakeShaderCast
+                || knownOriginalAwakeStorage || knownStartupStorage)
+            || (isOriginalAwakeShaderCast || isOriginalStartupGameObjectCast)
                 && !builder.Operands.OfType<TypeAnalysisContext>().Any(factoryTarget =>
                     MetadataResolver.IsSameType(factoryTarget, targetType)))
         {
@@ -786,6 +825,26 @@ internal static class ClassHierarchyTestRecovery
         }
 
         return string.Join(" -> ", descriptions);
+    }
+
+    private static bool IsOriginalGameStartupMessageStackSlot(ulong nativeMethodPointer, LocalVariable local)
+    {
+        var expectedSlot = nativeMethodPointer switch
+        {
+            0x010E85FCUL => "stack_-1C",
+            0x010E93C4UL => "stack_-24",
+            _ => null
+        };
+        if (expectedSlot == null)
+            return false;
+
+        var name = local.Register.Name;
+        var version = name.LastIndexOf("_v", StringComparison.Ordinal);
+        if (version > 0
+            && version + 2 < name.Length
+            && name[(version + 2)..].All(char.IsDigit))
+            name = name[..version];
+        return string.Equals(name, expectedSlot, StringComparison.Ordinal);
     }
 
     private static bool IsOriginalAwakeMessageStackSlot(LocalVariable local)
