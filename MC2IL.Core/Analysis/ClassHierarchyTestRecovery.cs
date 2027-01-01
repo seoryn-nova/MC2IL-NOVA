@@ -1691,26 +1691,29 @@ internal static class ClassHierarchyTestRecovery
             factoryResult = nativeFactoryResult;
         }
 
+        LocalVariable? ResolveStackAddress(IOperand? operand)
+        {
+            if (operand is AddressOf { Target: LocalVariable directStorage })
+                return directStorage;
+            if (operand is not LocalVariable addressLocal)
+                return null;
+
+            var addressDefinitions = graph.Instructions
+                .Where(instruction => ReferenceEquals(instruction.Destination, addressLocal))
+                .ToArray();
+            return addressDefinitions is
+                [ { OpCode: OpCode.Move, Operands: [_, AddressOf { Target: LocalVariable addressTarget }] } ]
+                    ? addressTarget
+                    : null;
+        }
+
         var messageStorage = builder.Operands.Count > 2
-            && builder.Operands[2] is AddressOf { Target: LocalVariable builderStorage }
-                ? builderStorage
-                : null;
+            ? ResolveStackAddress(builder.Operands[2])
+            : null;
         LocalVariable? cleanupStorage = null;
         if (cleanup != null && cleanup.Operands.Count > 2)
         {
-            if (cleanup.Operands[2] is AddressOf { Target: LocalVariable directCleanupStorage })
-            {
-                cleanupStorage = directCleanupStorage;
-            }
-            else if (cleanup.Operands[2] is LocalVariable cleanupAddressLocal)
-            {
-                var addressDefinitions = graph.Instructions
-                    .Where(instruction => ReferenceEquals(instruction.Destination, cleanupAddressLocal))
-                    .ToArray();
-                if (addressDefinitions is
-                    [ { OpCode: OpCode.Move, Operands: [_, AddressOf { Target: LocalVariable addressTarget }] } ])
-                    cleanupStorage = addressTarget;
-            }
+            cleanupStorage = ResolveStackAddress(cleanup.Operands[2]);
         }
         var knownOriginalAwakeStorage = isOriginalAwakeShaderCast
             && cleanupStorage != null && messageStorage != null
