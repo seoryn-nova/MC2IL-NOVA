@@ -1787,9 +1787,9 @@ public class ArmV7InstructionSet : MC2ILInstructionSet
                 // Converting the literal to a constant address lets metadata/constant resolution
                 // handle the two 32-bit words without fabricating a live PC register.
                 var pc = _thumb
-                    ? (instruction.Address + 4UL) & ~3UL
-                    : instruction.Address + 8UL;
-                baseAddress = new MemoryOperand(addend: checked((long)pc + accessOffset));
+                    ? (instruction.Address + 4L) & ~3L
+                    : instruction.Address + 8L;
+                baseAddress = new MemoryOperand(addend: checked(pc + accessOffset));
             }
             else if (baseName == "sp")
             {
