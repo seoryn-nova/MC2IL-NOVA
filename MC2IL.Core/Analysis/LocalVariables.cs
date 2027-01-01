@@ -691,7 +691,7 @@ public static class LocalVariables
     // Unlike generic field/use propagation, the resolved call signature is an authoritative
     // producer contract, so the stale ordinary reference can be replaced. Synthetic runtime
     // handles and static-storage markers are deliberately not eligible for this refinement.
-    private static bool PropagateCallResultType(LocalVariable local, TypeAnalysisContext? produced)
+    internal static bool PropagateCallResultType(LocalVariable local, TypeAnalysisContext? produced)
     {
         if (SetTypeIfUnknown(local, produced))
             return true;
