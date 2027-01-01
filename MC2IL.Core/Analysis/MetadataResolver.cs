@@ -2582,6 +2582,7 @@ public static class MetadataResolver
         var cfg = method.ControlFlowGraph!;
         List<Instruction>? instructions = null;
         var throwTopologyChanged = false;
+        var rewrittenGenericClassInitCalls = new List<Instruction>();
 
         foreach (var block in cfg.Blocks)
         {
@@ -2629,6 +2630,8 @@ public static class MetadataResolver
                         method.AddWarning(
                             $"ARMV7_CLASS_INIT_MANAGED_REWRITE_UNAVAILABLE Method={method.FullName} "
                             + $"Target=0x{target:X8}; Call={callInstruction}");
+                    else if (target == 0x0075B2C8)
+                        rewrittenGenericClassInitCalls.Add(callInstruction);
                     continue;
                 }
 
@@ -2653,6 +2656,8 @@ public static class MetadataResolver
                         method.AddWarning(
                             $"ARMV7_CLASS_INIT_MANAGED_REWRITE_UNAVAILABLE Method={method.FullName} "
                             + $"Target=0x{target:X8}; Call={callInstruction}");
+                    else if (target == 0x0075B2C8)
+                        rewrittenGenericClassInitCalls.Add(callInstruction);
                     continue;
                 }
 
@@ -2751,6 +2756,20 @@ public static class MetadataResolver
             callInstruction.CaptureOriginalUnresolvedCall();
             callInstruction.SetOperand(0, singleTargetMethod);
             singleTargetMethod.AppContext.InstructionSet.CallingConventionResolver?.RemapRawArguments(callInstruction, singleTargetMethod, method);
+        }
+
+        // The exact generic Class::Init thunk may be rewritten here, before
+        // ResolveVerifiedArmV7ClassInitCalls can see its native address. Defer CFG
+        // surgery until this block traversal is complete, then remove only the
+        // fingerprint-backed initialized-state byte guard surrounding that call.
+        foreach (var classInitCall in rewrittenGenericClassInitCalls)
+        {
+            var removedGuard = TryRemoveVerifiedArmV7InitializedFlagGuard(
+                cfg, classInitCall, method.ShouldTraceFfnovaSemantic);
+            if (method.ShouldTraceFfnovaSemantic)
+                Console.WriteLine(
+                    $"[ARMV7_INITIALIZED_FLAG_GUARD] method={method.FullName}; "
+                    + $"removed={removedGuard}; call={classInitCall}");
         }
 
         if (throwTopologyChanged)
