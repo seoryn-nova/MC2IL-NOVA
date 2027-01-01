@@ -2535,7 +2535,8 @@ internal static class ClassHierarchyTestRecovery
                     && instruction.Operands.Count == 2
                     && (instruction.Operands[1] is LocalVariable
                         or Immediate { Value: 0 }
-                        or DefaultValue))
+                        or DefaultValue
+                        or TypeAnalysisContext))
                     continue;
 
                 if (instruction.OpCode == OpCode.Jump
