@@ -474,7 +474,7 @@ internal static class ClassHierarchyTestRecovery
             && instruction.Operands.Count == 2
             && instruction.Operands[0] is Block
             && instruction.Operands[1] is LocalVariable).ToArray();
-        bool IsExpectedGetComponentTarget(object target) => target switch
+        bool IsExpectedGetComponentTarget(IOperand? target) => target switch
         {
             Immediate immediate => (immediate.UnsignedValue & ~1UL) == 0x02080A88UL,
             MethodAnalysisContext resolved =>
@@ -482,17 +482,17 @@ internal static class ClassHierarchyTestRecovery
             _ => false
         };
 
+        // SSA/call-resolution passes may rewrite the instruction index or replace
+        // operand 0 with a managed method context. Keep the proof anchored to the
+        // original BL address and the captured pre-resolution target, not to a
+        // transient instruction index or rewritten operand.
         var callCandidates = instructions.Where(instruction =>
-            instruction.Index == proof.CallIndex
-            && instruction.OpCode == OpCode.Call
+            instruction.OpCode == OpCode.Call
             && instruction.Operands.Count > 2
-            // The pre-SSA receiver recovery runs before conservative post-SSA
-            // validation. Depending on earlier call resolution, this exact call site
-            // can still be the raw ARM immediate or can already carry the resolved
-            // MethodAnalysisContext. The native call address, unique call index,
-            // exact GameObject check, and success-edge dominance prove the receiver;
-            // the intermediate result local is not needed to narrow that receiver.
-            && IsExpectedGetComponentTarget(instruction.Operands[0])).ToArray();
+            && (instruction.NativeAddress == proof.CallAddress
+                || instruction.Index == proof.CallIndex)
+            && IsExpectedGetComponentTarget(
+                instruction.OriginalUnresolvedCallTarget ?? instruction.Operands[0])).ToArray();
 
         if (comparisonCandidates is not [var comparison]
             || branchCandidates is not [var branch]
