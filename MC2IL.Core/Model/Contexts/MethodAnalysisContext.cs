@@ -618,6 +618,12 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         UnusedReceiverRecovery.Run(this);
         TraceFfnovaCallTargets("PRE_POST_SSA_UNUSED_RECEIVER_RECOVERY");
 
+        // Exact Free Fire 1.62.2 GameStartup branches prove that these two
+        // GameObject.GetComponent<T> receivers are the same sealed GameObject
+        // checked against typeof(GameObject). Recover the receiver before the
+        // conservative post-SSA method-binding validator can restore the calls.
+        ClassHierarchyTestRecovery.RecoverArmV7StartupGetComponentReceivers(this);
+
         var rejectedPostSsaReceivers = MetadataResolver.RevalidatePostSsaInstanceCallReceivers(this);
         if (rejectedPostSsaReceivers > 0)
             TraceFfnovaSemantic($"POST_SSA_CALL_RECEIVER_REJECTED count={rejectedPostSsaReceivers}");

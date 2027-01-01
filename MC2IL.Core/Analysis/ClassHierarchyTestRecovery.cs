@@ -5,6 +5,7 @@ using MC2IL.Core.Graphs;
 using MC2IL.Core.InstructionSets;
 using MC2IL.Core.ISIL;
 using MC2IL.Core.Model.Contexts;
+using MC2IL.Core.Utils;
 
 namespace MC2IL.Core.Analysis;
 
@@ -420,6 +421,188 @@ internal static class ClassHierarchyTestRecovery
             $"[FFNOVA_STARTLAUNCHER_CAPTURED_FIELD_REWRITE] pointer=0x{nativeMethodPointer:X8}; " +
             $"field={closureTypeName}::isRestart; offset=+0x{capturedFieldOffset:X}; " +
             "proof=unique metadata-backed store + unique address calculation + unique byte load");
+    }
+
+    /// <summary>
+    /// Recovers the receiver type for the two exact 1.62.2 GameStartup GetComponent
+    /// call sites. The original ARMv7 code compares the returned object's Il2CppClass
+    /// with the sealed GameObject class, branches to the exception path on mismatch,
+    /// preserves the checked object in r5, then moves r5 back to r0 immediately
+    /// before the generic GetComponent<T> call. Only that exact proven value is
+    /// narrowed at the call site; no global Object-to-GameObject type inference occurs.
+    /// </summary>
+    internal static int RecoverArmV7StartupGetComponentReceivers(MethodAnalysisContext method)
+    {
+        if (method.AppContext.MetadataVersion != 24.1f
+            || method.AppContext.InstructionSet is not ArmV7InstructionSet
+            || method.RawBytes.Length == 0)
+            return 0;
+
+        var nativeMethodPointer = method.UnderlyingPointer & ~1UL;
+        var proof = nativeMethodPointer switch
+        {
+            0x010E85FCUL => (
+                ComparisonIndex: 408, BranchIndex: 410, CallIndex: 429,
+                ComparisonAddress: 0x010E8994UL, BranchAddress: 0x010E8998UL,
+                BranchTarget: "#0x10e89d0",
+                PreserveAddress: 0x010E89D0UL, RestoreAddress: 0x010E89E0UL,
+                CallAddress: 0x010E89E4UL, ExpectedReturnType: "GCommon.LocGlobalComponent"),
+            0x010E93C4UL => (
+                ComparisonIndex: 305, BranchIndex: 307, CallIndex: 373,
+                ComparisonAddress: 0x010E9640UL, BranchAddress: 0x010E9644UL,
+                BranchTarget: "#0x10e9678",
+                PreserveAddress: 0x010E9678UL, RestoreAddress: 0x010E96E4UL,
+                CallAddress: 0x010E96E8UL, ExpectedReturnType: "COW.COWGameEntry"),
+            _ => default
+        };
+        if (proof.CallIndex == 0)
+            return 0;
+
+        var graph = method.ControlFlowGraph!;
+        var instructions = graph.Instructions;
+        var comparisonCandidates = instructions.Where(instruction =>
+            instruction.Index == proof.ComparisonIndex
+            && instruction.OpCode == OpCode.CheckEqual
+            && instruction.Operands.Count == 3
+            && instruction.Operands[0] is LocalVariable
+            && instruction.Operands[1] is LocalVariable
+            && instruction.Operands[2] is TypeAnalysisContext
+                { FullName: "UnityEngine.GameObject" }).ToArray();
+        var branchCandidates = instructions.Where(instruction =>
+            instruction.Index == proof.BranchIndex
+            && instruction.OpCode == OpCode.ConditionalJump
+            && instruction.Operands.Count == 2
+            && instruction.Operands[0] is Block
+            && instruction.Operands[1] is LocalVariable).ToArray();
+        var callCandidates = instructions.Where(instruction =>
+            instruction.Index == proof.CallIndex
+            && instruction.OpCode == OpCode.Call
+            && instruction.Operands.Count > 2
+            && instruction.Operands[0] is MethodAnalysisContext target
+            && (target.UnderlyingPointer & ~1UL) == 0x02080A88UL
+            && target.Name == "GetComponent"
+            && target.DeclaringType?.FullName == "UnityEngine.GameObject"
+            && target.ReturnType?.FullName == proof.ExpectedReturnType).ToArray();
+
+        if (comparisonCandidates is not [var comparison]
+            || branchCandidates is not [var branch]
+            || callCandidates is not [var call]
+            || comparison.Destination is not LocalVariable comparisonResult
+            || !ReferenceEquals(branch.Operands[1], comparisonResult)
+            || branch.Operands[0] is not Block successBlock
+            || call.Operands[0] is not MethodAnalysisContext getComponent
+            || getComponent.AppContext.InstructionSet.CallingConventionResolver?
+                .ReturnsViaHiddenBuffer(getComponent) == true)
+        {
+            Console.Error.WriteLine(
+                $"[FFNOVA_STARTUP_GETCOMPONENT_RECEIVER_REJECT] method=0x{nativeMethodPointer:X8}; " +
+                $"checks={comparisonCandidates.Length}; branches={branchCandidates.Length}; calls={callCandidates.Length}");
+            return 0;
+        }
+
+        var comparisonBlock = graph.Blocks.SingleOrDefault(block => block.Instructions.Contains(comparison));
+        var branchBlock = graph.Blocks.SingleOrDefault(block => block.Instructions.Contains(branch));
+        var callBlock = graph.Blocks.SingleOrDefault(block => block.Instructions.Contains(call));
+        if (comparisonBlock == null
+            || branchBlock == null
+            || !ReferenceEquals(comparisonBlock, branchBlock)
+            || branchBlock.Successors.Count != 2
+            || !branchBlock.Successors.Contains(successBlock)
+            || callBlock == null
+            || !graph.Blocks.Contains(successBlock))
+        {
+            Console.Error.WriteLine(
+                $"[FFNOVA_STARTUP_GETCOMPONENT_RECEIVER_REJECT] method=0x{nativeMethodPointer:X8}; " +
+                "the exact type-check branch is not represented by the expected two-way CFG block");
+            return 0;
+        }
+
+        // Verify the pinned native data flow as well as the managed CFG: the checked
+        // r0 value is saved to r5 on the equal edge, r5 is not overwritten before
+        // the reload, and that exact reload is the receiver setup for BL 0x02080A88.
+        var native = ArmV7Utils.Decode(method.AppContext, method.UnderlyingPointer, method.RawBytes);
+        static string NormalizeOperand(string operand) =>
+            string.Concat(operand.Where(character => !char.IsWhiteSpace(character)))
+                .ToLowerInvariant();
+
+        bool HasNativeInstruction(ulong address, string mnemonic, string operand) =>
+            native.Any(instruction =>
+                unchecked((ulong)instruction.Address) == address
+                && string.Equals(instruction.Mnemonic, mnemonic, StringComparison.OrdinalIgnoreCase)
+                && NormalizeOperand(instruction.Operand) == NormalizeOperand(operand));
+
+        var nativeFingerprintMatches =
+            HasNativeInstruction(proof.ComparisonAddress, "cmp", "r1, r2")
+            && HasNativeInstruction(proof.BranchAddress, "beq", proof.BranchTarget)
+            && HasNativeInstruction(proof.PreserveAddress, "mov", "r5, r0")
+            && HasNativeInstruction(proof.RestoreAddress, "mov", "r0, r5")
+            && HasNativeInstruction(proof.CallAddress, "bl", "#0x2080a88");
+        var preservedRegisterWasNotOverwritten = !native
+            .Where(instruction =>
+                unchecked((ulong)instruction.Address) > proof.PreserveAddress
+                && unchecked((ulong)instruction.Address) < proof.RestoreAddress)
+            .Any(instruction =>
+            {
+                var destination = NormalizeOperand(instruction.Operand.Split(',')[0]);
+                var writesDestination = instruction.Mnemonic.StartsWith("ldr", StringComparison.OrdinalIgnoreCase)
+                    || instruction.Mnemonic is "mov" or "add" or "sub" or "and" or "orr" or "eor"
+                        or "mul" or "mla" or "lsl" or "lsr" or "asr" or "adr";
+                return destination == "r5" && writesDestination;
+            });
+
+        if (!nativeFingerprintMatches || !preservedRegisterWasNotOverwritten)
+        {
+            Console.Error.WriteLine(
+                $"[FFNOVA_STARTUP_GETCOMPONENT_RECEIVER_REJECT] method=0x{nativeMethodPointer:X8}; " +
+                $"nativeFingerprint={nativeFingerprintMatches}; r5Preserved={preservedRegisterWasNotOverwritten}");
+            return 0;
+        }
+
+        var dominators = new DominatorInfo(graph);
+        if (!dominators.Dominates(successBlock, callBlock))
+        {
+            Console.Error.WriteLine(
+                $"[FFNOVA_STARTUP_GETCOMPONENT_RECEIVER_REJECT] method=0x{nativeMethodPointer:X8}; " +
+                $"the GameObject-equality success edge does not dominate GetComponent");
+            return 0;
+        }
+
+        const int receiverIndex = 2; // instance call: [method, result, receiver, MethodInfo, ...]
+        if (call.Operands.Count <= receiverIndex
+            || call.Operands[receiverIndex] is not LocalVariable receiver
+            || receiver.Type?.FullName != "UnityEngine.Object")
+        {
+            Console.Error.WriteLine(
+                $"[FFNOVA_STARTUP_GETCOMPONENT_RECEIVER_REJECT] method=0x{nativeMethodPointer:X8}; " +
+                "the pinned GetComponent receiver is not the expected unresolved UnityEngine.Object local");
+            return 0;
+        }
+
+        var targetType = (TypeAnalysisContext)comparison.Operands[2];
+        if (!MetadataResolver.IsSameType(targetType, getComponent.DeclaringType!))
+        {
+            Console.Error.WriteLine(
+                $"[FFNOVA_STARTUP_GETCOMPONENT_RECEIVER_REJECT] method=0x{nativeMethodPointer:X8}; " +
+                "the checked runtime type differs from the GetComponent declaring type");
+            return 0;
+        }
+
+        var localName = $"FFNOVA_VerifiedGameObjectReceiver_{nativeMethodPointer:X8}";
+        var typedReceiver = new LocalVariable(localName, new Register(null, localName), targetType);
+        var cast = new Instruction(-1, OpCode.IsInstance, [typedReceiver, receiver, targetType]);
+        var callIndex = callBlock.Instructions.IndexOf(call);
+        if (callIndex < 0 || method.Locals.Any(local => local.Name == localName))
+            return 0;
+
+        method.Locals.Add(typedReceiver);
+        callBlock.Instructions.Insert(callIndex, cast);
+        call.SetOperand(receiverIndex, typedReceiver);
+
+        Console.Error.WriteLine(
+            $"[FFNOVA_STARTUP_GETCOMPONENT_RECEIVER_REWRITE] method=0x{nativeMethodPointer:X8}; " +
+            $"call=0x{proof.CallAddress:X8}; checked=0x{proof.ComparisonAddress:X8}; " +
+            $"receiver={receiver.Name}; type={targetType.FullName}; proof=exact ARM bytes + success-edge dominance + r5 value preservation");
+        return 1;
     }
 
     private static void RecoverArmV7KnownDirectRuntimeTypeCasts(
