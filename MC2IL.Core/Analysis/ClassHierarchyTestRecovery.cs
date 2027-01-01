@@ -478,21 +478,24 @@ internal static class ClassHierarchyTestRecovery
             instruction.Index == proof.CallIndex
             && instruction.OpCode == OpCode.Call
             && instruction.Operands.Count > 2
-            && instruction.Operands[0] is MethodAnalysisContext target
-            && (target.UnderlyingPointer & ~1UL) == 0x02080A88UL
-            && target.Name == "GetComponent"
-            && target.DeclaringType?.FullName == "UnityEngine.GameObject"
-            && target.ReturnType?.FullName == proof.ExpectedReturnType).ToArray();
+            // At this point in the analysis the generic call is intentionally still
+            // represented by its raw ARM target. Revalidation immediately below this
+            // recovery resolves 0x02080A88 to GameObject.GetComponent<T>; requiring a
+            // MethodAnalysisContext here prevented the original-game proof from ever
+            // running.
+            && instruction.Operands[0] is Immediate callTarget
+            && (callTarget.UnsignedValue & ~1UL) == 0x02080A88UL
+            // The generic T is present in the result local's metadata-resolved type
+            // even though the native target is still an Immediate.
+            && instruction.Operands[1] is LocalVariable result
+            && result.Type?.FullName == proof.ExpectedReturnType).ToArray();
 
         if (comparisonCandidates is not [var comparison]
             || branchCandidates is not [var branch]
             || callCandidates is not [var call]
             || comparison.Destination is not LocalVariable comparisonResult
             || !ReferenceEquals(branch.Operands[1], comparisonResult)
-            || branch.Operands[0] is not Block successBlock
-            || call.Operands[0] is not MethodAnalysisContext getComponent
-            || getComponent.AppContext.InstructionSet.CallingConventionResolver?
-                .ReturnsViaHiddenBuffer(getComponent) == true)
+            || branch.Operands[0] is not Block successBlock)
         {
             Console.Error.WriteLine(
                 $"[FFNOVA_STARTUP_GETCOMPONENT_RECEIVER_REJECT] method=0x{nativeMethodPointer:X8}; " +
@@ -579,11 +582,14 @@ internal static class ClassHierarchyTestRecovery
         }
 
         var targetType = (TypeAnalysisContext)comparison.Operands[2];
-        if (!MetadataResolver.IsSameType(targetType, getComponent.DeclaringType!))
+        if (targetType.FullName != "UnityEngine.GameObject"
+            || call.Operands[1] is not LocalVariable componentResult
+            || componentResult.Type?.FullName != proof.ExpectedReturnType)
         {
             Console.Error.WriteLine(
                 $"[FFNOVA_STARTUP_GETCOMPONENT_RECEIVER_REJECT] method=0x{nativeMethodPointer:X8}; " +
-                "the checked runtime type differs from the GetComponent declaring type");
+                $"checkedType={targetType.FullName}; resultType={(call.Operands[1] as LocalVariable)?.Type?.FullName ?? "<unknown>"}; " +
+                "the exact GameObject comparison / metadata-derived generic result type did not match");
             return 0;
         }
 
