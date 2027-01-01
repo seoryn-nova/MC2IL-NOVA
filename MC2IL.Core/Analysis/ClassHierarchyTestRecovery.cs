@@ -604,6 +604,16 @@ internal static class ClassHierarchyTestRecovery
             || !HasCheckedReceiver(depthBlock, receiver))
             return;
 
+        // The comparison result is inverted to represent the managed
+        // isinst-null failure predicate. Refuse the rewrite if any consumer
+        // outside this exact branch chain observes the original predicate.
+        var comparisonEscapes = graph.Instructions.Any(instruction =>
+            !membershipInstructions.Contains(instruction)
+            && !depthInstructions.Contains(instruction)
+            && DeadCodeEliminator.UsedLocals(instruction).Any(local => ReferenceEquals(local, condition)));
+        if (comparisonEscapes)
+            return;
+
         var branchTrueMeansMatch = (compareClass.OpCode == OpCode.CheckEqual) ^ ((notChain.Length & 1) != 0);
         var match = branchTrueMeansMatch
             ? branchTarget
