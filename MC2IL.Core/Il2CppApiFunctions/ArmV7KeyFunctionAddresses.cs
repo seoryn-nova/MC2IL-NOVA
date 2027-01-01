@@ -431,6 +431,267 @@ public class ArmV7KeyFunctionAddresses : BaseKeyFunctionAddresses
         }
     }
 
+    // Original FF 1.62.2 methods that independently allocate arrays through
+    // the same AAPCS32 helper. Bounded native bodies and argument/result flow
+    // are checked before accepting the candidate as SzArrayNew.
+    private static readonly (string Namespace, string Type, string Method)[] ArrayNewSpecificAnchors =
+    [
+        ("COW", "COWGameEntry", "Awake"),
+        ("COW", "COWGameEntry", "Start"),
+        ("COW", "COWGameEntry", "RefreshPrezEnable"),
+        ("COW", "COWGameEntry", "OnApplicationQuit"),
+        ("COW", "COWGameEntry", "OnApplicationPause"),
+    ];
+
+    internal static int CountArrayNewSpecificPatterns(
+        IReadOnlyList<ArmInstruction> body, ulong methodVa, ulong candidateTarget)
+    {
+        var patternCount = 0;
+        for (var callIndex = 0; callIndex < body.Count; callIndex++)
+        {
+            var allocationCall = body[callIndex];
+            if (allocationCall.IsSkippedData
+                || allocationCall.Id is not (ArmInstructionId.ARM_INS_BL or ArmInstructionId.ARM_INS_BLX)
+                || allocationCall.Details.ConditionCode != ArmConditionCode.ARM_CC_AL
+                || GetTarget(allocationCall, methodVa) != candidateTarget
+                || !HasArrayClassAndLengthArguments(body, callIndex)
+                || !HasArrayAllocationResultUse(body, callIndex))
+                continue;
+            patternCount++;
+        }
+        return patternCount;
+    }
+
+    private static bool HasArrayClassAndLengthArguments(
+        IReadOnlyList<ArmInstruction> body, int callIndex)
+    {
+        const int argumentWindow = 7;
+        var start = Math.Max(0, callIndex - argumentWindow);
+        var hasPcRelativeClassLoad = false;
+        var hasClassPointerDereference = false;
+        var hasImmediateLength = false;
+
+        for (var index = start; index < callIndex; index++)
+        {
+            var instruction = body[index];
+            if (instruction.IsSkippedData)
+                continue;
+            var operands = instruction.Details.Operands;
+            if (operands.Length < 2 || operands[0].Type != ArmOperandType.Register)
+                continue;
+
+            var destination = CanonicalRegister(operands[0].Register.Name);
+            if (instruction.Id == ArmInstructionId.ARM_INS_LDR && destination == "r0"
+                && operands[1].Type == ArmOperandType.Memory)
+            {
+                var baseName = CanonicalRegister(operands[1].Memory.Base?.Name);
+                hasPcRelativeClassLoad |= baseName == "r15";
+                hasClassPointerDereference |= baseName == "r0";
+            }
+
+            if ((instruction.Id is ArmInstructionId.ARM_INS_MOV or ArmInstructionId.ARM_INS_MOVW)
+                && destination == "r1"
+                && operands[1].Type == ArmOperandType.Immediate)
+                hasImmediateLength = true;
+        }
+
+        return hasPcRelativeClassLoad && hasClassPointerDereference && hasImmediateLength;
+    }
+
+    private static bool HasArrayAllocationResultUse(
+        IReadOnlyList<ArmInstruction> body, int callIndex)
+    {
+        string? arrayRegister = null;
+        var savedAt = -1;
+        for (var index = callIndex + 1; index < Math.Min(body.Count, callIndex + 4); index++)
+        {
+            var instruction = body[index];
+            if (instruction.IsSkippedData
+                || instruction.Id != ArmInstructionId.ARM_INS_MOV
+                || instruction.Details.ConditionCode != ArmConditionCode.ARM_CC_AL)
+                continue;
+
+            var operands = instruction.Details.Operands;
+            if (operands.Length < 2
+                || operands[0].Type != ArmOperandType.Register
+                || operands[1].Type != ArmOperandType.Register
+                || CanonicalRegister(operands[1].Register.Name) != "r0")
+                continue;
+
+            var destination = CanonicalRegister(operands[0].Register.Name);
+            if (destination is not ("r4" or "r5" or "r6" or "r7" or "r8" or "r9" or "r10" or "r11"))
+                continue;
+
+            arrayRegister = destination;
+            savedAt = index;
+            break;
+        }
+
+        if (arrayRegister == null)
+            return false;
+
+        for (var index = savedAt + 1; index < Math.Min(body.Count, savedAt + 17); index++)
+        {
+            var instruction = body[index];
+            if (instruction.IsSkippedData)
+                continue;
+            var operands = instruction.Details.Operands;
+            for (var operandIndex = 0; operandIndex < operands.Length; operandIndex++)
+            {
+                var operand = operands[operandIndex];
+                if (operand.Type == ArmOperandType.Register
+                    && CanonicalRegister(operand.Register.Name) == arrayRegister
+                    && (operandIndex > 0
+                        || instruction.Id is ArmInstructionId.ARM_INS_CMP
+                            or ArmInstructionId.ARM_INS_CMN
+                            or ArmInstructionId.ARM_INS_TST
+                            or ArmInstructionId.ARM_INS_TEQ))
+                    return true;
+
+                if (operand.Type == ArmOperandType.Memory
+                    && (CanonicalRegister(operand.Memory.Base?.Name) == arrayRegister
+                        || CanonicalRegister(operand.Memory.Index?.Name) == arrayRegister))
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    internal static ulong SelectCorroboratedArrayNewSpecificCandidate(
+        IEnumerable<(ulong MethodPointer, ulong[] CallTargets)> evidence)
+    {
+        var votes = new Dictionary<ulong, HashSet<ulong>>();
+        var totals = new Dictionary<ulong, int>();
+        foreach (var (methodPointer, callTargets) in evidence)
+        {
+            foreach (var target in callTargets.Where(target => target != 0).Distinct())
+            {
+                if (!votes.TryGetValue(target, out var callers))
+                    votes.Add(target, callers = []);
+                callers.Add(methodPointer);
+                totals[target] = (totals.TryGetValue(target, out var currentCount) ? currentCount : 0)
+                    + callTargets.Count(item => item == target);
+            }
+        }
+
+        var ranked = votes
+            .Where(pair => pair.Value.Count >= 3 && totals[pair.Key] >= 3)
+            .OrderByDescending(pair => pair.Value.Count)
+            .ThenByDescending(pair => totals[pair.Key])
+            .ThenBy(pair => pair.Key)
+            .ToArray();
+
+        if (ranked.Length == 0)
+            return 0;
+        if (ranked.Length > 1
+            && ranked[0].Value.Count == ranked[1].Value.Count
+            && totals[ranked[0].Key] == totals[ranked[1].Key])
+            return 0;
+        return ranked[0].Key;
+    }
+
+    internal static bool CanAcceptOpaqueArrayNewSpecificCandidate(
+        ulong candidate, int independentAnchorCount, int allocationPatternCount,
+        int decodedInstructionCount, string? firstMnemonic, bool fileBacked)
+    {
+        return candidate != 0
+            && independentAnchorCount >= 3
+            && allocationPatternCount >= 3
+            && decodedInstructionCount == 1
+            && string.Equals(firstMnemonic, ".byte", StringComparison.OrdinalIgnoreCase)
+            && fileBacked;
+    }
+
+    protected override void AttemptInstructionAnalysisAfterThunkResolution()
+    {
+        base.AttemptInstructionAnalysisAfterThunkResolution();
+        if (SzArrayNew != 0 || !_appContext.Binary.is32Bit || _appContext.MetadataVersion != 24.1f)
+            return;
+
+        var evidence = new List<(ulong MethodPointer, ulong[] CallTargets)>();
+        var visitedMethods = new HashSet<ulong>();
+        foreach (var (@namespace, typeName, methodName) in ArrayNewSpecificAnchors)
+        {
+            var type = ReflectionCache.GetType(typeName, @namespace);
+            var methods = type?.Methods?
+                .Where(method => method.Name == methodName && method.MethodPointer != 0)
+                .ToArray() ?? [];
+
+            foreach (var method in methods)
+            {
+                if (!visitedMethods.Add(method.MethodPointer))
+                    continue;
+                var bytes = ArmV7Utils.TryGetMethodBodyBytesFast(
+                    _appContext, method.MethodPointer, isCAGen: false);
+                if (bytes.Length == 0)
+                {
+                    Logger.VerboseNewline(
+                        $"Skipping array-new anchor {typeName}::{methodName} at 0x{method.MethodPointer:X}: " +
+                        "no trustworthy native method boundary.");
+                    continue;
+                }
+
+                var body = ArmV7Utils.Decode(_appContext, method.MethodPointer, bytes);
+                var candidateTargets = body
+                    .Where(instruction => !instruction.IsSkippedData
+                        && (instruction.Id is ArmInstructionId.ARM_INS_BL or ArmInstructionId.ARM_INS_BLX))
+                    .Select(instruction => GetTarget(instruction, method.MethodPointer))
+                    .Where(target => target != 0)
+                    .Distinct()
+                    .ToArray();
+                var verifiedTargets = candidateTargets
+                    .SelectMany(target => Enumerable.Repeat(
+                        target, CountArrayNewSpecificPatterns(body, method.MethodPointer, target)))
+                    .ToArray();
+
+                if (verifiedTargets.Length > 0)
+                    evidence.Add((method.MethodPointer, verifiedTargets));
+
+                Logger.VerboseNewline(
+                    $"ARMv7 array-new anchor {typeName}::{methodName} at 0x{method.MethodPointer:X}: " +
+                    $"{verifiedTargets.Length} class/length/result-use pattern(s) from {bytes.Length}-byte body.");
+            }
+        }
+
+        var candidate = SelectCorroboratedArrayNewSpecificCandidate(evidence);
+        if (candidate == 0)
+        {
+            Logger.VerboseNewline(
+                "ARMv7 SzArrayNew not identified: no single target was proven by three independent " +
+                "COWGameEntry methods.");
+            return;
+        }
+
+        var helperBody = ArmV7Utils.GetArmV7MethodBodyAtVirtualAddress(
+            _appContext, candidate, managed: false, count: 16);
+        var corroboratingAnchors = evidence
+            .Where(item => item.CallTargets.Contains(candidate))
+            .ToArray();
+        var allocationPatterns = corroboratingAnchors
+            .Sum(item => item.CallTargets.Count(target => target == candidate));
+        var fileBacked = IsFileBackedObjectNewTarget(candidate);
+        var firstMnemonic = helperBody.FirstOrDefault()?.Mnemonic;
+        var opaqueButCorroborated = CanAcceptOpaqueArrayNewSpecificCandidate(
+            candidate, corroboratingAnchors.Length, allocationPatterns,
+            helperBody.Count, firstMnemonic, fileBacked);
+
+        if (helperBody.Count < 4 && !opaqueButCorroborated)
+        {
+            Logger.WarnNewline(
+                $"Rejected ARMv7 SzArrayNew candidate 0x{candidate:X}: decoded={helperBody.Count}; " +
+                $"firstMnemonic={firstMnemonic ?? "<none>"}; anchors={corroboratingAnchors.Length}; " +
+                $"allocationPatterns={allocationPatterns}; fileBacked={fileBacked}.");
+            return;
+        }
+
+        SzArrayNew = candidate;
+        Logger.InfoNewline(
+            $"[MC2IL_ARMV7_SZARRAY_NEW] Resolved SzArrayNew=0x{candidate:X} from " +
+            $"{corroboratingAnchors.Length} independent Free Fire 1.62.2 COWGameEntry methods and " +
+            $"{allocationPatterns} verified array allocation patterns; helperDecoded={helperBody.Count}; " +
+            $"opaqueAccepted={opaqueButCorroborated}.");
+    }
+
     protected override ulong GetObjectIsInstFromSystemType()
     {
         Logger.Verbose("\tTrying to use System.Type::IsInstanceOfType to find il2cpp::vm::Object::IsInst...");

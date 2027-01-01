@@ -21,7 +21,9 @@ public static class MetadataResolver
 
     private static bool IsFfnovaFieldTraceTarget(MethodAnalysisContext method)
         => method.AppContext.Binary.is32Bit && method.FullName is
-            "COW.RoomCreateRuleDataManager::GetFirstMapConfig"
+            "COW.COWGameEntry::Awake"
+            or "COW.COWGameEntry::RefreshConfigData"
+            or "COW.RoomCreateRuleDataManager::GetFirstMapConfig"
             or "COW.RoomCreateRuleDataManager::GetCSShopWeaponList"
             or "COW.RoomCreateRuleDataManager::GetDropListConfigList"
             or "COW.RoomCreateRuleDataManager::LoadRoomCreateCSShop"
@@ -36,8 +38,22 @@ public static class MetadataResolver
         if (!IsFfnovaFieldTraceTarget(method))
             return;
 
-        var count = FfnovaFieldTraceCounts.AddOrUpdate(method.FullName, 1, (_, previous) => previous + 1);
-        if (count <= 300)
+        // Keep metadata-slot discovery from consuming the entire trace budget before
+        // ResolveFieldOffsets reaches the actual field-address operands.
+        var separator = message.IndexOf(' ');
+        var category = separator < 0 ? message : message[..separator];
+        var traceKey = method.FullName + ":" + category;
+        var count = FfnovaFieldTraceCounts.AddOrUpdate(traceKey, 1, (_, previous) => previous + 1);
+        var limit = category switch
+        {
+            "METADATA_USAGE_SLOT" => 24,
+            "METADATA_USAGE_DEREF" => 32,
+            "CLASS_HEADER" => 16,
+            "CLASS_SLOT" => 16,
+            "ABSOLUTE_SLOT" => 32,
+            _ => 1200,
+        };
+        if (count <= limit)
             Console.Error.WriteLine($"[FFNOVA_FIELD_TRACE] {method.FullName}: {message}");
     }
 
@@ -988,6 +1004,8 @@ public static class MetadataResolver
     internal static bool ResolveFieldOffsets(MethodAnalysisContext method, List<Instruction> instructions)
     {
         var traceFfnova = IsFfnovaFieldTraceTarget(method);
+        if (traceFfnova && method.FullName == "COW.COWGameEntry::RefreshConfigData")
+            Console.Error.WriteLine($"[FFNOVA_FIELD_PASS_ENTER] method={method.FullName}; instructions={instructions.Count}; locals={method.Locals.Count}");
         if (traceFfnova)
         {
             var declaringType = method.DeclaringType;
@@ -1004,6 +1022,7 @@ public static class MetadataResolver
             changed |= ResolveArmV7PhiFieldAddressLoads(method, instructions);
 
         Dictionary<LocalVariable, (LocalVariable Base, long Offset)>? fieldAddresses = null;
+        Dictionary<LocalVariable, Instruction>? fieldAccessDefinitions = null;
 
         foreach (var instruction in instructions)
         {
@@ -1020,11 +1039,29 @@ public static class MetadataResolver
                     TraceFfnovaFieldResolution(method,
                         $"MEM operand={i}; instruction={instruction}; base={memory.Base?.ToString() ?? "<absolute>"}; addend=0x{memory.Addend:X}; index={memory.Index?.ToString() ?? "<none>"}; scale={memory.Scale}; accessSize={instruction.MemoryAccessSize?.ToString() ?? "<unknown>"}; operandWidth={instruction.OperandWidth?.ToString() ?? "<unknown>"}");
 
-                // Has to be [base (local) + addend (field offset)]
+                // ARMv7 IL2CPP static fields are often addressed as
+                // [Il2CppClass::static_fields + constantRegister]. Fold that register
+                // only when the base has already been proven to be a static-field storage
+                // block and the index has one unambiguous immediate definition.
                 if (memory.Index != null || memory.Scale != 0)
                 {
-                    TraceFfnovaFieldResolution(method, "SKIP indexed/scaled memory operand");
-                    continue;
+                    if (traceFfnova && method.FullName == "COW.COWGameEntry::RefreshConfigData")
+                        TraceFfnovaFieldResolution(method,
+                            $"STATIC_INDEX_CANDIDATE instruction={instruction}; base={memory.Base}; addend=0x{memory.Addend:X}; index={memory.Index}; scale={memory.Scale}");
+                    fieldAccessDefinitions ??= BuildFieldAccessDefinitionMap(instructions);
+                    if (TryFoldStaticFieldStorageIndex(memory, fieldAccessDefinitions, out var foldedMemory))
+                    {
+                        if (traceFfnova)
+                            TraceFfnovaFieldResolution(method,
+                                $"STATIC_FIELD_INDEX_FOLD before={memory}; after={foldedMemory}; baseType={((LocalVariable)memory.Base!).Type!.FullName}");
+                        memory = foldedMemory;
+                        instruction.SetOperand(i, memory);
+                    }
+                    else
+                    {
+                        TraceFfnovaFieldResolution(method, "SKIP indexed/scaled memory operand");
+                        continue;
+                    }
                 }
 
                 if (memory.Base is not LocalVariable local)
@@ -1047,6 +1084,34 @@ public static class MetadataResolver
                     {
                         local = fieldAddress.Base;
                         memory.Addend = unchecked(memory.Addend + fieldAddress.Offset);
+                    }
+                }
+
+                // ARMv7 IL2CPP sometimes materializes a static-field address with
+                // ADD (static_fields_base, constant_register) before the load/store.
+                // Recover only a proven constant ADD/copy chain rooted in static_fields.
+                if (method.AppContext.InstructionSet is ArmV7InstructionSet
+                    && method.AppContext.Binary.PointerSizeBytes == 4
+                    && method.AppContext.MetadataVersion == 24.1f)
+                {
+                    fieldAccessDefinitions ??= BuildFieldAccessDefinitionMap(instructions);
+                    if (TryResolveArmV7StaticFieldAddress(local, fieldAccessDefinitions,
+                            out var staticStorageBase, out var staticStorageOffset))
+                    {
+                        try
+                        {
+                            memory.Base = staticStorageBase;
+                            memory.Addend = checked(memory.Addend + staticStorageOffset);
+                            instruction.SetOperand(i, memory);
+                            local = staticStorageBase;
+                            if (traceFfnova)
+                                TraceFfnovaFieldResolution(method,
+                                    $"ARMV7_STATIC_ADDRESS_FOLD base={staticStorageBase.Name}; offset=0x{staticStorageOffset:X}; memory={memory}");
+                        }
+                        catch (OverflowException)
+                        {
+                            TraceFfnovaFieldResolution(method, "SKIP ARMv7 static address fold due to offset overflow");
+                        }
                     }
                 }
 
@@ -1931,24 +1996,37 @@ public static class MetadataResolver
         // The same exact per-call CFG proof is reused; this pass does not infer by address.
         foreach (var block in cfg.Blocks.ToArray())
         {
-            if (block.BlockType is not (BlockType.Call or BlockType.TailCall)
-                || block.Instructions.LastOrDefault() is not { IsCall: true } call
-                || call.Operands[0] is not Immediate target)
+            if (block.BlockType is not (BlockType.Call or BlockType.TailCall))
                 continue;
 
-            var address = target.UnsignedValue;
-            if (keyFunctions.IsKeyFunctionAddress(address)
-                || method.AppContext.MethodsByAddress.ContainsKey(address)
-                || method.AppContext.MethodsByAddress.ContainsKey(address & ~1UL))
-                continue;
+            // Call-block merging can place multiple native calls and ordinary instructions
+            // in one block. Inspect calls in execution order: a proven null-throw helper may
+            // precede stores and a second helper call. Rewriting only the final call leaves
+            // those now-unreachable instructions alive (and can emit unsafe pointer writes).
+            foreach (var call in block.Instructions.ToArray())
+            {
+                if (call is not { IsCall: true }
+                    || call.Operands[0] is not Immediate target)
+                    continue;
 
-            if (!TryResolveProvenNullReceiverThrow(method, block, call, out var exceptionType))
-                continue;
+                var address = target.UnsignedValue;
+                if (keyFunctions.IsKeyFunctionAddress(address)
+                    || method.AppContext.MethodsByAddress.ContainsKey(address)
+                    || method.AppContext.MethodsByAddress.ContainsKey(address & ~1UL))
+                    continue;
 
-            call.OpCode = OpCode.Throw;
-            call.SetOperands(exceptionType);
-            cfg.MarkThrowAsTerminator(call);
-            changed = true;
+                if (!TryResolveProvenNullReceiverThrow(method, block, call, out var exceptionType))
+                    continue;
+
+                call.OpCode = OpCode.Throw;
+                call.SetOperands(exceptionType);
+                cfg.MarkThrowAsTerminator(call);
+                changed = true;
+
+                // MarkThrowAsTerminator splits the remaining instructions into a
+                // fall-through block; they are unreachable after the proven throw.
+                break;
+            }
         }
 
         if (changed)
@@ -2040,7 +2118,9 @@ public static class MetadataResolver
         var firstArgument = callInstruction.Operands.Count > firstArgumentIndex
             ? callInstruction.Operands[firstArgumentIndex]
             : null;
-        Trace($"ENTER opcode={callInstruction.OpCode}; operands={callInstruction.Operands.Count}; "
+        var nativeCallAddress = callInstruction.NativeAddress is { } nativeAddress
+            ? $"0x{nativeAddress:X8}" : "<none>";
+        Trace($"ENTER nativeAddress={nativeCallAddress}; opcode={callInstruction.OpCode}; operands={callInstruction.Operands.Count}; "
             + $"firstArgumentIndex={firstArgumentIndex}; firstArgument={firstArgument}; call={callInstruction}");
         if (!TryResolveImmediateOperand(firstArgument, definitions, out var firstArgumentValue)
             || firstArgumentValue != 0)
@@ -2110,7 +2190,20 @@ public static class MetadataResolver
         if (!conditionProved)
             return false;
 
-        if (checkedType is not { IsValueType: false })
+        var isExactNativeNullThrowHelper =
+            callInstruction.Operands[0] is Immediate nativeTarget
+            && nativeTarget.UnsignedValue == 0x0078F71CUL;
+
+        // Free Fire 1.62.2 ARMv7 uses this exact native helper after explicit
+        // null branches. Its callsites prove both the null branch and a zero
+        // first argument, but some optimized iterator receivers have no
+        // propagated TypeAnalysisContext. Do not relax type checks for any
+        // other helper or for any call lacking the CFG/zero proof above.
+        if (checkedType == null && isExactNativeNullThrowHelper)
+        {
+            Trace("ACCEPT exact 0x0078F71C null-throw helper with CFG-proven null receiver; receiver type unavailable.");
+        }
+        else if (checkedType is not { IsValueType: false })
         {
             Trace($"SKIP checked reference type is not a managed reference: {checkedType?.FullName ?? "<unknown>"}.");
             return false;
@@ -2161,6 +2254,97 @@ public static class MetadataResolver
         }
 
         return current.Type;
+    }
+
+    private static Dictionary<LocalVariable, Instruction> BuildFieldAccessDefinitionMap(
+        IReadOnlyList<Instruction> instructions)
+    {
+        var definitions = new Dictionary<LocalVariable, Instruction>();
+        foreach (var candidate in instructions)
+            if (candidate.Destination is LocalVariable destination)
+                definitions[destination] = candidate;
+        return definitions;
+    }
+
+    internal static bool TryResolveArmV7StaticFieldAddress(
+        LocalVariable address,
+        IReadOnlyDictionary<LocalVariable, Instruction> definitions,
+        out LocalVariable staticStorageBase,
+        out long offset)
+    {
+        staticStorageBase = null!;
+        offset = 0;
+        var current = address;
+        var visited = new HashSet<LocalVariable>();
+
+        for (var depth = 0; depth < 16; depth++)
+        {
+            if (current.Type is StaticFieldStorageTypeAnalysisContext)
+            {
+                staticStorageBase = current;
+                return true;
+            }
+
+            if (!visited.Add(current)
+                || !definitions.TryGetValue(current, out var definition)
+                || definition.Destination is not LocalVariable destination
+                || !ReferenceEquals(destination, current))
+                return false;
+
+            if (definition is { OpCode: OpCode.Move, Operands: [_, LocalVariable source] })
+            {
+                current = source;
+                continue;
+            }
+
+            if (definition is not { OpCode: OpCode.Add, OperandWidth: 32,
+                    Operands: [_, LocalVariable baseAddress, var immediateOperand] }
+                || !TryResolveImmediateOperand(immediateOperand, definitions, out var addend)
+                || addend < 0)
+                return false;
+
+            try
+            {
+                offset = checked(offset + addend);
+            }
+            catch (OverflowException)
+            {
+                offset = 0;
+                return false;
+            }
+
+            current = baseAddress;
+        }
+
+        offset = 0;
+        return false;
+    }
+
+    internal static bool TryFoldStaticFieldStorageIndex(
+        MemoryOperand memory,
+        IReadOnlyDictionary<LocalVariable, Instruction> definitions,
+        out MemoryOperand foldedMemory)
+    {
+        foldedMemory = memory;
+        if (memory.Base is not LocalVariable { Type: StaticFieldStorageTypeAnalysisContext }
+            || memory.Index == null
+            || memory.Scale is < 0 or > 1
+            || !TryResolveImmediateOperand(memory.Index, definitions, out var indexValue)
+            || indexValue < 0)
+            return false;
+
+        try
+        {
+            foldedMemory.Addend = checked(memory.Addend + indexValue);
+            foldedMemory.Index = null;
+            foldedMemory.Scale = 0;
+            return true;
+        }
+        catch (OverflowException)
+        {
+            foldedMemory = memory;
+            return false;
+        }
     }
 
     internal static bool TryResolveImmediateOperand(
@@ -3106,6 +3290,13 @@ public static class MetadataResolver
         var vtableOffset = GetVTableOffset(method.AppContext);
         var invokeDataSize = 2L * pointerSize;
         var changed = false;
+        var traceVTable = method.FullName == "COW.COWGameEntry::RefreshConfigData";
+        var traceVTableCount = 0;
+        void TraceVTable(string message)
+        {
+            if (traceVTable && traceVTableCount++ < 500)
+                Console.WriteLine($"[FFNOVA_VTABLE_TRACE] {method.FullName}: {message}");
+        }
         var homeBlocks = new Dictionary<Instruction, Block>();
         foreach (var block in method.ControlFlowGraph!.Blocks)
             foreach (var instruction in block.Instructions)
@@ -3132,7 +3323,11 @@ public static class MetadataResolver
             var isTailCall = instruction.OpCode == OpCode.IndirectJump;
 
             if (SlotLoad(instruction.Operands[0]) is not { } target)
+            {
+                TraceVTable($"INDIRECT_SKIP no-slot-load; instruction={instruction}");
                 continue;
+            }
+            TraceVTable($"INDIRECT target={target}; call={instruction}; targetBaseType={(target.Base as LocalVariable)?.Type?.GetType().Name ?? "<none>"}:{(target.Base as LocalVariable)?.Type?.FullName ?? "<unknown>"}");
 
             // A generic method RGCTX entry can provide the exact MethodInfo. Its method pointer
             // is the first pointer-sized field, so only resolve a plain +0 load from a typed
@@ -3162,18 +3357,60 @@ public static class MetadataResolver
             }
 
             if (target.Base is not LocalVariable { Type: RuntimeClassTypeAnalysisContext { RepresentedType: { } receiverType } } klassLocal)
+            {
+                TraceVTable($"INDIRECT_SKIP no-runtime-class; targetBase={target.Base}; baseContext={(target.Base as LocalVariable)?.Type?.GetType().Name ?? "<none>"}");
                 continue;
+            }
 
             var offset = target.Addend - vtableOffset;
             if (offset < 0 || offset % invokeDataSize != 0)
+            {
+                TraceVTable($"INDIRECT_SKIP bad-slot-offset; addend=0x{target.Addend:X}; vtable=0x{vtableOffset:X}; invokeDataSize={invokeDataSize}");
                 continue;
+            }
 
             var slot = (int)(offset / invokeDataSize);
             if (ResolveVTableSlot(method.AppContext, receiverType, slot) is not { } resolved)
+            {
+                TraceVTable($"INDIRECT_SKIP unresolved-slot; receiver={receiverType.FullName}; slot={slot}; vtableCount={receiverType.Definition?.VtableCount}");
                 continue;
+            }
+            TraceVTable($"INDIRECT_RESOLVED receiver={receiverType.FullName}; slot={slot}; method={resolved.FullNameWithSignature}; target={target}; call={instruction}");
 
             var targetOperand = instruction.Operands[0];
             var assembly = resolved.DeclaringType?.DeclaringAssembly ?? method.DeclaringType?.DeclaringAssembly;
+
+            // Capture the paired MethodInfo load before AAPCS argument remapping. The
+            // remapper may remove/reorder the hidden argument; the native read still needs
+            // to be tracked so the dead-load pass can remove it when it has no other use.
+            Instruction? methodInfoRead = null;
+            LocalVariable? methodInfoLocal = null;
+            var methodInfoAmbiguous = false;
+            for (var i = 1; i < instruction.Operands.Count; i++)
+            {
+                if (SlotLoad(instruction.Operands[i]) is not { } methodInfoLoad
+                    || !ReferenceEquals(methodInfoLoad.Base, klassLocal)
+                    || methodInfoLoad.Addend != target.Addend + pointerSize
+                    || instruction.Operands[i] is not LocalVariable info
+                    || !definitions.TryGetValue(info, out var read))
+                    continue;
+
+                if (methodInfoLocal != null && !ReferenceEquals(methodInfoLocal, info))
+                {
+                    methodInfoAmbiguous = true;
+                    methodInfoRead = null;
+                    methodInfoLocal = null;
+                    break;
+                }
+
+                methodInfoLocal = info;
+                methodInfoRead = read;
+            }
+
+            if (methodInfoAmbiguous)
+                TraceVTable($"METHODINFO_CAPTURE ambiguous paired loads for target={target}");
+            else
+                TraceVTable($"METHODINFO_CAPTURE local={methodInfoLocal}; read={methodInfoRead}; expectedOffset=0x{target.Addend + pointerSize:X}");
 
             if (isTailCall)
             {
@@ -3190,35 +3427,37 @@ public static class MetadataResolver
                 resolved.AppContext.InstructionSet.CallingConventionResolver?.RemapRawArguments(instruction, resolved, method);
             }
 
-            Instruction? methodInfoRead = null;
-            // the MethodInfo field is also the same method, name it, for cleanliness and so it can
-            // serve as a hidden final parameter if needed
-            for (var i = 1; i < instruction.Operands.Count && assembly != null; i++)
-            {
-                if (SlotLoad(instruction.Operands[i]) is { } methodInfoLoad
-                    && ReferenceEquals(methodInfoLoad.Base, klassLocal)
-                    && methodInfoLoad.Addend == target.Addend + pointerSize)
-                {
-                    if (instruction.Operands[i] is LocalVariable info)
-                        definitions.TryGetValue(info, out methodInfoRead);
-                    instruction.SetOperand(i, new RuntimeMethodInfoAnalysisContext(resolved, assembly));
-                }
-            }
+            // Keep the symbolic MethodInfo annotation when the raw hidden operand survived
+            // remapping. If remapping consumed it, methodInfoRead above still identifies the
+            // exact native instruction for the dead-dispatch-load analysis.
+            if (methodInfoLocal != null && assembly != null)
+                for (var i = 1; i < instruction.Operands.Count; i++)
+                    if (ReferenceEquals(instruction.Operands[i], methodInfoLocal))
+                    {
+                        instruction.SetOperand(i, new RuntimeMethodInfoAnalysisContext(resolved, assembly));
+                        break;
+                    }
 
             // The native call dispatched through this object's vtable. A reference-type
             // callvirt preserves dispatch and the null check performed by the klass load.
             var receiverIndex = instruction.OpCode == OpCode.CallVoid ? 1 : 2;
-            if (!receiverType.IsValueType && resolved is { IsVirtual: true, IsStatic: false, DeclaringType.IsValueType: false }
-                && instruction.Operands.Count > receiverIndex
+            var receiverMatches = instruction.Operands.Count > receiverIndex
                 && loads.TryGetValue(klassLocal, out var klassLoad)
                 && klassLoad is { Addend: 0, Base: LocalVariable klassReceiver }
-                && ReferenceEquals(FollowCopies(instruction.Operands[receiverIndex]), FollowCopies(klassReceiver)))
+                && ReferenceEquals(FollowCopies(instruction.Operands[receiverIndex]), FollowCopies(klassReceiver));
+            var canPreserveVirtualDispatch = !receiverType.IsValueType
+                && resolved is { IsVirtual: true, IsStatic: false, DeclaringType.IsValueType: false }
+                && receiverMatches;
+            TraceVTable($"DISPATCH method={resolved.FullNameWithSignature}; virtual={resolved.IsVirtual}; static={resolved.IsStatic}; receiverIndex={receiverIndex}; operandCount={instruction.Operands.Count}; klassLocal={klassLocal}; receiverMatches={receiverMatches}; canPreserve={canPreserveVirtualDispatch}");
+            if (canPreserveVirtualDispatch)
             {
                 instruction.NullCheckReceiver = true;
                 var targetRead = targetOperand is LocalVariable pointer
                     && definitions.TryGetValue(pointer, out var pointerRead) ? pointerRead : null;
-                if (instruction.Operands.Skip(receiverIndex + 1).Take(resolved.Parameters.Count)
-                    .All(argument => argument is LocalVariable or Immediate or StringLiteral or FloatLiteral or DoubleLiteral))
+                var argumentsSupported = instruction.Operands.Skip(receiverIndex + 1).Take(resolved.Parameters.Count)
+                    .All(argument => argument is LocalVariable or Immediate or StringLiteral or FloatLiteral or DoubleLiteral);
+                TraceVTable($"DISPATCH_ARGUMENTS supported={argumentsSupported}; targetRead={targetRead}; methodInfoRead={methodInfoRead}; klassRead={definitions[klassLocal]}");
+                if (argumentsSupported)
                     CollectDispatchLoads(instruction, definitions[klassLocal], targetRead, methodInfoRead);
             }
 
@@ -3248,10 +3487,14 @@ public static class MetadataResolver
             var first = block.Instructions.IndexOf(klassRead);
             var last = block.Instructions.IndexOf(call);
             if (first < 0 || first >= last)
+            {
+                TraceVTable($"COLLECT_SKIP bad-order block={block.ID}; first={first}; last={last}; klassRead={klassRead}; call={call}");
                 return;
+            }
 
             var checkedReceiver = klassRead.Operands[1] is MemoryOperand { Base: LocalVariable receiver }
                 && HasDirectNonNullEdge(block, receiver);
+            TraceVTable($"COLLECT_BEGIN block={block.ID}; first={first}; last={last}; predecessors={string.Join(",", block.Predecessors.Select(x => x.ID))}; checkedReceiver={checkedReceiver}; targetRead={targetRead}; methodInfoRead={methodInfoRead}");
             for (var i = first + 1; i < last; i++)
             {
                 var candidate = block.Instructions[i];
@@ -3274,10 +3517,12 @@ public static class MetadataResolver
                     continue;
                 }
 
+                TraceVTable($"COLLECT_STOP block={block.ID}; index={i}; candidate={candidate}; checkedReceiver={checkedReceiver}");
                 return;
             }
 
             discardableDispatchLoads.Add(klassRead);
+            TraceVTable($"COLLECT_ACCEPT klassRead={klassRead}; targetRead={targetRead}; methodInfoRead={methodInfoRead}; candidates={discardableDispatchLoads.Count}");
             if (targetRead != null && homeBlocks.TryGetValue(targetRead, out var targetBlock) && targetBlock == block)
                 discardableDispatchLoads.Add(targetRead);
             if (methodInfoRead != null && homeBlocks.TryGetValue(methodInfoRead, out var methodInfoBlock) && methodInfoBlock == block)
@@ -3305,13 +3550,12 @@ public static class MetadataResolver
         bool HasDirectNonNullEdge(Block block, LocalVariable receiver)
         {
             if (block.Predecessors is not [var guard] || guard.Successors.Count != 2
-                || guard.Instructions.LastOrDefault() is not { OpCode: OpCode.ConditionalJump, Operands: [Block taken, LocalVariable predicate] }
-                || !definitions.TryGetValue(predicate, out var comparison)
-                || comparison is not { OpCode: OpCode.CheckEqual or OpCode.CheckNotEqual, Operands: [_, var lhs, var rhs] }
-                || !(lhs is Immediate { Value: 0 } && ReferenceEquals(rhs, receiver)
-                    || rhs is Immediate { Value: 0 } && ReferenceEquals(lhs, receiver)))
+                || guard.Instructions.LastOrDefault() is not
+                    { OpCode: OpCode.ConditionalJump, Operands: [Block taken, LocalVariable predicate] }
+                || !definitions.TryGetValue(predicate, out var comparison))
                 return false;
-            return (comparison.OpCode == OpCode.CheckNotEqual) == (taken == block);
+
+            return IsNonNullGuardEdge(comparison, receiver, predicateTrueEdge: taken == block);
         }
 
         void RewriteTailCall(Instruction tailCall, MethodAnalysisContext targetMethod)
@@ -3363,6 +3607,45 @@ public static class MetadataResolver
             LocalVariable local when loads.TryGetValue(local, out var load) => load,
             _ => null
         };
+    }
+
+    internal static bool IsNonNullGuardEdge(
+        Instruction predicateDefinition, LocalVariable receiver, bool predicateTrueEdge)
+    {
+        // Direct pointer comparison used by most managed null guards.
+        if (predicateDefinition is
+            {
+                OpCode: OpCode.CheckEqual or OpCode.CheckNotEqual,
+                Operands: [_, var lhs, var rhs]
+            }
+            && (lhs is Immediate { Value: 0 } && ReferenceEquals(rhs, receiver)
+                || rhs is Immediate { Value: 0 } && ReferenceEquals(lhs, receiver)))
+        {
+            var trueMeansNonNull = predicateDefinition.OpCode == OpCode.CheckNotEqual;
+            return trueMeansNonNull == predicateTrueEdge;
+        }
+
+        // UnityEngine.Object overloads null comparison. On the true edge of
+        // op_Inequality(receiver, null), the managed Unity object is non-null.
+        // Restrict this to the exact static bool overload with this receiver and a
+        // literal null argument; do not generalize to arbitrary calls returning bool.
+        if (predicateDefinition is not
+            {
+                OpCode: OpCode.Call,
+                Operands: [MethodAnalysisContext target, LocalVariable result, var firstArgument, var secondArgument]
+            }
+            || !ReferenceEquals(result, predicateDefinition.Destination)
+            || target.Name != "op_Inequality"
+            || target.DeclaringType?.FullName != "UnityEngine.Object"
+            || !target.IsStatic
+            || target.ReturnType.FullName != "System.Boolean"
+            || target.Parameters.Count != 2)
+            return false;
+
+        var exactArguments =
+            ReferenceEquals(firstArgument, receiver) && secondArgument is Immediate { Value: 0 }
+            || ReferenceEquals(secondArgument, receiver) && firstArgument is Immediate { Value: 0 };
+        return exactArguments && predicateTrueEdge;
     }
 
     private static MethodAnalysisContext? ResolveVTableSlot(ApplicationAnalysisContext appContext, TypeAnalysisContext type, int slot)

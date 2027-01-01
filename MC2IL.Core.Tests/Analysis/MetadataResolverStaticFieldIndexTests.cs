@@ -1,0 +1,231 @@
+using System.Collections.Generic;
+using MC2IL.Core.Analysis;
+using MC2IL.Core.ISIL;
+using MC2IL.Core.Model.Contexts;
+using NUnit.Framework;
+
+namespace MC2IL.Core.Tests.Analysis;
+
+public class MetadataResolverStaticFieldIndexTests
+{
+    private ApplicationAnalysisContext _appContext = null!;
+
+    [OneTimeSetUp]
+    public void OneTimeSetup()
+    {
+        MC2ILApi.ResetInternalState();
+        _appContext = TestGameLoader.LoadSimple2019Game();
+    }
+
+    [Test]
+    public void ResolvesArmV7StaticFieldAddressFromConstantAdd()
+    {
+        var owner = _appContext.SystemTypes.SystemObjectType;
+        var storage = new StaticFieldStorageTypeAnalysisContext(owner, owner.DeclaringAssembly);
+        var staticBase = new LocalVariable("staticBase", new Register(0, "r0"), storage);
+        var offset = new LocalVariable("offset", new Register(1, "r1"));
+        var address = new LocalVariable("address", new Register(2, "r2"));
+        var definitions = new Dictionary<LocalVariable, Instruction>
+        {
+            [offset] = new Instruction(0, OpCode.Move, offset, new Immediate(0x648)),
+            [address] = new Instruction(1, OpCode.Add, address, staticBase, offset)
+            {
+                OperandWidth = 32
+            }
+        };
+
+        var success = MetadataResolver.TryResolveArmV7StaticFieldAddress(
+            address, definitions, out var resolvedBase, out var resolvedOffset);
+
+        Assert.That(success, Is.True);
+        Assert.That(resolvedBase, Is.SameAs(staticBase));
+        Assert.That(resolvedOffset, Is.EqualTo(0x648));
+    }
+
+    [Test]
+    public void ResolvesArmV7StaticFieldAddressThroughCopyAndAddChain()
+    {
+        var owner = _appContext.SystemTypes.SystemObjectType;
+        var storage = new StaticFieldStorageTypeAnalysisContext(owner, owner.DeclaringAssembly);
+        var staticBase = new LocalVariable("staticBase", new Register(0, "r0"), storage);
+        var firstOffset = new LocalVariable("firstOffset", new Register(1, "r1"));
+        var secondOffset = new LocalVariable("secondOffset", new Register(2, "r2"));
+        var firstAddress = new LocalVariable("firstAddress", new Register(3, "r3"));
+        var address = new LocalVariable("address", new Register(4, "r4"));
+        var definitions = new Dictionary<LocalVariable, Instruction>
+        {
+            [firstOffset] = new Instruction(0, OpCode.Move, firstOffset, new Immediate(0x600)),
+            [secondOffset] = new Instruction(1, OpCode.Move, secondOffset, new Immediate(0x48)),
+            [firstAddress] = new Instruction(2, OpCode.Add, firstAddress, staticBase, firstOffset)
+            {
+                OperandWidth = 32
+            },
+            [address] = new Instruction(3, OpCode.Add, address, firstAddress, secondOffset)
+            {
+                OperandWidth = 32
+            }
+        };
+
+        var success = MetadataResolver.TryResolveArmV7StaticFieldAddress(
+            address, definitions, out var resolvedBase, out var resolvedOffset);
+
+        Assert.That(success, Is.True);
+        Assert.That(resolvedBase, Is.SameAs(staticBase));
+        Assert.That(resolvedOffset, Is.EqualTo(0x648));
+    }
+
+    [Test]
+    public void DoesNotResolveArmV7StaticAddressFromOrdinaryObject()
+    {
+        var ordinaryObject = new LocalVariable("object", new Register(0, "r0"),
+            _appContext.SystemTypes.SystemObjectType);
+        var offset = new LocalVariable("offset", new Register(1, "r1"));
+        var address = new LocalVariable("address", new Register(2, "r2"));
+        var definitions = new Dictionary<LocalVariable, Instruction>
+        {
+            [offset] = new Instruction(0, OpCode.Move, offset, new Immediate(0x648)),
+            [address] = new Instruction(1, OpCode.Add, address, ordinaryObject, offset)
+            {
+                OperandWidth = 32
+            }
+        };
+
+        var success = MetadataResolver.TryResolveArmV7StaticFieldAddress(
+            address, definitions, out _, out _);
+
+        Assert.That(success, Is.False);
+    }
+
+    [Test]
+    public void DoesNotResolveDynamicOrNegativeArmV7StaticAddressOffsets()
+    {
+        var owner = _appContext.SystemTypes.SystemObjectType;
+        var storage = new StaticFieldStorageTypeAnalysisContext(owner, owner.DeclaringAssembly);
+        var staticBase = new LocalVariable("staticBase", new Register(0, "r0"), storage);
+        var dynamicOffset = new LocalVariable("dynamicOffset", new Register(1, "r1"));
+        var dynamicAddress = new LocalVariable("dynamicAddress", new Register(2, "r2"));
+        var dynamicDefinitions = new Dictionary<LocalVariable, Instruction>
+        {
+            [dynamicAddress] = new Instruction(0, OpCode.Add, dynamicAddress, staticBase, dynamicOffset)
+            {
+                OperandWidth = 32
+            }
+        };
+        Assert.That(MetadataResolver.TryResolveArmV7StaticFieldAddress(
+            dynamicAddress, dynamicDefinitions, out _, out _), Is.False);
+
+        var negativeOffset = new LocalVariable("negativeOffset", new Register(3, "r3"));
+        var negativeAddress = new LocalVariable("negativeAddress", new Register(4, "r4"));
+        var negativeDefinitions = new Dictionary<LocalVariable, Instruction>
+        {
+            [negativeOffset] = new Instruction(1, OpCode.Move, negativeOffset, new Immediate(-4)),
+            [negativeAddress] = new Instruction(2, OpCode.Add, negativeAddress, staticBase, negativeOffset)
+            {
+                OperandWidth = 32
+            }
+        };
+        Assert.That(MetadataResolver.TryResolveArmV7StaticFieldAddress(
+            negativeAddress, negativeDefinitions, out _, out _), Is.False);
+    }
+
+    [Test]
+    public void DoesNotResolveNonArmV7WidthStaticAddressArithmetic()
+    {
+        var owner = _appContext.SystemTypes.SystemObjectType;
+        var storage = new StaticFieldStorageTypeAnalysisContext(owner, owner.DeclaringAssembly);
+        var staticBase = new LocalVariable("staticBase", new Register(0, "r0"), storage);
+        var offset = new LocalVariable("offset", new Register(1, "r1"));
+        var address = new LocalVariable("address", new Register(2, "r2"));
+        var definitions = new Dictionary<LocalVariable, Instruction>
+        {
+            [offset] = new Instruction(0, OpCode.Move, offset, new Immediate(0x648)),
+            [address] = new Instruction(1, OpCode.Add, address, staticBase, offset)
+            {
+                OperandWidth = 64
+            }
+        };
+
+        var success = MetadataResolver.TryResolveArmV7StaticFieldAddress(
+            address, definitions, out _, out _);
+
+        Assert.That(success, Is.False);
+    }
+
+    [Test]
+    public void FoldsImmediateRegisterOffsetForProvenStaticFieldStorage()
+    {
+        var owner = _appContext.SystemTypes.SystemObjectType;
+        var storage = new StaticFieldStorageTypeAnalysisContext(owner, owner.DeclaringAssembly);
+        var staticBase = new LocalVariable("staticBase", new Register(0, "r0"), storage);
+        var index = new LocalVariable("fieldOffset", new Register(1, "r1"));
+        var definition = new Instruction(0, OpCode.Move, index, new Immediate(0x1D14));
+        var definitions = new Dictionary<LocalVariable, Instruction> { [index] = definition };
+        var memory = new MemoryOperand(staticBase, index);
+
+        var success = MetadataResolver.TryFoldStaticFieldStorageIndex(memory, definitions, out var folded);
+
+        Assert.That(success, Is.True);
+        Assert.That(folded.Base, Is.SameAs(staticBase));
+        Assert.That(folded.Index, Is.Null);
+        Assert.That(folded.Scale, Is.Zero);
+        Assert.That(folded.Addend, Is.EqualTo(0x1D14));
+    }
+
+    [Test]
+    public void PreservesNonConstantStaticFieldIndex()
+    {
+        var owner = _appContext.SystemTypes.SystemObjectType;
+        var storage = new StaticFieldStorageTypeAnalysisContext(owner, owner.DeclaringAssembly);
+        var staticBase = new LocalVariable("staticBase", new Register(0, "r0"), storage);
+        var index = new LocalVariable("dynamicIndex", new Register(1, "r1"));
+
+        var success = MetadataResolver.TryFoldStaticFieldStorageIndex(
+            new MemoryOperand(staticBase, index),
+            new Dictionary<LocalVariable, Instruction>(),
+            out var folded);
+
+        Assert.That(success, Is.False);
+        Assert.That(folded.Index, Is.SameAs(index));
+    }
+
+    [Test]
+    public void DoesNotFoldIndexedLoadsFromOrdinaryManagedObjects()
+    {
+        var ordinaryObject = new LocalVariable("object", new Register(0, "r0"),
+            _appContext.SystemTypes.SystemObjectType);
+        var index = new LocalVariable("fieldOffset", new Register(1, "r1"));
+        var definitions = new Dictionary<LocalVariable, Instruction>
+        {
+            [index] = new Instruction(0, OpCode.Move, index, new Immediate(0x1D14))
+        };
+
+        var success = MetadataResolver.TryFoldStaticFieldStorageIndex(
+            new MemoryOperand(ordinaryObject, index),
+            definitions,
+            out var folded);
+
+        Assert.That(success, Is.False);
+        Assert.That(folded.Index, Is.SameAs(index));
+    }
+
+    [Test]
+    public void DoesNotFoldScaledStaticFieldIndices()
+    {
+        var owner = _appContext.SystemTypes.SystemObjectType;
+        var storage = new StaticFieldStorageTypeAnalysisContext(owner, owner.DeclaringAssembly);
+        var staticBase = new LocalVariable("staticBase", new Register(0, "r0"), storage);
+        var index = new LocalVariable("fieldOffset", new Register(1, "r1"));
+        var definitions = new Dictionary<LocalVariable, Instruction>
+        {
+            [index] = new Instruction(0, OpCode.Move, index, new Immediate(7))
+        };
+
+        var success = MetadataResolver.TryFoldStaticFieldStorageIndex(
+            new MemoryOperand(staticBase, index, 0, 2),
+            definitions,
+            out var folded);
+
+        Assert.That(success, Is.False);
+        Assert.That(folded.Scale, Is.EqualTo(2));
+    }
+}

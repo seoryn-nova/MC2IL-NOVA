@@ -19,7 +19,8 @@ public class GuardRemovalSafetyTests
         return new ISILControlFlowGraph(instructions);
     }
 
-    private static ISILControlFlowGraph ArmV7CctorGuard(long flagOffset, long finishedOffset)
+    private static ISILControlFlowGraph ArmV7CctorGuard(
+        long flagOffset, long finishedOffset, int flagWidth = 1, long flagMask = 2)
     {
         var klass = Local("klass");
         var flag = Local("hasCctor");
@@ -31,8 +32,8 @@ public class GuardRemovalSafetyTests
         var instructions = new List<Instruction>
         {
             new(0, OpCode.Move, klass, new MemoryOperand(null, null, 0x5000)),
-            new(0, OpCode.Move, flag, new MemoryOperand(klass, null, flagOffset)) { MemoryAccessSize = 1 },
-            new(0, OpCode.And, masked, flag, Imm(2)),
+            new(0, OpCode.Move, flag, new MemoryOperand(klass, null, flagOffset)) { MemoryAccessSize = flagWidth },
+            new(0, OpCode.And, masked, flag, Imm(flagMask)),
             new(0, OpCode.CheckEqual, flagIsZero, masked, Imm(0)),
             new(0, OpCode.ConditionalJump, merge, flagIsZero),
             new(0, OpCode.Move, finished, new MemoryOperand(klass, null, finishedOffset)) { MemoryAccessSize = 4 },
@@ -120,6 +121,48 @@ public class GuardRemovalSafetyTests
         Assert.That(graph.Instructions.Any(i => i.OpCode == OpCode.ConditionalJump), Is.False);
         Assert.That(graph.Instructions.Any(i => i.IsCall), Is.False);
         Assert.That(graph.Instructions.Any(i => i is { OpCode: OpCode.Move, Operands: [_, MemoryOperand] }), Is.False);
+    }
+
+    [Test]
+    public void RemovesUnity2018ArmV7HalfwordCctorGuardOnlyWithVerifiedHelperFingerprint()
+    {
+        var graph = ArmV7CctorGuard(flagOffset: 0xBE, finishedOffset: 0x70,
+            flagWidth: 2, flagMask: 0x200);
+
+        MetadataInitGuardRemover.RemoveArmV7CctorGuards(
+            graph, hasCctorFlagOffset: 0xBF, cctorFinishedOffset: 0x70,
+            classInitHelperFingerprintVerified: true);
+
+        Assert.That(graph.Instructions.Any(i => i.OpCode == OpCode.ConditionalJump), Is.False);
+        Assert.That(graph.Instructions.Any(i => i.IsCall), Is.False);
+        Assert.That(graph.Instructions.Any(i => i is { OpCode: OpCode.Move, Operands: [_, MemoryOperand] }), Is.False);
+    }
+
+    [Test]
+    public void KeepsUnity2018ArmV7HalfwordCctorGuardWithoutVerifiedHelperFingerprint()
+    {
+        var graph = ArmV7CctorGuard(flagOffset: 0xBE, finishedOffset: 0x70,
+            flagWidth: 2, flagMask: 0x200);
+
+        MetadataInitGuardRemover.RemoveArmV7CctorGuards(
+            graph, hasCctorFlagOffset: 0xBF, cctorFinishedOffset: 0x70);
+
+        Assert.That(graph.Instructions.Any(i => i.OpCode == OpCode.ConditionalJump), Is.True);
+        Assert.That(graph.Instructions.Any(i => i.IsCall), Is.True);
+    }
+
+    [Test]
+    public void KeepsUnity2018ArmV7HalfwordCctorGuardWithWrongMask()
+    {
+        var graph = ArmV7CctorGuard(flagOffset: 0xBE, finishedOffset: 0x70,
+            flagWidth: 2, flagMask: 2);
+
+        MetadataInitGuardRemover.RemoveArmV7CctorGuards(
+            graph, hasCctorFlagOffset: 0xBF, cctorFinishedOffset: 0x70,
+            classInitHelperFingerprintVerified: true);
+
+        Assert.That(graph.Instructions.Any(i => i.OpCode == OpCode.ConditionalJump), Is.True);
+        Assert.That(graph.Instructions.Any(i => i.IsCall), Is.True);
     }
 
     [Test]

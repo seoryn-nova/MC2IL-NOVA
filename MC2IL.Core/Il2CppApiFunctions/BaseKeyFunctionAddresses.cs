@@ -124,6 +124,7 @@ public abstract class BaseKeyFunctionAddresses
         AttemptInstructionAnalysisToFillGaps();
 
         FindThunks();
+        AttemptInstructionAnalysisAfterThunkResolution();
         Logger.InfoNewline(
             $"[FFNOVA_KEY_FUNCTION_MAP] metadata=0x{il2cpp_codegen_initialize_runtime_metadata:X}; "
             + $"metadataInline=0x{il2cpp_codegen_initialize_runtime_metadata_inline:X}; "
@@ -176,6 +177,12 @@ public abstract class BaseKeyFunctionAddresses
     protected virtual ulong FindFirstCallTargetInMethod(ulong methodVa) => 0;
 
     protected virtual void AttemptInstructionAnalysisToFillGaps()
+    {
+    }
+
+    // Runs after export/thunk discovery so architecture-specific fallbacks can preserve
+    // standard resolver results and fill only key functions that remain unresolved.
+    protected virtual void AttemptInstructionAnalysisAfterThunkResolution()
     {
     }
 

@@ -172,7 +172,7 @@ public class Instruction : IOperand
             or OpCode.CheckEqual or OpCode.CheckGreater or OpCode.CheckLess or OpCode.CheckNotEqual
             or OpCode.CheckGreaterOrEqual or OpCode.CheckLessOrEqual or OpCode.CheckGreaterUnsigned
             or OpCode.CheckLessUnsigned or OpCode.CheckGreaterOrEqualUnsigned or OpCode.CheckLessOrEqualUnsigned
-            or OpCode.Newobj or OpCode.Box or OpCode.IsInstance or OpCode.Select => 0,
+            or OpCode.Newobj or OpCode.NewArr or OpCode.Box or OpCode.IsInstance or OpCode.Select => 0,
         OpCode.Call or OpCode.IndirectCall when _operands.Count > 1 => 1,
         _ => -1
     };
@@ -228,6 +228,7 @@ public class Instruction : IOperand
                 ? _operands.Skip(2).Prepend(_operands[0]).ToList()
                 : _operands.Take(1).ToList(),
 
+            OpCode.NewArr when _operands.Count > 2 => [_operands[2]],
             OpCode.CallVoid or OpCode.Phi => _operands.Skip(1).ToList(),
             OpCode.CheckEqual or OpCode.CheckGreater or OpCode.CheckLess
                 or OpCode.CheckNotEqual or OpCode.CheckGreaterOrEqual or OpCode.CheckLessOrEqual
