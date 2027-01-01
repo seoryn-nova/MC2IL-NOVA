@@ -1096,10 +1096,10 @@ internal static class ClassHierarchyTestRecovery
         var expectedTargetType = nativeMethodPointer switch
         {
             0x00A11110UL => "UnityEngine.ShaderVariantCollection",
-            0x010E85FCUL or 0x010E93C4UL => "UnityEngine.GameObject",
+            0x010E85FCUL or 0x010E93C4UL or 0x010E9904UL => "UnityEngine.GameObject",
             _ => null
         };
-        var isStartupGameObjectCast = nativeMethodPointer is 0x010E85FCUL or 0x010E93C4UL;
+        var isStartupGameObjectCast = nativeMethodPointer is 0x010E85FCUL or 0x010E93C4UL or 0x010E9904UL;
         if (expectedTargetType == null)
             return;
 
@@ -1221,7 +1221,7 @@ internal static class ClassHierarchyTestRecovery
         var isOriginalLoadPendingGame = nativeMethodPointer == 0x01F640F4UL;
         var isOriginalAwakeShaderCast = nativeMethodPointer == 0x00A11110UL
             && targetType.FullName == "UnityEngine.ShaderVariantCollection";
-        var isOriginalStartupGameObjectCast = nativeMethodPointer is 0x010E85FCUL or 0x010E93C4UL
+        var isOriginalStartupGameObjectCast = nativeMethodPointer is 0x010E85FCUL or 0x010E93C4UL or 0x010E9904UL
             && targetType.FullName == "UnityEngine.GameObject" && targetType.IsSealed;
         if (method.AppContext.MetadataVersion != 24.1f
             || method.AppContext.InstructionSet is not ArmV7InstructionSet
@@ -1628,6 +1628,7 @@ internal static class ClassHierarchyTestRecovery
         {
             0x010E85FCUL => "stack_-1C",
             0x010E93C4UL => "stack_-24",
+            0x010E9904UL => "stack_-2C",
             _ => null
         };
         if (expectedSlot == null)
