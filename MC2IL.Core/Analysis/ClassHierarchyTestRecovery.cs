@@ -773,6 +773,14 @@ internal static class ClassHierarchyTestRecovery
     /// LocLang. The 1.62.2 ARMv7 body copies entry r0 to r4, preserves r4 until
     /// this call, then loads r0 from r4 immediately before CheckAndAdjustLanguage.
     /// </summary>
+    /// <summary>
+    /// Audits the exact StartGame CheckAndAdjustLanguage call without rewriting its
+    /// receiver. The original 1.62.2 native caller loads the receiver from a GameConfig
+    /// static-field slot (+0x5c), writes through that object at +0x2c, then calls
+    /// CheckAndAdjustLanguage at 0x010E8850. This is not the separate get_gameObject
+    /// call at 0x010E88F8. Until the static field's metadata identity and managed type
+    /// are matched, preserving the unresolved call is safer than substituting this.
+    /// </summary>
     internal static int RecoverArmV7StartupCheckAndAdjustLanguageReceiver(MethodAnalysisContext method)
     {
         if (method.AppContext.MetadataVersion != 24.1f
@@ -781,8 +789,7 @@ internal static class ClassHierarchyTestRecovery
             || (method.UnderlyingPointer & ~1UL) != 0x010E85FCUL)
             return 0;
 
-        var instructions = method.ControlFlowGraph!.Instructions;
-        var candidates = instructions.Where(instruction =>
+        var candidates = method.ControlFlowGraph!.Instructions.Where(instruction =>
             instruction.Index == 259
             && instruction.OpCode == OpCode.CallVoid
             && instruction.Operands.Count >= 2
@@ -797,20 +804,6 @@ internal static class ClassHierarchyTestRecovery
                 _ => false
             })).ToArray();
 
-        if (candidates is not [var call]
-            || call.Operands[1] is not LocalVariable previousReceiver
-            || previousReceiver.IsThis
-            || method.Locals.SingleOrDefault(local =>
-                local.IsThis && local.Type?.FullName == "COW.GameStartup") is not { } thisLocal)
-        {
-            Console.Error.WriteLine(
-                $"[FFNOVA_STARTUP_LANGUAGE_RECEIVER_REJECT] method=0x010E85FC; " +
-                $"calls={candidates.Length}; " +
-                $"receiver={(candidates.FirstOrDefault()?.Operands.ElementAtOrDefault(1)?.ToString() ?? "<none>")}; " +
-                "expected exactly one CheckAndAdjustLanguage call and one typed this parameter");
-            return 0;
-        }
-
         var native = ArmV7Utils.Decode(method.AppContext, method.UnderlyingPointer, method.RawBytes);
         static string Normalize(string operand) =>
             string.Concat(operand.Where(character => !char.IsWhiteSpace(character))).ToLowerInvariant();
@@ -821,39 +814,25 @@ internal static class ClassHierarchyTestRecovery
                 && string.Equals(instruction.Mnemonic, mnemonic, StringComparison.OrdinalIgnoreCase)
                 && Normalize(instruction.Operand) == Normalize(operand));
 
-        var entryReceiverPreserved =
-            HasInstruction(0x010E8608UL, "mov", "r4, r0")
-            && HasInstruction(0x010E88F0UL, "mov", "r0, r4")
-            && HasInstruction(0x010E88F4UL, "mov", "r1, #0")
-            && HasInstruction(0x010E88F8UL, "bl", "#0x10e8324")
-            && !native.Where(instruction =>
-                    unchecked((ulong)instruction.Address) > 0x010E8608UL
-                    && unchecked((ulong)instruction.Address) < 0x010E88F0UL)
-                .Any(instruction =>
-                {
-                    var operands = instruction.Operand.Split(',');
-                    if (operands.Length == 0 || Normalize(operands[0]) != "r4")
-                        return false;
-                    return instruction.Mnemonic.StartsWith("ldr", StringComparison.OrdinalIgnoreCase)
-                        || instruction.Mnemonic is "mov" or "add" or "sub" or "and" or "orr"
-                            or "eor" or "mul" or "mla" or "lsl" or "lsr" or "asr" or "adr";
-                });
+        var exactNativeReceiverProvenance =
+            HasInstruction(0x010E883CUL, "ldr", "r0, [pc, #0x54c]")
+            && HasInstruction(0x010E8840UL, "ldr", "r0, [pc, r0]")
+            && HasInstruction(0x010E8844UL, "ldr", "r0, [r0]")
+            && HasInstruction(0x010E8848UL, "ldr", "r0, [r0, #0x5c]")
+            && HasInstruction(0x010E884CUL, "str", "r5, [r0, #0x2c]")
+            && HasInstruction(0x010E8850UL, "bl", "#0x10e8324");
 
-        if (!entryReceiverPreserved)
-        {
-            Console.Error.WriteLine(
-                "[FFNOVA_STARTUP_LANGUAGE_RECEIVER_REJECT] method=0x010E85FC; " +
-                "native r4 entry-receiver preservation / call fingerprint did not match");
-            return 0;
-        }
+        var receiver = candidates.Length == 1
+            ? candidates[0].Operands[1].ToString()
+            : "<ambiguous-or-missing>";
 
-        call.SetOperand(1, thisLocal);
         Console.Error.WriteLine(
-            "[FFNOVA_STARTUP_LANGUAGE_RECEIVER_REWRITE] method=0x010E85FC; " +
-            "call=0x010E88F8; target=0x010E8324; " +
-            $"oldReceiver={previousReceiver}; newReceiver=this; " +
-            "proof=entry r0->r4 + no r4 clobber + exact mov r0,r4 + exact BL target");
-        return 1;
+            $"[FFNOVA_STARTUP_LANGUAGE_RECEIVER_UNRESOLVED] method=0x010E85FC; " +
+            $"calls={candidates.Length}; nativeCall=0x010E8850; receiver={receiver}; " +
+            $"nativeProvenance={(exactNativeReceiverProvenance ? "GameConfig.static+0x5C" : "fingerprint-mismatch")}; " +
+            "metadataFieldIdentityAndType=unproven; receiverRewrite=skipped");
+
+        return 0;
     }
 
     private static void RecoverArmV7KnownDirectRuntimeTypeCasts(
