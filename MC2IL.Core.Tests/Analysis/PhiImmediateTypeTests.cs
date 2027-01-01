@@ -292,4 +292,56 @@ public class PhiImmediateTypeTests
         Assert.That(changed, Is.False);
         Assert.That(destination.Type, Is.Null);
     }
+
+    [Test]
+    public void BooleanEqualOneFalseEdgeProvesZero()
+    {
+        var flag = new LocalVariable("flag", new Register(null, "flag"), Types.SystemBooleanType);
+        var condition = new LocalVariable("condition", new Register(null, "condition"), Types.SystemBooleanType);
+        var comparison = new Instruction(-1, OpCode.CheckEqual,
+            Ops(condition, flag, new Immediate(1)));
+        var definitions = new Dictionary<LocalVariable, Instruction?> { [condition] = comparison };
+
+        Assert.That(LocalVariables.ConditionProvesZero(
+            condition, conditionValue: false, flag, definitions, new HashSet<LocalVariable>()), Is.True);
+    }
+
+    [Test]
+    public void BooleanNotEqualOneTrueEdgeProvesZero()
+    {
+        var flag = new LocalVariable("flag", new Register(null, "flag"), Types.SystemBooleanType);
+        var condition = new LocalVariable("condition", new Register(null, "condition"), Types.SystemBooleanType);
+        var comparison = new Instruction(-1, OpCode.CheckNotEqual,
+            Ops(condition, flag, new Immediate(1)));
+        var definitions = new Dictionary<LocalVariable, Instruction?> { [condition] = comparison };
+
+        Assert.That(LocalVariables.ConditionProvesZero(
+            condition, conditionValue: true, flag, definitions, new HashSet<LocalVariable>()), Is.True);
+    }
+
+    [Test]
+    public void BooleanEqualOneTrueEdgeDoesNotProveZero()
+    {
+        var flag = new LocalVariable("flag", new Register(null, "flag"), Types.SystemBooleanType);
+        var condition = new LocalVariable("condition", new Register(null, "condition"), Types.SystemBooleanType);
+        var comparison = new Instruction(-1, OpCode.CheckEqual,
+            Ops(condition, flag, new Immediate(1)));
+        var definitions = new Dictionary<LocalVariable, Instruction?> { [condition] = comparison };
+
+        Assert.That(LocalVariables.ConditionProvesZero(
+            condition, conditionValue: true, flag, definitions, new HashSet<LocalVariable>()), Is.False);
+    }
+
+    [Test]
+    public void IntegerEqualOneFalseEdgeDoesNotProveZero()
+    {
+        var value = new LocalVariable("value", new Register(null, "value"), Types.SystemInt32Type);
+        var condition = new LocalVariable("condition", new Register(null, "condition"), Types.SystemBooleanType);
+        var comparison = new Instruction(-1, OpCode.CheckEqual,
+            Ops(condition, value, new Immediate(1)));
+        var definitions = new Dictionary<LocalVariable, Instruction?> { [condition] = comparison };
+
+        Assert.That(LocalVariables.ConditionProvesZero(
+            condition, conditionValue: false, value, definitions, new HashSet<LocalVariable>()), Is.False);
+    }
 }
