@@ -478,7 +478,15 @@ internal static class ClassHierarchyTestRecovery
         {
             Immediate immediate => (immediate.UnsignedValue & ~1UL) == 0x02080A88UL,
             MethodAnalysisContext resolved =>
-                (resolved.UnderlyingPointer & ~1UL) == 0x02080A88UL,
+                (resolved.UnderlyingPointer & ~1UL) == 0x02080A88UL
+                // Unity generic method references can be resolved from RGCTX after the
+                // raw call target has been consumed, leaving a managed method context
+                // whose metadata MethodPointer is zero. In that case the pinned caller,
+                // exact BL address/target bytes, and exact generic managed identity below
+                // jointly identify the call; do not reject solely because pointer==0.
+                || resolved.DeclaringType?.FullName == "UnityEngine.GameObject"
+                    && resolved.Name == "GetComponent"
+                    && !resolved.IsStatic,
             _ => false
         };
 
