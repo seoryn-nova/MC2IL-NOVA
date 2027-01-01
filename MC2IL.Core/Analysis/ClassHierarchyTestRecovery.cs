@@ -801,8 +801,11 @@ internal static class ClassHierarchyTestRecovery
         var candidates = method.ControlFlowGraph!.Instructions.Where(instruction =>
             instruction.Index == 259
             && instruction.OpCode == OpCode.CallVoid
-            && instruction.NativeAddress == 0x010E8850UL
-            && instruction.Operands.Count == 2
+            // Call-argument remapping can add hidden MethodInfo/stack operands,
+            // and later ISIL passes may drop NativeAddress. The pinned method,
+            // exact ISIL site, managed callee identity, and exact native ARM
+            // fingerprint below are the authoritative combined proof.
+            && instruction.Operands.Count >= 2
             && (instruction.Operands[0] switch
             {
                 Immediate immediate => (immediate.UnsignedValue & ~1UL) == targetPointer,
