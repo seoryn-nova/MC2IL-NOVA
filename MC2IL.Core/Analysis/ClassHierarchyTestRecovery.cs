@@ -837,13 +837,16 @@ internal static class ClassHierarchyTestRecovery
         var gameConfig = method.AppContext.Assemblies
             .SelectMany(assembly => assembly.Types)
             .SingleOrDefault(type => type.FullName == "COW.GameConfig");
+        // 0x5C is the Il2CppClass.static_fields pointer offset, not a
+        // GameConfig field offset. Native code then stores CurrentLang through
+        // that pointer at +0x2C. Inspect the actual static-field slot written.
         var staticSlotFields = gameConfig?.Fields
-            .Where(field => field.IsStatic && field.Offset == 0x5C)
+            .Where(field => field.IsStatic && field.Offset == 0x2C)
             .ToArray() ?? [];
         var staticSlotDescription = staticSlotFields.Length == 0
-            ? "<no unique metadata field at 0x5C>"
+            ? "<no unique metadata field at static_fields+0x2C>"
             : string.Join("|", staticSlotFields.Select(field =>
-                $"{field.Name}:{field.FieldType.FullName}@0x{field.Offset:X}"));
+                $"{field.Name}:{field.FieldType.FullName}@static+0x{field.Offset:X}"));
         var staticStorageLocals = method.Locals
             .Where(local => local.Type is StaticFieldStorageTypeAnalysisContext storage
                 && storage.OwnerType.FullName == "COW.GameConfig")
@@ -853,7 +856,7 @@ internal static class ClassHierarchyTestRecovery
         Console.Error.WriteLine(
             $"[FFNOVA_STARTUP_LANGUAGE_RECEIVER_UNRESOLVED] method=0x010E85FC; " +
             $"calls={candidates.Length}; nativeCall=0x010E8850; receiver={receiver}; " +
-            $"nativeProvenance={(exactNativeReceiverProvenance ? "GameConfig.static+0x5C" : "fingerprint-mismatch")}; " +
+            $"nativeProvenance={(exactNativeReceiverProvenance ? "GameConfig.static_fields+0x2C" : "fingerprint-mismatch")}; " +
             $"metadataSlot={staticSlotDescription}; " +
             $"staticStorageLocals={string.Join("|", staticStorageLocals)}; receiverRewrite=skipped");
 
