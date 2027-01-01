@@ -348,6 +348,15 @@ internal static class ClassHierarchyTestRecovery
         const int hierarchyDepthOffset = 0xB8;
         const int hierarchyOffset = 0x64;
 
+        var loadScriptObjectGenericType = (method.UnderlyingPointer & ~1UL) == ArmV7LoadScriptObjectNativeMethodPointer
+            && method.DeclaringType?.FullName == "GCommon.ConfigDataManager"
+            && method.Name == "LoadScriptObject"
+            && method.GenericParameters is [var loadScriptGenericParameter]
+            && loadScriptGenericParameter.Name == "T"
+            && MatchesArmV7LoadScriptObjectNativeBody(method)
+                ? loadScriptGenericParameter
+                : null;
+
         if (method.AppContext.MetadataVersion != 24.1f
             || method.AppContext.InstructionSet is not ArmV7InstructionSet
             || depthBlock.BlockType != BlockType.TwoWay
@@ -390,7 +399,9 @@ internal static class ClassHierarchyTestRecovery
 
         var receiver = LoadBase(objectClassLoad, 0, pointerSize);
         if (receiver?.Type is not { } receiverType
-            || !IlGenerator.IsManagedReference(receiverType))
+            || !IlGenerator.IsManagedReference(receiverType)
+                && (loadScriptObjectGenericType == null
+                    || !MetadataResolver.IsSameType(receiverType, loadScriptObjectGenericType)))
             return;
 
         // In several lobby methods, typeof(T) is loaded in a dominating
@@ -412,14 +423,17 @@ internal static class ClassHierarchyTestRecovery
                 instruction.OpCode == OpCode.Move
                 && ReferenceEquals(instruction.Destination, candidateClass)
                 && instruction.Operands.Count == 2
-                && instruction.Operands[1] is TypeAnalysisContext
-                {
-                    Definition: not null,
-                    IsInterface: false,
-                    IsValueType: false,
-                    GenericParameters.Count: 0
-                } candidateType
-                && !candidateType.IsDelegate).ToArray();
+                && instruction.Operands[1] is TypeAnalysisContext candidateType
+                && (candidateType is
+                    {
+                        Definition: not null,
+                        IsInterface: false,
+                        IsValueType: false,
+                        GenericParameters.Count: 0
+                    }
+                    && !candidateType.IsDelegate
+                    || loadScriptObjectGenericType != null
+                        && MetadataResolver.IsSameType(candidateType, loadScriptObjectGenericType))).ToArray();
             if (typeDefinitions is not [var typeLoad]
                 || typeLoad.Operands[1] is not TypeAnalysisContext type)
                 continue;
@@ -627,13 +641,16 @@ internal static class ClassHierarchyTestRecovery
             return;
 
         var isOriginalLoadPendingGame = (method.UnderlyingPointer & ~1UL) == 0x01F640F4UL;
-        if (isOriginalLoadPendingGame)
+        var isOriginalLoadScriptObject = loadScriptObjectGenericType != null
+            && MetadataResolver.IsSameType(targetType, loadScriptObjectGenericType);
+        if (isOriginalLoadPendingGame || isOriginalLoadScriptObject)
         {
             if (!TryRewriteArmV7InvalidCastFailure(
                     method, graph, depthBlock, membershipBlock, depthFailure, miss,
                     targetType, out var castFailureDetail))
                 return;
-            Trace("CAST_FAILURE_REWRITE", castFailureDetail);
+            Trace(isOriginalLoadScriptObject ? "LOADSCRIPT_OBJECT_CAST_FAILURE_REWRITE" : "CAST_FAILURE_REWRITE",
+                castFailureDetail);
             graph.RemoveUnreachableBlocks();
         }
         else if (!TryFindEquivalentNullFailureJoin(depthFailure, miss, out var nullJoin, out var nullLocals))
