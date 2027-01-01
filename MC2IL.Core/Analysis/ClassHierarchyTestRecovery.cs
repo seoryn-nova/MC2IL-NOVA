@@ -431,6 +431,183 @@ internal static class ClassHierarchyTestRecovery
     /// before the generic GetComponent<T> call. Only that exact proven value is
     /// narrowed at the call site; no global Object-to-GameObject type inference occurs.
     /// </summary>
+    /// <summary>
+    /// Narrows the exact UnityEngine.Object returned by Object.Instantiate to
+    /// GameObject only after the original native exact-class comparison succeeds.
+    /// The 1.62.2 CreateUI(Type) body makes three get_transform calls and one
+    /// AddComponent call on that same object. Do not broaden any other Object
+    /// receiver or any other method.
+    /// </summary>
+    internal static int RecoverArmV7CreateUiGameObjectReceivers(MethodAnalysisContext method)
+    {
+        if ((method.UnderlyingPointer & ~1UL) != 0x010E9904UL
+            || method.AppContext.MetadataVersion != 24.1f
+            || method.AppContext.InstructionSet is not ArmV7InstructionSet)
+            return 0;
+
+        var graph = method.ControlFlowGraph!;
+        var instructions = graph.Instructions;
+        var typeCheckCandidates = new List<(Block BranchBlock, Block SuccessBlock,
+            LocalVariable Receiver, TypeAnalysisContext TargetType)>();
+
+        foreach (var block in graph.Blocks)
+        {
+            var meaningful = block.Instructions
+                .Where(instruction => instruction.OpCode != OpCode.Nop)
+                .ToArray();
+            if (block.BlockType != BlockType.TwoWay
+                || block.Successors.Count != 2
+                || meaningful is not [var classLoad, var comparison, var branch]
+                || classLoad is not
+                    {
+                        OpCode: OpCode.Move,
+                        MemoryAccessSize: 4,
+                        Operands:
+                        [
+                            LocalVariable classPointer,
+                            MemoryOperand
+                            {
+                                Base: LocalVariable receiver,
+                                Index: null,
+                                Scale: 0,
+                                Addend: 0
+                            }
+                        ]
+                    }
+                || classPointer.Type is not RuntimeClassTypeAnalysisContext runtimeClass
+                || receiver.Type?.FullName != "UnityEngine.Object"
+                || !MetadataResolver.IsSameType(runtimeClass.RepresentedType, receiver.Type)
+                || !TryGetDirectRuntimeTypeComparison(comparison, classPointer,
+                    out var condition, out var targetType)
+                || targetType.FullName != "UnityEngine.GameObject"
+                || !targetType.IsSealed
+                || branch is not
+                    {
+                        OpCode: OpCode.ConditionalJump,
+                        Operands: [Block successBlock, LocalVariable branchCondition]
+                    }
+                || !ReferenceEquals(branchCondition, condition)
+                || !block.Successors.Contains(successBlock)
+                || !HasCheckedReceiver(block, receiver))
+                continue;
+
+            typeCheckCandidates.Add((block, successBlock, receiver, targetType));
+        }
+
+        if (typeCheckCandidates is not [var proof])
+        {
+            Console.WriteLine(
+                $"[FFNOVA_CREATEUI_GAMEOBJECT_RECEIVER_REJECT] method=0x010E9904; " +
+                $"typeChecks={typeCheckCandidates.Count}");
+            return 0;
+        }
+
+        var dominators = new DominatorInfo(graph);
+        var copyDefinitions = instructions
+            .Where(instruction => instruction.Destination is LocalVariable)
+            .GroupBy(instruction => (LocalVariable)instruction.Destination!)
+            .Where(group => group.Count() == 1)
+            .ToDictionary(group => group.Key, group => group.Single());
+
+        bool IsExactMoveAlias(LocalVariable value, LocalVariable root, HashSet<LocalVariable> visited)
+        {
+            if (ReferenceEquals(value, root))
+                return true;
+            if (!visited.Add(value)
+                || !copyDefinitions.TryGetValue(value, out var definition)
+                || definition is not
+                    {
+                        OpCode: OpCode.Move,
+                        Operands: [LocalVariable destination, LocalVariable source]
+                    }
+                || !ReferenceEquals(destination, value))
+                return false;
+            return IsExactMoveAlias(source, root, visited);
+        }
+
+        bool IsTarget(IOperand operand, ulong address, string methodName) => operand switch
+        {
+            Immediate immediate => (immediate.UnsignedValue & ~1UL) == address,
+            MethodAnalysisContext target =>
+                (target.UnderlyingPointer & ~1UL) == address
+                && target.Name == methodName
+                && target.DeclaringType?.FullName == "UnityEngine.GameObject"
+                && !target.IsStatic,
+            _ => false
+        };
+
+        var calls = instructions.Where(instruction =>
+                instruction is
+                {
+                    Index: 123 or 155 or 216 or 257,
+                    OpCode: OpCode.Call
+                })
+            .ToArray();
+
+        var transformCalls = calls.Where(instruction =>
+                instruction.Index is 123 or 155 or 216
+                && instruction.Operands.Count > 2
+                && IsTarget(instruction.Operands[0], 0x02802EE8UL, "get_transform"))
+            .ToArray();
+        var addComponentCalls = calls.Where(instruction =>
+                instruction.Index == 257
+                && instruction.Operands.Count > 2
+                && IsTarget(instruction.Operands[0], 0x02802AB0UL, "AddComponent"))
+            .ToArray();
+
+        var expectedCalls = transformCalls.Concat(addComponentCalls).ToArray();
+        if (transformCalls.Length != 3 || addComponentCalls.Length != 1 || expectedCalls.Length != 4)
+        {
+            Console.WriteLine(
+                "[FFNOVA_CREATEUI_GAMEOBJECT_RECEIVER_REJECT] method=0x010E9904; " +
+                $"getTransform={transformCalls.Length}; addComponent={addComponentCalls.Length}; " +
+                $"total=4 expected exact original call sequence");
+            return 0;
+        }
+
+        var callBlocks = expectedCalls.Select(call =>
+            graph.Blocks.SingleOrDefault(block => block.Instructions.Contains(call))).ToArray();
+        var callReceivers = expectedCalls.Select(call =>
+            call.Operands[2] as LocalVariable).ToArray();
+
+        if (callBlocks.Any(block => block == null)
+            || callReceivers.Any(receiver => receiver == null)
+            || callReceivers.Any(receiver =>
+                receiver!.Type?.FullName is not ("UnityEngine.Object" or "UnityEngine.GameObject"))
+            || expectedCalls.Where((call, index) =>
+                !IsExactMoveAlias(callReceivers[index]!, proof.Receiver, new HashSet<LocalVariable>()))
+                .Any()
+            || callBlocks.Any(block => !dominators.Dominates(proof.SuccessBlock, block!)))
+        {
+            Console.WriteLine(
+                "[FFNOVA_CREATEUI_GAMEOBJECT_RECEIVER_REJECT] method=0x010E9904; " +
+                $"receiverAliases={string.Join(",", callReceivers.Select(receiver => receiver?.Name ?? "<not-local>"))}; " +
+                "all call receivers must be exact move aliases of the non-null object checked against typeof(GameObject), " +
+                "and the matching branch must dominate every call");
+            return 0;
+        }
+
+        var typedReceiver = new LocalVariable(
+            "createdGameObject", proof.Receiver.Register, proof.TargetType);
+        proof.SuccessBlock.Instructions.Insert(
+            0,
+            new Instruction(-1, OpCode.IsInstance, [typedReceiver, proof.Receiver, proof.TargetType]));
+
+        for (var i = 0; i < expectedCalls.Length; i++)
+        {
+            var receiverIndex = 2;
+            expectedCalls[i].SetOperand(receiverIndex, typedReceiver);
+        }
+
+        Console.WriteLine(
+            "[FFNOVA_CREATEUI_GAMEOBJECT_RECEIVER_REWRITE] method=0x010E9904; " +
+            "typeCheck=typeof(UnityEngine.GameObject); " +
+            $"receiver={proof.Receiver.Name}; typedLocal={typedReceiver.Name}; " +
+            $"getTransformCalls={transformCalls.Length}; addComponentCalls={addComponentCalls.Length}; " +
+            "proof=exact runtime-class equality + original non-null check + success edge dominates all receivers");
+        return expectedCalls.Length;
+    }
+
     internal static int RecoverArmV7StartupGetComponentReceivers(MethodAnalysisContext method)
     {
         if (method.AppContext.MetadataVersion != 24.1f
