@@ -1077,7 +1077,7 @@ public static class LocalVariables
 
     // Logical operations on boolean flags stay boolean. Without this edge, negated/composed
     // branch conditions lose their type, become object locals, and decompile as numeric 0/1.
-    private static bool PropagateBooleanResult(Instruction instruction, SystemTypesContext types)
+    internal static bool PropagateBooleanResult(Instruction instruction, SystemTypesContext types)
     {
         if (instruction.Operands[0] is not LocalVariable { Type: null } destination)
             return false;
@@ -1098,11 +1098,16 @@ public static class LocalVariables
         if (!leftIsBoolean && !rightIsBoolean)
             return false;
 
-        static bool IsBooleanOrBit(IOperand operand, bool isBoolean) =>
-            isBoolean || operand is Immediate { Value: 0 or 1 };
+        static bool IsBooleanOrBit(IOperand operand, bool isBoolean, bool andOperation) =>
+            isBoolean
+            || operand is Immediate { Value: 0 or 1 }
+            // A canonical Boolean is only 0 or 1, so AND with an all-ones
+            // low byte (or the full all-ones word) remains exactly 0 or 1.
+            // Do not apply this to OR/XOR, which can produce non-Boolean bits.
+            || andOperation && operand is Immediate { Value: -1 or 255 };
 
-        return IsBooleanOrBit(instruction.Operands[1], leftIsBoolean)
-            && IsBooleanOrBit(instruction.Operands[2], rightIsBoolean)
+        return IsBooleanOrBit(instruction.Operands[1], leftIsBoolean, instruction.OpCode == OpCode.And)
+            && IsBooleanOrBit(instruction.Operands[2], rightIsBoolean, instruction.OpCode == OpCode.And)
             && SetTypeIfUnknown(destination, types.SystemBooleanType);
     }
 
