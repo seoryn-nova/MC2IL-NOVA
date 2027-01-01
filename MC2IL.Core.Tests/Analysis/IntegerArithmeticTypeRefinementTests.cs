@@ -90,6 +90,19 @@ public class IntegerArithmeticTypeRefinementTests
     }
 
     [Test]
+    public void NumericConversionRefinesStaleObjectSourceToProvenInputType()
+    {
+        var destination = new LocalVariable("result", new Register(null, "r0"));
+        var source = new LocalVariable("source", new Register(null, "r1"), Types.SystemObjectType);
+        var conversion = new Instruction(0, OpCode.Convert, destination, source,
+            new NumericConversion(NumericConversionKind.Float32ToInt32Truncate));
+
+        Assert.That(LocalVariables.PropagateNumericConversion(conversion, Types), Is.True);
+        Assert.That(source.Type, Is.SameAs(Types.SystemSingleType));
+        Assert.That(destination.Type, Is.SameAs(Types.SystemInt32Type));
+    }
+
+    [Test]
     public void RefinesStaleManagedReferenceWhenBothArithmeticInputsAreProvenInt32()
     {
         var destination = new LocalVariable("r0", new Register(null, "r0"), Types.SystemObjectType);
