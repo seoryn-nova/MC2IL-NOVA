@@ -489,14 +489,10 @@ internal static class ClassHierarchyTestRecovery
             // The pre-SSA receiver recovery runs before conservative post-SSA
             // validation. Depending on earlier call resolution, this exact call site
             // can still be the raw ARM immediate or can already carry the resolved
-            // GameObject.GetComponent<T> MethodAnalysisContext. Accept both shapes,
-            // but keep the native method address, call index, and any resolved result
-            // type pinned. Before the final type fixpoint the result local may still be
-            // untyped, so do not reject an otherwise proven receiver on that basis.
-            && IsExpectedGetComponentTarget(instruction.Operands[0])
-            && (instruction.Operands[1] is not LocalVariable result
-                || result.Type == null
-                || result.Type.FullName == proof.ExpectedReturnType)).ToArray();
+            // MethodAnalysisContext. The native call address, unique call index,
+            // exact GameObject check, and success-edge dominance prove the receiver;
+            // the intermediate result local is not needed to narrow that receiver.
+            && IsExpectedGetComponentTarget(instruction.Operands[0])).ToArray();
 
         if (comparisonCandidates is not [var comparison]
             || branchCandidates is not [var branch]
@@ -850,7 +846,7 @@ internal static class ClassHierarchyTestRecovery
         call.SetOperand(1, thisLocal);
         Console.Error.WriteLine(
             "[FFNOVA_STARTUP_LANGUAGE_RECEIVER_REWRITE] method=0x010E85FC; " +
-            "call=0x010E88F8; target=0x027FA20C; " +
+            "call=0x010E88F8; target=0x010E8324; " +
             $"oldReceiver={previousReceiver}; newReceiver=this; " +
             "proof=entry r0->r4 + no r4 clobber + exact mov r0,r4 + exact BL target");
         return 1;
