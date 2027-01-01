@@ -225,6 +225,50 @@ public sealed class ElfFile : ElfStyleRelocationsBinary
         }
     }
 
+    /// <summary>
+    /// Resolves an ARMv7 pointer which refers to either word of an R_ARM_RELATIVE
+    /// record in .rel.dyn. Some Unity 2018.4 IL2CPP metadata slots point at these
+    /// records instead of directly at their relocation target slot.
+    /// </summary>
+    public bool TryResolveArmV7RelativeRelocationTarget(ulong recordWordAddress, out ulong targetAddress)
+    {
+        targetAddress = 0;
+        if (!is32Bit || _elfHeader?.Machine != (ushort)ElfMachine.EM_ARM)
+            return false;
+
+        var section = _elfSectionHeaderEntries.FirstOrDefault(entry => entry.Name == ".rel.dyn");
+        if (section == null || section.Size < (ulong)ElfRelEntry.StructSize32Bit || _globalOffset < 0)
+            return false;
+
+        var sectionStart = checked((ulong)_globalOffset + section.VirtualAddress);
+        var sectionEnd = checked(sectionStart + section.Size);
+        if (recordWordAddress < sectionStart || recordWordAddress >= sectionEnd)
+            return false;
+
+        var relativeOffset = recordWordAddress - sectionStart;
+        var wordOffset = relativeOffset % (ulong)ElfRelEntry.StructSize32Bit;
+        // Callers may hold a pointer to r_offset or to r_info, but not an arbitrary
+        // byte inside the relocation record.
+        if (wordOffset is not (0 or sizeof(uint)))
+            return false;
+
+        var recordIndex = relativeOffset / (ulong)ElfRelEntry.StructSize32Bit;
+        var rawRecordAddress = checked(section.RawAddress + recordIndex * (ulong)ElfRelEntry.StructSize32Bit);
+        if (rawRecordAddress > long.MaxValue)
+            return false;
+
+        var record = ReadReadableAtRawAddr<ElfRelEntry>((long)rawRecordAddress);
+        if (!IsArmV7RelativeRelocationInfo(record.Info) || record.Offset == 0)
+            return false;
+
+        targetAddress = record.Offset;
+        return true;
+    }
+
+    internal static bool IsArmV7RelativeRelocationInfo(ulong info)
+        => (info & 0xFF) == (uint)ElfRelocationType.R_ARM_RELATIVE
+            && (info >> 8) == 0;
+
     public string? GetArm64PltImport(ulong address)
     {
         if (_arm64PltImports.Count == 0 || (address & 3) != 0 || !TryMapVirtualAddressToRaw(address, out var raw)
