@@ -2393,6 +2393,74 @@ internal static class ClassHierarchyTestRecovery
             return true;
         }
 
+        // Some 1.62.2 casts do not materialize a null merge local. Both
+        // hierarchy-failure edges instead converge directly on the same
+        // IL2CPP cast/null exception helper. Accept that form only when each
+        // path consists solely of local copies/unconditional jumps, and the
+        // first instruction in their common multi-predecessor block is the
+        // exact helper with the original zero-valued argument slot.
+        if (TryTraceSharedCastFailureHelper(depthFailure, out var depthHelper)
+            && TryTraceSharedCastFailureHelper(miss, out var missHelper)
+            && ReferenceEquals(depthHelper, missHelper))
+        {
+            join = depthHelper;
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool TryTraceSharedCastFailureHelper(Block start, out Block? helper)
+    {
+        helper = null;
+        var visited = new HashSet<Block>();
+        var current = start;
+
+        for (var depth = 0; depth < 8; depth++)
+        {
+            if (!visited.Add(current))
+                return false;
+
+            var meaningful = current.Instructions
+                .Where(instruction => instruction.OpCode != OpCode.Nop)
+                .ToArray();
+
+            if (meaningful.FirstOrDefault() is
+                    {
+                        OpCode: OpCode.Call,
+                        Operands: [Immediate { Value: 0x0078F71C }, _, Immediate { Value: 0 }, ..]
+                    }
+                && current.Predecessors.Count > 1)
+            {
+                helper = current;
+                return true;
+            }
+
+            foreach (var instruction in meaningful)
+            {
+                if (instruction.OpCode == OpCode.Move
+                    && instruction.Destination is LocalVariable
+                    && instruction.Operands.Count == 2
+                    && (instruction.Operands[1] is LocalVariable
+                        or Immediate { Value: 0 }
+                        or DefaultValue))
+                    continue;
+
+                if (instruction.OpCode == OpCode.Jump
+                    && instruction.Operands is [Block target]
+                    && ReferenceEquals(target, current.Successors.FirstOrDefault())
+                    && ReferenceEquals(instruction, meaningful.LastOrDefault()))
+                    continue;
+
+                return false;
+            }
+
+            if (current.Successors.Count != 1)
+                return false;
+
+            current = current.Successors[0];
+        }
+
         return false;
     }
 
