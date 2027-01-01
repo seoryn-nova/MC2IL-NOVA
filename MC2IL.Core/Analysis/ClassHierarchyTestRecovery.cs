@@ -937,9 +937,44 @@ internal static class ClassHierarchyTestRecovery
                     return false;
             }
 
-            // Both methods are used exactly as forwarding-only instance accessors;
-            // their own bodies prove that the receiver is never read.
-            return localCalls == 1 && remoteCalls == 1;
+            // The original native code feeds a byte loaded from a static address
+            // as the local getter's instance receiver. The getter body is receiver-free;
+            // the CheckAndAdjustLanguage this value is separately forwarded to the
+            // remote getter, whose body is also receiver-free.
+            if (localCalls > 1 || remoteCalls != 1)
+                return false;
+
+            var localGetterCalls = target.ControlFlowGraph.Instructions.Where(instruction =>
+                instruction.OpCode == OpCode.Call
+                && instruction.Operands.Count >= 3
+                && (instruction.Operands[0] switch
+                {
+                    MethodAnalysisContext called =>
+                        called.Name == "get_LocalLanguageCheckFlag"
+                        && called.DeclaringType?.FullName == "COW.GameStartup"
+                        && (called.UnderlyingPointer & ~1UL) == (localGetter.UnderlyingPointer & ~1UL),
+                    Immediate immediate =>
+                        (immediate.UnsignedValue & ~1UL) == (localGetter.UnderlyingPointer & ~1UL),
+                    _ => false
+                })).ToArray();
+            if (localGetterCalls is not [var localGetterCall])
+                return false;
+
+            // Repair the one receiver that was lifted from the opaque byte read.
+            // The metadata target is exact and the getter's method body proved that
+            // the receiver is not observed; this removes the spurious native pointer.
+            var previousLocalGetterReceiver = localGetterCall.Operands[2];
+            if (!ReferenceEquals(previousLocalGetterReceiver, receiver))
+            {
+                localGetterCall.SetOperand(2, receiver);
+                DeadCodeEliminator.Run(target);
+                Console.Error.WriteLine(
+                    $"[FFNOVA_LANGUAGE_GETTER_RECEIVER_REWRITE] method=0x{targetPointer:X8}; " +
+                    $"getter=0x{localGetter.UnderlyingPointer:X8}; oldReceiver={previousLocalGetterReceiver}; " +
+                    $"newReceiver={receiver}; proof=unique getter target + receiver-free getter body");
+            }
+
+            return true;
         }
 
         if (candidates is not [var call]
