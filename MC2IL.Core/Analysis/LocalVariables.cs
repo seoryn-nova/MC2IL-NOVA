@@ -686,6 +686,25 @@ public static class LocalVariables
         return true;
     }
 
+    // A managed call writes its declared return type to the destination register. On ARMv7,
+    // that register may previously have carried an unrelated ordinary object reference.
+    // Unlike generic field/use propagation, the resolved call signature is an authoritative
+    // producer contract, so the stale ordinary reference can be replaced. Synthetic runtime
+    // handles and static-storage markers are deliberately not eligible for this refinement.
+    internal static bool PropagateCallResultType(LocalVariable local, TypeAnalysisContext? produced)
+    {
+        if (SetTypeIfUnknown(local, produced))
+            return true;
+
+        if (produced == null || local.Type is not { } inferred
+            || MetadataResolver.IsSameType(inferred, produced)
+            || !IsRefinableStaleArithmeticReference(inferred))
+            return false;
+
+        local.Type = produced;
+        return true;
+    }
+
     private static bool PropagateStaticFieldStorage(MethodAnalysisContext method, List<Instruction> instructions)
     {
         var staticFieldsOffset = method.AppContext.Binary.is32Bit ? StaticFieldsOffset32 : StaticFieldsOffset64;
@@ -821,23 +840,58 @@ public static class LocalVariables
         return definitions;
     }
 
-    private static bool PropagateSelect(Instruction select)
+    internal static bool PropagateSelect(Instruction select)
     {
-        if (select.Operands is not [LocalVariable { Type: null } destination, _, var whenTrue, var whenFalse])
+        if (select.Operands.FirstOrDefault() is not LocalVariable destination)
             return false;
 
+        var staleReferenceType = destination.Type is { } priorType
+            && IsRefinableStaleArithmeticReference(priorType);
+        if (destination.Type != null && !staleReferenceType)
+            return false;
+
+        bool SetSelectedType(TypeAnalysisContext type) =>
+            SetOrRefineType(destination, type, staleReferenceType);
+
+        if (select.Operands.Count != 4)
+            return false;
+
+        var whenTrue = select.Operands[2];
+        var whenFalse = select.Operands[3];
         var trueType = SelectValueType(whenTrue);
         var falseType = SelectValueType(whenFalse);
-        if (trueType != null && falseType != null && trueType != falseType)
+
+        // A conditional select can merge a typed value with an immediate. The immediate
+        // must be representable by the selected managed type; zero is accepted for null
+        // reference paths, while non-zero values are restricted to the exact integral
+        // range (including canonical Boolean 0/1).
+        if (trueType != null && falseType == null && whenFalse is Immediate falseImmediate)
+            return ArePhiImmediatesCompatible(trueType, [falseImmediate])
+                && SetSelectedType(trueType);
+
+        if (falseType != null && trueType == null && whenTrue is Immediate trueImmediate)
+            return ArePhiImmediatesCompatible(falseType, [trueImmediate])
+                && SetSelectedType(falseType);
+
+        if (trueType == null || falseType == null)
             return false;
 
-        var resultType = trueType ?? falseType;
-        if (resultType == null
-            || trueType == null && whenTrue is not Immediate { Value: 0 }
-            || falseType == null && whenFalse is not Immediate { Value: 0 })
+        if (ReferenceEquals(trueType, falseType) || MetadataResolver.IsSameType(trueType, falseType))
+            return SetSelectedType(trueType);
+
+        // Different reference inputs can safely join at their nearest common class base.
+        // Do not merge unrelated value types, pointers, byrefs, or runtime metadata handles.
+        if (!CanJoinReferenceTypes(trueType) || !CanJoinReferenceTypes(falseType))
             return false;
 
-        return SetTypeIfUnknown(destination, resultType);
+        for (var candidate = trueType; candidate != null; candidate = candidate.BaseType)
+        {
+            if (CanJoinReferenceTypes(candidate)
+                && (ReferenceEquals(falseType, candidate) || falseType.IsAssignableTo(candidate)))
+                return SetSelectedType(candidate);
+        }
+
+        return false;
     }
 
     private static TypeAnalysisContext? SelectValueType(IOperand value) => value switch
@@ -914,24 +968,102 @@ public static class LocalVariables
     }
 
     // An integer operand makes the result an integer. Excludes bool operands so flag logic stays boolean.
-    private static bool PropagateIntegerResult(Instruction instruction, MethodAnalysisContext method)
+    internal static bool PropagateIntegerResult(Instruction instruction, MethodAnalysisContext method)
     {
-        if (instruction.Operands[0] is not LocalVariable { Type: null } destination)
+        if (instruction.Operands[0] is not LocalVariable destination)
+            return false;
+
+        var staleReferenceType = destination.Type is { } priorType
+            && IsRefinableStaleArithmeticReference(priorType);
+        if (destination.Type != null && !staleReferenceType)
             return false;
 
         if (instruction.OperandWidth == 64)
         {
-            if (instruction.OpCode is OpCode.ShiftLeft or OpCode.ShiftRight or OpCode.ShiftRightUnsigned)
-                return SetTypeIfUnknown(destination, method.AppContext.SystemTypes.SystemInt64Type);
-            if (instruction is { OpCode: OpCode.Or, Operands: [_, _, Immediate] })
-                return SetTypeIfUnknown(destination, method.AppContext.SystemTypes.SystemUInt64Type);
+            if (staleReferenceType)
+            {
+                // For an old reference-typed destination, preserve the actual signedness
+                // of the proven 64-bit value operand instead of assuming every wide
+                // shift/OR result is Int64/UInt64.
+                if (instruction.OpCode is OpCode.ShiftLeft or OpCode.ShiftRight or OpCode.ShiftRightUnsigned)
+                {
+                    if (instruction.Operands.Count > 1
+                        && IntegerResultType(instruction.Operands[1], method) is
+                            { FullName: "System.Int64" or "System.UInt64" } shiftedType)
+                        return SetOrRefineType(destination, shiftedType, staleReferenceType);
+                    return false;
+                }
+
+                if (instruction is { OpCode: OpCode.Or, Operands: [_, _, Immediate] }
+                    && IntegerResultType(instruction.Operands[1], method) is
+                        { FullName: "System.Int64" or "System.UInt64" } orType)
+                    return SetOrRefineType(destination, orType, staleReferenceType);
+            }
+            else
+            {
+                if (instruction.OpCode is OpCode.ShiftLeft or OpCode.ShiftRight or OpCode.ShiftRightUnsigned)
+                    return SetTypeIfUnknown(destination, method.AppContext.SystemTypes.SystemInt64Type);
+                if (instruction is { OpCode: OpCode.Or, Operands: [_, _, Immediate] })
+                    return SetTypeIfUnknown(destination, method.AppContext.SystemTypes.SystemUInt64Type);
+            }
         }
 
-        for (var i = 1; i < instruction.Operands.Count; i++)
-            if (IntegerResultType(instruction.Operands[i], method) is { } integerType)
-                return SetTypeIfUnknown(destination, integerType);
+        if (!staleReferenceType)
+        {
+            for (var i = 1; i < instruction.Operands.Count; i++)
+                if (IntegerResultType(instruction.Operands[i], method) is { } integerType)
+                    return SetTypeIfUnknown(destination, integerType);
 
-        return false;
+            return false;
+        }
+
+        // An ordinary object/ref local can be a stale ARM register type. Reclassify it
+        // only when every non-constant operand is a proven integer of a compatible
+        // promoted type; do not infer through unknowns, Boolean flags, pointers or refs.
+        TypeAnalysisContext? resultType = null;
+        var valueOperandIndex = instruction.OpCode is OpCode.ShiftLeft or OpCode.ShiftRight
+            or OpCode.ShiftRightUnsigned ? 1 : -1;
+        for (var i = 1; i < instruction.Operands.Count; i++)
+        {
+            var operand = instruction.Operands[i];
+            if (operand is Immediate)
+                continue;
+
+            var integerType = IntegerResultType(operand, method);
+            if (integerType == null)
+                return false;
+
+            if (valueOperandIndex == i)
+            {
+                resultType = integerType;
+                continue;
+            }
+
+            // Shift-count operands are Int32 regardless of the shifted value width.
+            if (valueOperandIndex >= 0)
+            {
+                if (integerType.FullName != "System.Int32")
+                    return false;
+                continue;
+            }
+
+            if (resultType != null && !ReferenceEquals(resultType, integerType))
+                return false;
+            resultType ??= integerType;
+        }
+
+        return resultType != null && SetOrRefineType(destination, resultType, staleReferenceType);
+    }
+
+    private static bool SetOrRefineType(
+        LocalVariable destination, TypeAnalysisContext type, bool staleReferenceType)
+    {
+        if (staleReferenceType)
+        {
+            destination.Type = type;
+            return true;
+        }
+        return SetTypeIfUnknown(destination, type);
     }
 
     // Integer arithmetic often has an unknown accumulator on one side and a resolved field or
@@ -955,6 +1087,7 @@ public static class LocalVariables
 
         TypeAnalysisContext? resultType = null;
         var hasUnknownLocal = false;
+        var hasBooleanArithmeticOperand = false;
 
         for (var i = 1; i < instruction.Operands.Count; i++)
         {
@@ -981,7 +1114,11 @@ public static class LocalVariables
             if (type == null)
                 return false;
 
-            var integerType = IntegerResultType(operand, method);
+            var booleanArithmeticOperand = IsBooleanArithmeticOperand(operand, instruction);
+            hasBooleanArithmeticOperand |= booleanArithmeticOperand;
+            var integerType = booleanArithmeticOperand
+                ? method.AppContext.SystemTypes.SystemInt32Type
+                : IntegerResultType(operand, method);
             if (integerType == null)
                 return false;
             if (resultType != null && !ReferenceEquals(resultType, integerType))
@@ -994,7 +1131,9 @@ public static class LocalVariables
             return false;
 
         if (hasUnknownLocal
-            && (instruction.OperandWidth != 32 || resultType.FullName != "System.Int32"))
+            && (instruction.OperandWidth != 32
+                || resultType.FullName != "System.Int32"
+                || hasBooleanArithmeticOperand))
             return false;
 
         if (destinationTypeIsStaleReference)
@@ -1053,7 +1192,9 @@ public static class LocalVariables
             {
                 if (refined.Contains(instruction)
                     || !instruction.Operands.Skip(1).All(operand =>
-                        operand is Immediate || IntegerResultType(operand, method) != null))
+                        operand is Immediate
+                        || IsBooleanArithmeticOperand(operand, instruction)
+                        || IntegerResultType(operand, method) != null))
                     continue;
 
                 if (!PropagateIntegerArithmetic(instruction, method))
@@ -1068,6 +1209,20 @@ public static class LocalVariables
         return refined.Count;
     }
 
+    private static bool IsBooleanArithmeticOperand(IOperand operand, Instruction instruction)
+    {
+        if (instruction.OperandWidth != 32
+            || instruction.OpCode is not (OpCode.Add or OpCode.Subtract or OpCode.Multiply))
+            return false;
+
+        return operand switch
+        {
+            LocalVariable { Type: { FullName: "System.Boolean" } } => true,
+            FieldReference { Field.FieldType: { FullName: "System.Boolean" } } => true,
+            _ => false,
+        };
+    }
+
     private static bool IsRefinableStaleArithmeticReference(TypeAnalysisContext type) =>
         !type.IsValueType
         && type is not (ByRefTypeAnalysisContext or PointerTypeAnalysisContext
@@ -1077,36 +1232,62 @@ public static class LocalVariables
 
     // Logical operations on boolean flags stay boolean. Without this edge, negated/composed
     // branch conditions lose their type, become object locals, and decompile as numeric 0/1.
-    private static bool PropagateBooleanResult(Instruction instruction, SystemTypesContext types)
+    internal static bool PropagateBooleanResult(Instruction instruction, SystemTypesContext types)
     {
-        if (instruction.Operands[0] is not LocalVariable { Type: null } destination)
+        if (instruction.Operands[0] is not LocalVariable destination)
             return false;
+
+        // ARM register/stack SSA can retain an earlier reference type after that
+        // physical register is reused for a boolean flag. Replace it only when this
+        // operation's complete inputs prove a Boolean result.
+        var staleReferenceType = destination.Type is { } priorType
+            && IsRefinableStaleArithmeticReference(priorType);
+        if (destination.Type != null && !staleReferenceType)
+            return false;
+
+        bool SetBooleanType()
+        {
+            if (staleReferenceType)
+            {
+                destination.Type = types.SystemBooleanType;
+                return true;
+            }
+            return SetTypeIfUnknown(destination, types.SystemBooleanType);
+        }
+
+        static bool IsBooleanType(TypeAnalysisContext? type) =>
+            type?.FullName == "System.Boolean";
 
         if (instruction.OpCode == OpCode.Not)
             return instruction.Operands[1] is LocalVariable { Type: { } sourceType }
-                && sourceType == types.SystemBooleanType
-                && SetTypeIfUnknown(destination, types.SystemBooleanType);
+                && IsBooleanType(sourceType)
+                && SetBooleanType();
 
         if (instruction.OpCode is not (OpCode.And or OpCode.Or or OpCode.Xor)
             || instruction.Operands.Count < 3)
             return false;
 
         var leftIsBoolean = instruction.Operands[1] is LocalVariable { Type: { } leftType }
-            && leftType == types.SystemBooleanType;
+            && IsBooleanType(leftType);
         var rightIsBoolean = instruction.Operands[2] is LocalVariable { Type: { } rightType }
-            && rightType == types.SystemBooleanType;
+            && IsBooleanType(rightType);
         if (!leftIsBoolean && !rightIsBoolean)
             return false;
 
-        static bool IsBooleanOrBit(IOperand operand, bool isBoolean) =>
-            isBoolean || operand is Immediate { Value: 0 or 1 };
+        static bool IsBooleanOrBit(IOperand operand, bool isBoolean, bool andOperation) =>
+            isBoolean
+            || operand is Immediate { Value: 0 or 1 }
+            // A canonical Boolean is only 0 or 1, so AND with an all-ones
+            // low byte (or the full all-ones word) remains exactly 0 or 1.
+            // Do not apply this to OR/XOR, which can produce non-Boolean bits.
+            || andOperation && operand is Immediate { Value: -1 or 255 };
 
-        return IsBooleanOrBit(instruction.Operands[1], leftIsBoolean)
-            && IsBooleanOrBit(instruction.Operands[2], rightIsBoolean)
-            && SetTypeIfUnknown(destination, types.SystemBooleanType);
+        return IsBooleanOrBit(instruction.Operands[1], leftIsBoolean, instruction.OpCode == OpCode.And)
+            && IsBooleanOrBit(instruction.Operands[2], rightIsBoolean, instruction.OpCode == OpCode.And)
+            && SetBooleanType();
     }
 
-    private static bool PropagateNumericConversion(Instruction instruction, SystemTypesContext types)
+    internal static bool PropagateNumericConversion(Instruction instruction, SystemTypesContext types)
     {
         if (instruction.Operands is not [var destinationOperand, var sourceOperand, NumericConversion conversion])
             return false;
@@ -1114,10 +1295,18 @@ public static class LocalVariables
         var (sourceType, destinationType) = NumericConversionTypes.Get(conversion.Kind, types);
 
         var changed = false;
-        if (sourceOperand is LocalVariable source)
-            changed |= SetTypeIfUnknown(source, sourceType);
-        if (destinationOperand is LocalVariable destination)
-            changed |= SetTypeIfUnknown(destination, destinationType);
+        if (sourceOperand is LocalVariable source && sourceType != null)
+        {
+            var staleSourceReference = source.Type is { } priorSourceType
+                && IsRefinableStaleArithmeticReference(priorSourceType);
+            changed |= SetOrRefineType(source, sourceType, staleSourceReference);
+        }
+        if (destinationOperand is LocalVariable destination && destinationType != null)
+        {
+            var staleDestinationReference = destination.Type is { } priorDestinationType
+                && IsRefinableStaleArithmeticReference(priorDestinationType);
+            changed |= SetOrRefineType(destination, destinationType, staleDestinationReference);
+        }
         return changed;
     }
 
@@ -1771,7 +1960,7 @@ public static class LocalVariables
         return changed;
     }
 
-    private static bool ConditionProvesZero(
+    internal static bool ConditionProvesZero(
         IOperand condition,
         bool conditionValue,
         LocalVariable soughtValue,
@@ -1806,13 +1995,26 @@ public static class LocalVariables
                 var equalityHolds = definition.OpCode == OpCode.CheckEqual
                     ? conditionValue
                     : !conditionValue;
-                if (!equalityHolds)
-                    return false;
 
                 if (definition.Operands[2] is Immediate { Value: 0 })
-                    return IsIdentityOfValue(definition.Operands[1], soughtValue, definitions, []);
+                    return equalityHolds
+                        && IsIdentityOfValue(definition.Operands[1], soughtValue, definitions, []);
                 if (definition.Operands[1] is Immediate { Value: 0 })
-                    return IsIdentityOfValue(definition.Operands[2], soughtValue, definitions, []);
+                    return equalityHolds
+                        && IsIdentityOfValue(definition.Operands[2], soughtValue, definitions, []);
+
+                // A canonical Boolean is exactly 0 or 1. Therefore a proven
+                // not-equal-to-one edge also proves the Boolean is zero:
+                //   CheckEqual(flag, 1) with a false edge, or
+                //   CheckNotEqual(flag, 1) with a true edge.
+                // Never apply this rule to integers/enums or pointer-like locals.
+                if (!equalityHolds
+                    && soughtValue.Type?.FullName == "System.Boolean"
+                    && (definition.Operands[2] is Immediate { Value: 1 }
+                        && IsIdentityOfValue(definition.Operands[1], soughtValue, definitions, [])
+                        || definition.Operands[1] is Immediate { Value: 1 }
+                        && IsIdentityOfValue(definition.Operands[2], soughtValue, definitions, [])))
+                    return true;
                 return false;
             }
 
@@ -1903,7 +2105,7 @@ public static class LocalVariables
 
             var producedType = calledMethod.Name is ".ctor" or ".cctor" ? calledMethod.DeclaringType : calledMethod.ReturnType;
             if (producedType != method.AppContext.SystemTypes.SystemVoidType)
-                changed |= SetTypeIfUnknown(returnValue, producedType);
+                changed |= PropagateCallResultType(returnValue, producedType);
         }
         return changed;
     }
@@ -1944,7 +2146,7 @@ public static class LocalVariables
                 var producedType = calledMethod.Name is ".ctor" or ".cctor" ? calledMethod.DeclaringType : calledMethod.ReturnType;
 
                 if (producedType != calledMethod.AppContext.SystemTypes.SystemVoidType)
-                    changed |= PropagateProducedType(returnValue, producedType);
+                    changed |= PropagateCallResultType(returnValue, producedType);
             }
 
             // Call operands

@@ -15,6 +15,16 @@ namespace MC2IL.Core.Analysis;
 // helper when the scan fails.
 public static class InterfaceDispatchRecovery
 {
+    private static bool ShouldTraceInterfaceDispatch(MethodAnalysisContext method)
+    {
+        var typeName = method.DeclaringType?.FullName;
+        return typeName == "GCommon.ConfigDataManager" && method.Name == "ParseCSV"
+            || typeName == "GCommon.UIEasyList"
+                && method.Name is "PrepareQuickChildControllers" or "PrepareChildControllers"
+            || typeName == "GCommon.UIBaseModel" && method.Name == "NotifyDataChanged"
+            || typeName == "COW.UIAvatarBase" && method.Name == "InitAvatar"
+            || typeName == "COW.UIProfileController" && method.Name == "InitAnimState";
+    }
     // Unity 2018.4 / metadata 24.1 ARMv7 slow-path helper. Its 724-byte
     // function is XOR-0x1F encoded in the original .text image. The decoded
     // body resolves VirtualInvokeData for an interface slot and raises the
@@ -61,7 +71,7 @@ public static class InterfaceDispatchRecovery
 
     public static void Run(MethodAnalysisContext method)
     {
-        var pointerSize = method.AppContext.Binary.PointerSizeBytes;
+        var pointerSize = (method.AppContext.InstructionSet is ArmV7InstructionSet ? 4 : 8);
         var isArmV7 = pointerSize == 4
             && method.AppContext.InstructionSet is ArmV7InstructionSet
             && method.AppContext.MetadataVersion == 24.1f;
@@ -171,8 +181,7 @@ public static class InterfaceDispatchRecovery
     {
         void Trace(string stage, string details)
         {
-            if (method.DeclaringType?.FullName == "GCommon.ConfigDataManager"
-                && method.Name == "ParseCSV")
+            if (ShouldTraceInterfaceDispatch(method))
                 Console.WriteLine($"[FFNOVA_INTERFACE_MATCH] stage={stage}; dispatch={dispatch}; {details}");
         }
 
@@ -609,8 +618,7 @@ public static class InterfaceDispatchRecovery
     {
         void Trace(string stage, string details)
         {
-            if (method.DeclaringType?.FullName == "GCommon.ConfigDataManager"
-                && method.Name == "ParseCSV")
+            if (ShouldTraceInterfaceDispatch(method))
                 Console.WriteLine(
                     $"[FFNOVA_INTERFACE_EXCISE] stage={stage}; slow={match.SlowCall}; merge=B{match.Merge.ID}; {details}");
         }
@@ -660,7 +668,7 @@ public static class InterfaceDispatchRecovery
             return;
         }
 
-        if (!MergePhisAreDead(cfg, merge, out var removable))
+        if (!MergePhisAreDead(cfg, merge, match.MethodInfoOffset, match.MethodPointerOffset, method.AppContext.Binary.PointerSizeBytes, out var removable))
         {
             var phis = merge.Instructions.Where(instruction => instruction.OpCode == OpCode.Phi)
                 .Select(instruction => instruction.ToString());
@@ -815,7 +823,79 @@ public static class InterfaceDispatchRecovery
     }
 
     // They may only feed loads off the VirtualInvokeData pointer, which must themselves be dead
-    private static bool MergePhisAreDead(ISILControlFlowGraph cfg, Block merge, out List<Instruction> removable)
+    // A VirtualInvokeData pointer can be copied through one or more SSA locals
+    // before its two ABI fields are loaded. Accept only transparent Move aliases
+    // and pointer-sized reads of methodPtr/MethodInfo at the verified offsets.
+    // Any arithmetic, call, indexed memory access, or unrelated field read keeps
+    // the merged value live and prevents excision.
+    internal static bool TryCollectDeadVirtualInvokeDataMoveChain(
+        LocalVariable root,
+        IReadOnlyDictionary<LocalVariable, List<Instruction>> useSites,
+        int methodPointerOffset,
+        int methodInfoOffset,
+        int pointerSize,
+        out List<Instruction> removable)
+    {
+        removable = [];
+        var visitedLocals = new HashSet<LocalVariable>();
+        var removableSet = new HashSet<Instruction>();
+        var pending = new Queue<LocalVariable>();
+        pending.Enqueue(root);
+
+        while (pending.Count > 0)
+        {
+            var current = pending.Dequeue();
+            if (!visitedLocals.Add(current)
+                || !useSites.TryGetValue(current, out var uses))
+                continue;
+
+            foreach (var use in uses)
+            {
+                if (!removableSet.Add(use))
+                    continue;
+
+                if (use is not
+                    {
+                        OpCode: OpCode.Move,
+                        Destination: LocalVariable destination,
+                        Operands.Count: 2
+                    }
+                    || !ReferenceEquals(use.Operands[0], destination))
+                    return false;
+
+                switch (use.Operands[1])
+                {
+                    case LocalVariable alias when ReferenceEquals(alias, current):
+                        pending.Enqueue(destination);
+                        break;
+
+                    case MemoryOperand memory
+                        when ReferenceEquals(memory.Base, current)
+                            && memory.Index == null
+                            && memory.Scale == 0
+                            && (memory.Addend == methodPointerOffset
+                                || memory.Addend == methodInfoOffset)
+                            && use.MemoryAccessSize == pointerSize:
+                        pending.Enqueue(destination);
+                        break;
+
+                    default:
+                        return false;
+                }
+            }
+        }
+
+        removable = removableSet.ToList();
+        return true;
+    }
+
+    private static bool MergePhisAreDead(
+        ISILControlFlowGraph cfg,
+        Block merge,
+        int methodPointerOffset,
+        int methodInfoOffset,
+        int pointerSize,
+        out List<Instruction> removable)
     {
         removable = [];
 
@@ -838,21 +918,21 @@ public static class InterfaceDispatchRecovery
             if (phi.OpCode != OpCode.Phi)
                 continue;
 
-            if (phi.Operands[0] is not LocalVariable phiDest)
+            if (phi.Operands[0] is not LocalVariable phiDest
+                || !TryCollectDeadVirtualInvokeDataMoveChain(
+                    phiDest,
+                    useSites,
+                    methodPointerOffset,
+                    methodInfoOffset,
+                    pointerSize,
+                    out var chain))
                 return false;
 
-            foreach (var use in useSites.TryGetValue(phiDest, out var phiUses) ? phiUses : [])
-            {
-                if (use is not { OpCode: OpCode.Move, Operands: [LocalVariable loaded, MemoryOperand] }
-                    || (useSites.TryGetValue(loaded, out var loadUses) && loadUses.Count > 0))
-                    return false;
-
-                removable.Add(use);
-            }
-
+            removable.AddRange(chain);
             removable.Add(phi);
         }
 
+        removable = removable.Distinct().ToList();
         return true;
     }
 

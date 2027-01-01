@@ -379,6 +379,7 @@ public class ArmV7ClassInitGuardLiftingTests
         Instruction Phi,
         LocalVariable FastValue,
         LocalVariable SlowValue,
+        LocalVariable ClassPointer,
         Block ExtraPredecessor)
         BuildVerifiedInitializedFlagGuardGraph(
             long flagOffset = 0xBE,
@@ -450,7 +451,7 @@ public class ArmV7ClassInitGuardLiftingTests
         if (addExtraSlowPredecessor || wrongBranchTarget)
             graph.Blocks.Add(extraPredecessor);
 
-        return (graph, guard, slow, continuation, branch, phi, fastValue, slowValue, extraPredecessor);
+        return (graph, guard, slow, continuation, branch, phi, fastValue, slowValue, classPointer, extraPredecessor);
     }
 
     [Test]
@@ -471,6 +472,74 @@ public class ArmV7ClassInitGuardLiftingTests
         Assert.That(test.Phi.Operands.Count, Is.EqualTo(2));
         Assert.That(test.Phi.Operands[0], Is.SameAs(test.Phi.Destination));
         Assert.That(test.Phi.Operands[1], Is.SameAs(test.SlowValue));
+    }
+
+    [Test]
+    public void RemovesOnlyDeadR0ClassPointerStagingMoveForVerifiedGenericInit()
+    {
+        var test = BuildVerifiedInitializedFlagGuardGraph();
+        var stagedClass = new LocalVariable(
+            "stagedClass", new Register(0, "r0"), _appContext.SystemTypes.SystemObjectType);
+        var nativeArgumentMove = new Instruction(20, OpCode.Move, stagedClass, test.ClassPointer);
+        test.Slow.Instructions.Insert(0, nativeArgumentMove);
+        var classInitCall = test.Slow.Instructions.Single(instruction =>
+            instruction.Operands.FirstOrDefault() is RuntimeHelpersRunClassConstructorReference);
+
+        Assert.That(MetadataResolver.TryRemoveVerifiedArmV7InitializedFlagGuard(
+            test.Graph, classInitCall), Is.True);
+        Assert.That(test.Slow.Instructions, Does.Not.Contain(nativeArgumentMove));
+        Assert.That(test.Branch.OpCode, Is.EqualTo(OpCode.Jump));
+        Assert.That(test.Branch.Operands, Is.EqualTo(new IOperand[] { test.Slow }));
+    }
+
+    [Test]
+    public void AcceptsNamedR0RegisterWhenNumericRegisterIdIsHashed()
+    {
+        var test = BuildVerifiedInitializedFlagGuardGraph();
+        var r0 = new Register(null, "r0");
+        Assert.That(r0.Name, Is.EqualTo("r0"));
+        Assert.That(r0.Number, Is.Not.EqualTo(0),
+            "The real ARM lifter may create named registers with a hash-based numeric identifier.");
+
+        var stagedClass = new LocalVariable(
+            "stagedClass", r0, _appContext.SystemTypes.SystemObjectType);
+        var nativeArgumentMove = new Instruction(22, OpCode.Move, stagedClass, test.ClassPointer);
+        test.Slow.Instructions.Insert(0, nativeArgumentMove);
+        var classInitCall = test.Slow.Instructions.Single(instruction =>
+            instruction.Operands.FirstOrDefault() is RuntimeHelpersRunClassConstructorReference);
+
+        Assert.That(MetadataResolver.TryRemoveVerifiedArmV7InitializedFlagGuard(
+            test.Graph, classInitCall), Is.True);
+        Assert.That(test.Slow.Instructions, Does.Not.Contain(nativeArgumentMove));
+        Assert.That(test.Branch.OpCode, Is.EqualTo(OpCode.Jump));
+        Assert.That(test.Branch.Operands, Is.EqualTo(new IOperand[] { test.Slow }));
+    }
+
+    [TestCase(false, true)]
+    [TestCase(true, false)]
+    public void RejectsStagingMoveUnlessItCopiesTheTestedClassIntoDeadR0(
+        bool useDifferentSource, bool addLiveUse)
+    {
+        var test = BuildVerifiedInitializedFlagGuardGraph();
+        var stagedClass = new LocalVariable(
+            "stagedClass", new Register(0, "r0"), _appContext.SystemTypes.SystemObjectType);
+        var source = useDifferentSource
+            ? new LocalVariable("differentClass", new Register(5, "r5"), _appContext.SystemTypes.SystemObjectType)
+            : test.ClassPointer;
+        var nativeArgumentMove = new Instruction(20, OpCode.Move, stagedClass, source);
+        test.Slow.Instructions.Insert(0, nativeArgumentMove);
+        if (addLiveUse)
+        {
+            var escaped = Local("escaped");
+            test.Continuation.Instructions.Insert(0, new Instruction(21, OpCode.Move, escaped, stagedClass));
+        }
+        var classInitCall = test.Slow.Instructions.Single(instruction =>
+            instruction.Operands.FirstOrDefault() is RuntimeHelpersRunClassConstructorReference);
+
+        Assert.That(MetadataResolver.TryRemoveVerifiedArmV7InitializedFlagGuard(
+            test.Graph, classInitCall), Is.False);
+        Assert.That(test.Slow.Instructions, Does.Contain(nativeArgumentMove));
+        Assert.That(test.Branch.OpCode, Is.EqualTo(OpCode.ConditionalJump));
     }
 
     [Test]

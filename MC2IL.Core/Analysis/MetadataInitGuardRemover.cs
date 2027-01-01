@@ -132,7 +132,8 @@ public static class MetadataInitGuardRemover
                 "GCommon.GameEngine+<LoadPreloadResource>c__Iterator2" => method.Name == "MoveNext",
                 "GCommon.GameEngine+<CleanAssets>c__Iterator0" => method.Name == "MoveNext",
                 "GCommon.ConfigDataManager" => method.Name is "GetDataItemKey" or "GetData"
-                    or "ParseCSV" or "ParseCSVCapSize" or "LoadCSV" or "LoadCSVCapSize",
+                    or "ParseCSV" or "ParseCSVCapSize" or "LoadCSV" or "LoadCSVCapSize"
+                    or "LoadScriptObject" or "ReloadCachedConfigs" or "LoadCsvText",
                 _ => false,
             },
             metadataVersion: method.AppContext.MetadataVersion,

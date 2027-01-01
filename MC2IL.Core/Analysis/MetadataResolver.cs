@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
 using System.Text;
+using System.Security.Cryptography;
 using MC2IL.Core.Extensions;
 using MC2IL.Core.Graphs;
 using MC2IL.Core.Il2CppApiFunctions;
@@ -494,6 +495,11 @@ public static class MetadataResolver
         if (direct != null && IsValidMetadataUsage(libContext, direct))
             return direct;
 
+        // Some generated FFNOVA references point directly into .rel.dyn; others point
+        // to a BSS/GOT cell whose value is the relocation-record address.
+        if (TryResolveArmV7RelocationMetadataUsage(libContext, address) is { } directRelocationUsage)
+            return directRelocationUsage;
+
         if (!followIndirection)
             return null;
 
@@ -510,7 +516,34 @@ public static class MetadataResolver
             return null;
 
         var indirect = libContext.GetAnyGlobalByAddress(indirectAddress);
-        return indirect != null && IsValidMetadataUsage(libContext, indirect) ? indirect : null;
+        if (indirect != null && IsValidMetadataUsage(libContext, indirect))
+            return indirect;
+
+        return TryResolveArmV7RelocationMetadataUsage(libContext, indirectAddress);
+    }
+
+    private static MetadataUsage? TryResolveArmV7RelocationMetadataUsage(
+        LibMC2ILContext libContext, ulong relocationAddress)
+    {
+        if (libContext.Binary is not LibMC2IL.Elf.ElfFile elf
+            || !elf.TryResolveArmV7RelativeRelocationTarget(relocationAddress, out var relocationTarget))
+            return null;
+
+        var binary = libContext.Binary;
+        var directUsage = libContext.GetAnyGlobalByAddress(relocationTarget);
+        if (directUsage != null && IsValidMetadataUsage(libContext, directUsage))
+            return directUsage;
+
+        if (!binary.TryMapVirtualAddressToRaw(relocationTarget, out var rawAddress)
+            || rawAddress < 0
+            || rawAddress > binary.RawLength - binary.PointerSizeBytes)
+            return null;
+
+        var relocatedPointer = binary.ReadPointerAtVirtualAddress(relocationTarget);
+        var indirectUsage = libContext.GetAnyGlobalByAddress(relocatedPointer);
+        return indirectUsage != null && IsValidMetadataUsage(libContext, indirectUsage)
+            ? indirectUsage
+            : null;
     }
 
     private static bool IsValidMetadataUsage(LibMC2ILContext libContext, MetadataUsage usage)
@@ -735,6 +768,18 @@ public static class MetadataResolver
                 continue;
 
             var usage = libContext.GetAnyGlobalByAddress(usageSlotAddress);
+            if (usage == null
+                && TryResolveArmV7RelocationMetadataUsage(libContext, usageSlotAddress) is { } relocatedUsage)
+            {
+                usageSlotAddress = binary is LibMC2IL.Elf.ElfFile armElf
+                    && armElf.TryResolveArmV7RelativeRelocationTarget(usageSlotAddress, out var resolvedSlot)
+                        ? resolvedSlot
+                        : usageSlotAddress;
+                usage = relocatedUsage;
+                TraceFfnovaFieldResolution(method,
+                    $"RELATIVE_RELOCATION_METADATA_SLOT local={destination.Name}; slot=0x{usageSlotAddress:X}; usageType={usage.Type}; rawValue=0x{usage.RawValue:X}");
+            }
+
             if (usage == null || !IsValidMetadataUsage(libContext, usage))
                 continue;
 
@@ -1413,8 +1458,6 @@ public static class MetadataResolver
                     && method.FullName == "GCommon.GameEngine::LoadAndRun"
                     && method.Parameters.Count == 4
                     && method.Parameters[0].ParameterType.FullName == "System.Type";
-                var isFfnovaLoadGameProcessMoveNext = method.UnderlyingPointer == 0x01F64B20
-                    && method.FullName == "GCommon.GameEngine+<LoadGameProcess>c__Iterator3::MoveNext";
                 var pendingTypeAddressDefinitions = instructions
                     .Where(candidate => ReferenceEquals(candidate.Destination, local))
                     .ToArray();
@@ -1645,10 +1688,15 @@ public static class MetadataResolver
                             + $"classPointer={pendingTypeClassPointer.Name}; type={pendingTypeField.FieldType.FullName}");
                 }
 
+                // In IL2CPP metadata 24.1 ARMv7, the first pointer-sized word of
+                // every managed object is its Il2CppClass*. Resolve this only for the
+                // exact offset-zero, pointer-width read from a proven managed-reference
+                // base. The exact shape is sufficient across methods; restricting this
+                // to two startup callers left the same raw class-header read unresolved
+                // in lobby controllers, UI models and generic collection code.
                 if (method.AppContext.InstructionSet is ArmV7InstructionSet
                     && method.AppContext.Binary.is32Bit
                     && method.AppContext.MetadataVersion == 24.1f
-                    && (isFfnovaLoadAndRunType || isFfnovaLoadGameProcessMoveNext)
                     && IsArmV7ManagedObjectHeaderRead(instruction, method.AppContext.Binary.PointerSizeBytes)
                     && instruction.Destination is LocalVariable objectHeaderClassPointer
                     && local.Type is { } staticReceiverType
@@ -2901,10 +2949,18 @@ public static class MetadataResolver
     {
         var trace = method != null
             && (method.FullName.Contains("GCommon.UIBaseController::CreateView", StringComparison.Ordinal)
+                || method.FullName.Contains("GCommon.UIBaseScene::CreateUI", StringComparison.Ordinal)
                 || method.FullName.Contains("COW.GameStartup::StartGame", StringComparison.Ordinal)
                 || method.FullName.Contains("COW.GameStartup::StartLauncher", StringComparison.Ordinal)
                 || method.FullName.Contains("COW.GameStartup::LaunchGame", StringComparison.Ordinal)
-                || method.FullName.Contains("COW.COWGameEntry::Awake", StringComparison.Ordinal));
+                || method.FullName.Contains("COW.COWGameEntry::Awake", StringComparison.Ordinal)
+                || method.FullName.Contains("COW.COWGameEntry::RefreshConfigData", StringComparison.Ordinal)
+                || method.FullName.Contains("GCommon.ConfigDataManager::GetData", StringComparison.Ordinal)
+                || method.FullName.Contains("GCommon.ConfigDataManager::LoadScriptObject", StringComparison.Ordinal)
+                || method.FullName.Contains("GCommon.ConfigDataManager::LoadCSV", StringComparison.Ordinal)
+                || method.FullName.Contains("GCommon.ConfigDataManager::ReloadCachedConfigs", StringComparison.Ordinal)
+                || method.FullName.Contains("GCommon.ConfigDataManager::LoadCsvText", StringComparison.Ordinal)
+                || method.FullName.Contains("GCommon.ConfigDataManager::ParseCSV", StringComparison.Ordinal));
 
         bool Reject(string reason)
         {
@@ -2934,12 +2990,6 @@ public static class MetadataResolver
             return Reject($"slow-block-predecessors={slow.Predecessors.Count}");
         if (slow.Successors is not [var continuation])
             return Reject($"slow-block-successors={slow.Successors.Count}");
-        var extraSlowInstructions = slow.Instructions
-            .Where(instruction => instruction != classInitCall && instruction.OpCode != OpCode.Nop)
-            .ToArray();
-        if (extraSlowInstructions.Length != 0)
-            return Reject($"slow-block-has-extra-operations={string.Join(" | ", extraSlowInstructions.Select(x => x.ToString()))}");
-
         if (guard.Successors.Count != 2
             || !guard.Successors.Contains(slow)
             || !guard.Successors.Contains(continuation))
@@ -3006,7 +3056,7 @@ public static class MetadataResolver
                         LocalVariable,
                         MemoryOperand
                         {
-                            Base: LocalVariable,
+                            Base: LocalVariable classPointer,
                             Index: null,
                             Scale: 0,
                             Addend: 0xBE
@@ -3015,6 +3065,40 @@ public static class MetadataResolver
                 })
             return Reject($"flag-load-is-not-one-byte-Il2CppClass-plus-0xBE; definition={flagLoad}");
 
+        // The original native helper takes Il2CppClass* in r0. Call resolution
+        // replaces that helper with RunClassConstructor(typeof(T)), leaving the
+        // native argument-staging move (mov r0, classPointer) as a now-dead local
+        // copy in the slow block. Permit and remove that one move only when it
+        // copies the exact class pointer tested at +0xBE into r0 and has no other
+        // uses anywhere in the graph. Any load, store, second move, or live value
+        // still rejects the proof.
+        var extraSlowInstructions = slow.Instructions
+            .Where(instruction => instruction != classInitCall && instruction.OpCode != OpCode.Nop)
+            .ToArray();
+        Instruction? deadNativeArgumentMove = null;
+        if (extraSlowInstructions.Length != 0)
+        {
+            if (extraSlowInstructions.Length != 1
+                || extraSlowInstructions[0] is not
+                    {
+                        OpCode: OpCode.Move,
+                        Operands: [LocalVariable destination, LocalVariable source]
+                    }
+                || !string.Equals(destination.Register.Name, "r0", StringComparison.OrdinalIgnoreCase)
+                || !ReferenceEquals(
+                    ResolveLocalCopy(source, definitions),
+                    ResolveLocalCopy(classPointer, definitions)))
+                return Reject($"slow-block-has-unverified-setup={string.Join(" | ", extraSlowInstructions.Select(x => x.ToString()))}");
+
+            if (cfg.Instructions.Any(candidate => candidate != extraSlowInstructions[0]
+                && candidate != classInitCall
+                && DeadCodeEliminator.UsedLocals(candidate)
+                    .Any(used => ReferenceEquals(used, destination))))
+                return Reject($"native-class-argument-copy-has-live-use destination={destination}");
+
+            deadNativeArgumentMove = extraSlowInstructions[0];
+        }
+
         // The native has_cctor flag controls only whether the class initializer
         // should be invoked. A managed RunClassConstructor call is idempotent, so
         // once the exact type and 0xBE bit test are proven, route both states through
@@ -3022,11 +3106,25 @@ public static class MetadataResolver
         var branch = guard.Instructions[^1];
         branch.OpCode = OpCode.Jump;
         branch.SetOperands(slow);
+        if (deadNativeArgumentMove != null)
+            slow.Instructions.Remove(deadNativeArgumentMove);
         guard.CalculateBlockType();
         cfg.RemoveEdge(guard, continuation);
         cfg.RemoveUnreachableBlocks();
+
+        // The verified branch rewrite can leave the old +0xBE flag load,
+        // mask and comparison in the guard block as dead instructions. They
+        // no longer control execution, but would still be emitted as unsafe
+        // native-pointer reads by the recovered C# and would keep the audit
+        // blocked. This exact base-relative load is discardable only after the
+        // class pointer, offset, bit mask, branch polarity and managed
+        // RunClassConstructor target have all passed the proof above. The
+        // liveness pass still keeps the load if any observable use remains.
+        DeadCodeEliminator.Run(cfg, new HashSet<Instruction> { flagLoad });
+
         if (trace)
-            Console.WriteLine($"[ARMV7_HAS_CCTOR_GUARD_REMOVED] method={method!.FullName}; type={representedType.FullName}; call={classInitCall}");
+            Console.WriteLine($"[ARMV7_HAS_CCTOR_GUARD_REMOVED] method={method!.FullName}; type={representedType.FullName}; " +
+                $"removedNativeArgumentMove={(deadNativeArgumentMove != null)}; call={classInitCall}");
         return true;
 
         static LocalVariable ResolveLocalCopy(
@@ -3160,7 +3258,133 @@ public static class MetadataResolver
         // an Il2CppClass<T>* handle. Resolve only the represented managed Type; the
         // original native class pointer must never become a managed argument.
         var representedType = ArmV7BoxHelperRecovery.ResolveBoxedType(method, classArgument);
+        representedType ??= TryResolveOriginalLoadScriptObjectGenericClassInitType(method, call);
         return TryRewriteArmV7ClassInitCall(call, method.AppContext, representedType, method);
+    }
+
+    // LoadScriptObject<T> contains a second 0x75B2C8 generic class-init
+    // call where the R0 Il2CppClass pointer is reconstructed from the same
+    // shared-buffer slot as the earlier successful isinst(T). The IL lifter
+    // leaves that R0 local untyped, although R1 still carries Il2CppClass<T>.
+    // Resolve this one exact call only when the original 476-byte ARM body,
+    // helper fingerprint, +0xBE flag read, and the preceding isinst(T) all
+    // agree. Never infer a managed type from an untyped pointer alone.
+    private const ulong ArmV7LoadScriptObjectNativePointer = 0x01F13A18;
+    private const int ArmV7LoadScriptObjectNativeLength = 476;
+    private const string ArmV7LoadScriptObjectNativeSha256 =
+        "23A0740A00A7C1EA381DD2FF590EFF59F45E63B1AAEE39C3475A312E83B50F08";
+
+    private static TypeAnalysisContext? TryResolveOriginalLoadScriptObjectGenericClassInitType(
+        MethodAnalysisContext method, Instruction call)
+    {
+        const ulong genericHelper = 0x0075B2C8;
+        if ((method.UnderlyingPointer & ~1UL) != ArmV7LoadScriptObjectNativePointer
+            || method.DeclaringType?.FullName != "GCommon.ConfigDataManager"
+            || method.Name != "LoadScriptObject"
+            || method.AppContext.MetadataVersion != 24.1f
+            || method.AppContext.InstructionSet is not ArmV7InstructionSet
+            || !method.AppContext.Binary.is32Bit
+            || call is not
+            {
+                OpCode: OpCode.Call,
+                Operands: [Immediate { Value: var target }, LocalVariable,
+                    LocalVariable classPointer, var classMetadata, ..]
+            }
+            || target != (long)genericHelper
+            || classPointer.Type != null
+            || classMetadata is not LocalVariable metadataLocal
+            || metadataLocal.Type is not RuntimeClassTypeAnalysisContext)
+            return null;
+
+        method.EnsureRawBytes();
+        if (method.RawBytes.Length != ArmV7LoadScriptObjectNativeLength)
+            return null;
+
+        using (var sha256 = SHA256.Create())
+        {
+            var digest = BitConverter.ToString(sha256.ComputeHash(method.RawBytes.ToArray()))
+                .Replace("-", string.Empty);
+            if (!string.Equals(digest, ArmV7LoadScriptObjectNativeSha256, StringComparison.Ordinal))
+                return null;
+        }
+
+        if (!MetadataInitGuardRemover.IsVerifiedArmV7ClassInitHelperTarget(
+                method.AppContext, genericHelper))
+            return null;
+
+        if (method.GenericParameters is not [var genericParameter]
+            || genericParameter.Name != "T")
+            return null;
+
+        var metadataType = ArmV7BoxHelperRecovery.UnwrapRuntimeClassType(metadataLocal.Type);
+        if (metadataType == null
+            || !IsSameType(metadataType, genericParameter))
+            return null;
+
+        // The second native vm_object_is_inst call in this exact body uses
+        // the same class pointer and returns a managed object reference. Recover
+        // it as isinst T only when both the R0 class pointer and the stale R1
+        // class metadata operand have been tied to the same generic T above.
+        var matchingInstanceCalls = method.ControlFlowGraph.Instructions.Where(instruction =>
+            instruction.IsCall
+            && instruction.Operands.Count > 3
+            && instruction.Operands[0] is StringLiteral { Value: "il2cpp_vm_object_is_inst" }
+            && instruction.Operands[1] is LocalVariable
+            && instruction.Operands[2] is LocalVariable receiver
+            && receiver.Type != null
+            && IsSameType(receiver.Type, genericParameter)
+            && instruction.Operands[3] is LocalVariable instanceClass
+            && ReferenceEquals(instanceClass, classPointer)).ToArray();
+        if (matchingInstanceCalls is [var instanceCall]
+            && instanceCall.Operands[1] is LocalVariable instanceResult
+            && method.ControlFlowGraph.Instructions.Any(instruction =>
+                instruction is
+                {
+                    OpCode: OpCode.IsInstance,
+                    Operands: [LocalVariable, LocalVariable objectReceiver, TypeAnalysisContext objectTarget]
+                }
+                && objectReceiver.Type?.FullName == "UnityEngine.Object"
+                && IsSameType(objectTarget, genericParameter)))
+        {
+            var instanceReceiver = (LocalVariable)instanceCall.Operands[2];
+            instanceCall.OpCode = OpCode.IsInstance;
+            instanceCall.SetOperands(instanceResult, instanceReceiver, genericParameter);
+            method.AnalysisWarnings.RemoveAll(warning =>
+                warning.Contains("Target=\"il2cpp_vm_object_is_inst\"", StringComparison.Ordinal)
+                && warning.Contains("OpCode=Call", StringComparison.Ordinal));
+        }
+
+        // Exact +0xBE byte flag read from the same R0 class pointer that is
+        // passed to the generic helper. The helper itself is fingerprinted and
+        // consumes this class pointer in R0; the extra stale R1 operand is
+        // accepted only as matching Il2CppClass<T> metadata evidence.
+        var hasExactInitializedFlag = method.ControlFlowGraph!.Instructions.Any(instruction =>
+            instruction is
+            {
+                OpCode: OpCode.Move,
+                MemoryAccessSize: 1,
+                Operands: [LocalVariable,
+                    MemoryOperand { Base: LocalVariable basePointer, Index: null, Scale: 0, Addend: 0xBE }]
+            }
+            && ReferenceEquals(basePointer, classPointer));
+        if (!hasExactInitializedFlag)
+            return null;
+
+        // The native code uses this same generic class pointer for the prior
+        // UnityEngine.Object isinst(T) success path. Requiring that operation
+        // ties the opaque helper to the managed method type parameter.
+        var hasMatchingIsInstance = method.ControlFlowGraph.Instructions.Any(instruction =>
+            instruction is
+            {
+                OpCode: OpCode.IsInstance,
+                Operands: [LocalVariable, LocalVariable receiver, TypeAnalysisContext checkedType]
+            }
+            && receiver.Type?.FullName == "UnityEngine.Object"
+            && IsSameType(checkedType, genericParameter));
+        if (!hasMatchingIsInstance)
+            return null;
+
+        return genericParameter;
     }
 
     private static bool TryRewriteArmV7ClassInitCall(
@@ -3172,7 +3396,8 @@ public static class MetadataResolver
         void Trace(string reason, string details)
         {
             if (method?.DeclaringType?.FullName == "GCommon.ConfigDataManager"
-                && method.Name == "ParseCSV")
+                && method.Name is "GetData" or "LoadScriptObject" or "LoadCSV" or "ReloadCachedConfigs"
+                    or "LoadCsvText" or "ParseCSV" or "ParseCSVCapSize")
                 Console.WriteLine(
                     $"[FFNOVA_CLASS_INIT_REWRITE] reason={reason}; represented={representedType?.GetType().Name}:{representedType?.FullName}; {details}");
         }

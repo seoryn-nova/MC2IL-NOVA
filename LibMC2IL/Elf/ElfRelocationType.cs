@@ -7,6 +7,7 @@ public enum ElfRelocationType : uint
     R_ARM_REL32 = 3,
     R_ARM_PC13 = 4,
     R_ARM_COPY = 20,
+    R_ARM_RELATIVE = 23,
 
     R_AARCH64_NONE = 0,
     R_AARCH64_ABS64 = 0x101,

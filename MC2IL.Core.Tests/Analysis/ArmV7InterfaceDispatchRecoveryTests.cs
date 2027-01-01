@@ -177,4 +177,106 @@ public class ArmV7InterfaceDispatchRecoveryTests
             invokeData, definitions, homeBlocks, dispatchBlock,
             out _, out _), Is.False);
     }
+
+
+    [Test]
+    public void AllowsVirtualInvokeDataMoveAliasesAndTheTwoVerifiedPointerFields()
+    {
+        var root = Local("invokeDataPhi");
+        var copy = Local("invokeDataCopy");
+        var methodPointer = Local("methodPointer");
+        var methodInfo = Local("methodInfo");
+        var copyMove = new Instruction(10, OpCode.Move, copy, root);
+        var methodPointerLoad = new Instruction(
+            11, OpCode.Move, methodPointer, new MemoryOperand(copy, null, 0, 0))
+        {
+            MemoryAccessSize = 4
+        };
+        var methodInfoLoad = new Instruction(
+            12, OpCode.Move, methodInfo, new MemoryOperand(copy, null, 4, 0))
+        {
+            MemoryAccessSize = 4
+        };
+        var uses = new Dictionary<LocalVariable, List<Instruction>>
+        {
+            [root] = [copyMove],
+            [copy] = [methodPointerLoad, methodInfoLoad],
+            [methodPointer] = [],
+            [methodInfo] = []
+        };
+
+        Assert.That(
+            InterfaceDispatchRecovery.TryCollectDeadVirtualInvokeDataMoveChain(
+                root, uses, methodPointerOffset: 0, methodInfoOffset: 4,
+                pointerSize: 4, out var removable),
+            Is.True);
+        Assert.That(removable, Is.EquivalentTo(new[]
+        {
+            copyMove, methodPointerLoad, methodInfoLoad
+        }));
+    }
+
+    [Test]
+    public void RejectsVirtualInvokeDataMoveChainsThatEscapeToAnotherOperation()
+    {
+        var root = Local("invokeDataPhi");
+        var copy = Local("invokeDataCopy");
+        var methodPointer = Local("methodPointer");
+        var copyMove = new Instruction(20, OpCode.Move, copy, root);
+        var methodPointerLoad = new Instruction(
+            21, OpCode.Move, methodPointer, new MemoryOperand(copy, null, 0, 0))
+        {
+            MemoryAccessSize = 4
+        };
+        var escapingCall = new Instruction(22, OpCode.Call, Imm(0x1234), Local("result"), methodPointer);
+        var uses = new Dictionary<LocalVariable, List<Instruction>>
+        {
+            [root] = [copyMove],
+            [copy] = [methodPointerLoad],
+            [methodPointer] = [escapingCall]
+        };
+
+        Assert.That(
+            InterfaceDispatchRecovery.TryCollectDeadVirtualInvokeDataMoveChain(
+                root, uses, methodPointerOffset: 0, methodInfoOffset: 4,
+                pointerSize: 4, out _),
+            Is.False);
+    }
+
+    [Test]
+    public void RejectsOtherVirtualInvokeDataOffsetsAndWrongMemoryWidths()
+    {
+        var root = Local("invokeDataPhi");
+        var badOffset = Local("badOffset");
+        var wrongWidth = Local("wrongWidth");
+        var badOffsetLoad = new Instruction(
+            30, OpCode.Move, badOffset, new MemoryOperand(root, null, 8, 0))
+        {
+            MemoryAccessSize = 4
+        };
+        var wrongWidthLoad = new Instruction(
+            31, OpCode.Move, wrongWidth, new MemoryOperand(root, null, 0, 0))
+        {
+            MemoryAccessSize = 2
+        };
+        var badOffsetUses = new Dictionary<LocalVariable, List<Instruction>>
+        {
+            [root] = [badOffsetLoad]
+        };
+        var wrongWidthUses = new Dictionary<LocalVariable, List<Instruction>>
+        {
+            [root] = [wrongWidthLoad]
+        };
+
+        Assert.That(
+            InterfaceDispatchRecovery.TryCollectDeadVirtualInvokeDataMoveChain(
+                root, badOffsetUses, methodPointerOffset: 0, methodInfoOffset: 4,
+                pointerSize: 4, out _),
+            Is.False);
+        Assert.That(
+            InterfaceDispatchRecovery.TryCollectDeadVirtualInvokeDataMoveChain(
+                root, wrongWidthUses, methodPointerOffset: 0, methodInfoOffset: 4,
+                pointerSize: 4, out _),
+            Is.False);
+    }
 }
