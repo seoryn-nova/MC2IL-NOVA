@@ -98,9 +98,10 @@ public static class ThrowHelperRecovery
         var nativeMethodPointer = methodPointer & ~1UL;
         var isLoadPendingGame = nativeMethodPointer == 0x01F640F4UL;
         var isCOWGameEntryAwake = nativeMethodPointer == 0x00A11110UL;
+        var isGameStartupTypedCreateUi = nativeMethodPointer == 0x010E9904UL;
         return metadataVersion == 24.1f
             && isArmV7
-            && (isLoadPendingGame || isCOWGameEntryAwake)
+            && (isLoadPendingGame || isCOWGameEntryAwake || isGameStartupTypedCreateUi)
             && (target & ~1UL) == FreeFire1622ArmV7ExceptionRaiseAddress;
     }
 
