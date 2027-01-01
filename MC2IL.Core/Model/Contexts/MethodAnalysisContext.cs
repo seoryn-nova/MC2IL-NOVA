@@ -623,6 +623,7 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // checked against typeof(GameObject). Recover the receiver before the
         // conservative post-SSA method-binding validator can restore the calls.
         ClassHierarchyTestRecovery.RecoverArmV7StartupGetComponentReceivers(this);
+        ClassHierarchyTestRecovery.RecoverArmV7CreateUiGameObjectReceivers(this);
         ClassHierarchyTestRecovery.RecoverArmV7StartupCheckAndAdjustLanguageReceiver(this);
         ClassHierarchyTestRecovery.RecoverArmV7StartLauncherMessageBoxFactoryReceiver(this);
 
