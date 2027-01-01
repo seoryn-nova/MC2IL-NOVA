@@ -3274,6 +3274,39 @@ public static class MetadataResolver
             || !IsSameType(metadataType, genericParameter))
             return null;
 
+        // The second native vm_object_is_inst call in this exact body uses
+        // the same class pointer and returns a managed object reference. Recover
+        // it as isinst T only when both the R0 class pointer and the stale R1
+        // class metadata operand have been tied to the same generic T above.
+        var matchingInstanceCalls = method.ControlFlowGraph.Instructions.Where(instruction =>
+            instruction.IsCall
+            && instruction.Operands.Count > 3
+            && instruction.Operands[0] is StringLiteral { Value: "il2cpp_vm_object_is_inst" }
+            && instruction.Operands[1] is LocalVariable
+            && instruction.Operands[2] is LocalVariable receiver
+            && receiver.Type != null
+            && IsSameType(receiver.Type, genericParameter)
+            && instruction.Operands[3] is LocalVariable instanceClass
+            && ReferenceEquals(instanceClass, classPointer)).ToArray();
+        if (matchingInstanceCalls is [var instanceCall]
+            && instanceCall.Operands[1] is LocalVariable instanceResult
+            && method.ControlFlowGraph.Instructions.Any(instruction =>
+                instruction is
+                {
+                    OpCode: OpCode.IsInstance,
+                    Operands: [LocalVariable, LocalVariable objectReceiver, TypeAnalysisContext objectTarget]
+                }
+                && objectReceiver.Type?.FullName == "UnityEngine.Object"
+                && IsSameType(objectTarget, genericParameter)))
+        {
+            var instanceReceiver = (LocalVariable)instanceCall.Operands[2];
+            instanceCall.OpCode = OpCode.IsInstance;
+            instanceCall.SetOperands(instanceResult, instanceReceiver, genericParameter);
+            method.AnalysisWarnings.RemoveAll(warning =>
+                warning.Contains("Target=\"il2cpp_vm_object_is_inst\"", StringComparison.Ordinal)
+                && warning.Contains("OpCode=Call", StringComparison.Ordinal));
+        }
+
         // Exact +0xBE byte flag read from the same R0 class pointer that is
         // passed to the generic helper. The helper itself is fingerprinted and
         // consumes this class pointer in R0; the extra stale R1 operand is
