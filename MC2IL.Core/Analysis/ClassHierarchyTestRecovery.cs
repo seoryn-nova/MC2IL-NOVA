@@ -710,21 +710,21 @@ internal static class ClassHierarchyTestRecovery
         static string Normalize(string operand) =>
             string.Concat(operand.Where(character => !char.IsWhiteSpace(character))).ToLowerInvariant();
 
-        bool HasInstruction(IReadOnlyList<dynamic> decoded, ulong address, string mnemonic, string operand) =>
-            decoded.Any(instruction =>
+        bool HasCallerInstruction(ulong address, string mnemonic, string operand) =>
+            callerNative.Any(instruction =>
                 unchecked((ulong)instruction.Address) == address
-                && string.Equals((string)instruction.Mnemonic, mnemonic, StringComparison.OrdinalIgnoreCase)
-                && Normalize((string)instruction.Operand) == Normalize(operand));
+                && string.Equals(instruction.Mnemonic, mnemonic, StringComparison.OrdinalIgnoreCase)
+                && Normalize(instruction.Operand) == Normalize(operand));
 
         var callerFingerprint =
-            HasInstruction(callerNative, 0x010EA42CUL, "mov", "r6, r0")
-            && HasInstruction(callerNative, 0x010EA46CUL, "ldr", "r7, [r6, #0xc]")
-            && HasInstruction(callerNative, 0x010EA4A4UL, "cmp", "r7, #0")
-            && HasInstruction(callerNative, 0x010EA4ACUL, "bne", "#0x10ea4b8")
-            && HasInstruction(callerNative, 0x010EA4B8UL, "mov", "r1, r6")
-            && HasInstruction(callerNative, 0x010EA4BCUL, "mov", "r2, r5")
-            && HasInstruction(callerNative, 0x010EA4C0UL, "mov", "r3, r4")
-            && HasInstruction(callerNative, 0x010EA4C4UL, "bl", "#0x10e9904");
+            HasCallerInstruction(0x010EA42CUL, "mov", "r6, r0")
+            && HasCallerInstruction(0x010EA46CUL, "ldr", "r7, [r6, #0xc]")
+            && HasCallerInstruction(0x010EA4A4UL, "cmp", "r7, #0")
+            && HasCallerInstruction(0x010EA4ACUL, "bne", "#0x10ea4b8")
+            && HasCallerInstruction(0x010EA4B8UL, "mov", "r1, r6")
+            && HasCallerInstruction(0x010EA4BCUL, "mov", "r2, r5")
+            && HasCallerInstruction(0x010EA4C0UL, "mov", "r3, r4")
+            && HasCallerInstruction(0x010EA4C4UL, "bl", "#0x10e9904");
 
         var createUi = (MethodAnalysisContext)call.Operands[0];
         if (!callerFingerprint
@@ -738,11 +738,17 @@ internal static class ClassHierarchyTestRecovery
 
         var calleeNative = ArmV7Utils.Decode(
             createUi.AppContext, createUi.UnderlyingPointer, createUi.RawBytes);
+        bool HasCalleeInstruction(ulong address, string mnemonic, string operand) =>
+            calleeNative.Any(instruction =>
+                unchecked((ulong)instruction.Address) == address
+                && string.Equals(instruction.Mnemonic, mnemonic, StringComparison.OrdinalIgnoreCase)
+                && Normalize(instruction.Operand) == Normalize(operand));
+
         var calleeOverwritesR0BeforeAnyManagedUse =
-            HasInstruction(calleeNative, 0x010E9904UL, "push", "{r4, r5, r6, r7, r8, sl, fp, lr}")
-            && HasInstruction(calleeNative, 0x010E9908UL, "add", "fp, sp, #0x18")
-            && HasInstruction(calleeNative, 0x010E990CUL, "sub", "sp, sp, #0x20")
-            && HasInstruction(calleeNative, 0x010E9910UL, "ldr", "r0, [pc, #0x298]");
+            HasCalleeInstruction(0x010E9904UL, "push", "{r4, r5, r6, r7, r8, sl, fp, lr}")
+            && HasCalleeInstruction(0x010E9908UL, "add", "fp, sp, #0x18")
+            && HasCalleeInstruction(0x010E990CUL, "sub", "sp, sp, #0x20")
+            && HasCalleeInstruction(0x010E9910UL, "ldr", "r0, [pc, #0x298]");
 
         if (!calleeOverwritesR0BeforeAnyManagedUse)
         {
