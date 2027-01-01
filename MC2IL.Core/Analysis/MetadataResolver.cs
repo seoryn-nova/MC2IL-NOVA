@@ -3029,7 +3029,7 @@ public static class MetadataResolver
                         OpCode: OpCode.Move,
                         Operands: [LocalVariable destination, LocalVariable source]
                     }
-                || destination.Register.Number != 0
+                || !string.Equals(destination.Register.Name, "r0", StringComparison.OrdinalIgnoreCase)
                 || !ReferenceEquals(
                     ResolveLocalCopy(source, definitions),
                     ResolveLocalCopy(classPointer, definitions)))
