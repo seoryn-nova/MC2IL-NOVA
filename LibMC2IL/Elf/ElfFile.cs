@@ -323,6 +323,43 @@ public sealed class ElfFile : ElfStyleRelocationsBinary
         => (info & 0xFF) == (uint)ElfRelocationType.R_ARM_RELATIVE
             && (info >> 8) == 0;
 
+    /// <summary>
+    /// Validates the FF 1.62.2 pattern where a relocated static slot points back
+    /// to its own symbol-free R_ARM_RELATIVE record in .rel.dyn. The returned
+    /// pointer is a native relocation-record address, never a managed object.
+    /// </summary>
+    public bool TryResolveArmV7SelfRelocationRecordPointer(ulong targetSlotAddress)
+    {
+        if (!TryResolveArmV7RelativeRelocationTarget(targetSlotAddress, out _)
+            || !TryMapVirtualAddressToRaw(targetSlotAddress, out var slotRaw)
+            || slotRaw < 0
+            || slotRaw > _raw.Length - PointerSizeBytes)
+            return false;
+
+        var recordPointer = ReadPointerAtVirtualAddress(targetSlotAddress);
+        if (recordPointer == 0
+            || !TryMapVirtualAddressToRaw(recordPointer, out var recordRaw)
+            || recordRaw < 0)
+            return false;
+
+        var section = _elfSectionHeaderEntries.FirstOrDefault(entry => entry.Name == ".rel.dyn");
+        if (section == null
+            || recordRaw < 0
+            || (ulong)recordRaw < section.RawAddress
+            || (ulong)recordRaw > section.RawAddress + section.Size - (ulong)ElfRelEntry.StructSize32Bit
+            || recordRaw > _raw.Length - ElfRelEntry.StructSize32Bit)
+            return false;
+
+        var record = ReadReadableArrayAtRawAddr<ElfRelEntry>(recordRaw, 1).Single();
+        return IsArmV7SelfRelocationRecordPointer(targetSlotAddress, recordPointer, record);
+    }
+
+    public static bool IsArmV7SelfRelocationRecordPointer(
+        ulong targetSlotAddress, ulong recordPointer, ElfRelEntry record)
+        => recordPointer != 0
+            && record.Offset == targetSlotAddress
+            && IsArmV7RelativeRelocationInfo(record.Info);
+
     public string? GetArm64PltImport(ulong address)
     {
         if (_arm64PltImports.Count == 0 || (address & 3) != 0 || !TryMapVirtualAddressToRaw(address, out var raw)
