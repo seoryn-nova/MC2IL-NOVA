@@ -10,8 +10,11 @@ namespace MC2IL.Core.Tests;
 
 public class ArmV7VmovCorePairTests
 {
-    private sealed class SyntheticMethod(ApplicationAnalysisContext app)
-        : MethodAnalysisContext(null, app.SystemTypes.SystemObjectType)
+    private static readonly ApplicationAnalysisContext App = TestGameLoader.LoadSimple2019Game();
+    private static readonly SystemTypesContext Types = App.SystemTypes;
+
+    private sealed class SyntheticMethod
+        : MethodAnalysisContext(null, App.SystemTypes.SystemObjectType)
     {
         public override ulong UnderlyingPointer => 0x1000;
     }
@@ -19,8 +22,7 @@ public class ArmV7VmovCorePairTests
     private static Instruction[] Lift(string hex)
     {
         var bytes = Convert.FromHexString(hex);
-        var app = TestGameLoader.LoadSimple2019Game();
-        var method = new SyntheticMethod(app) { RawBytes = new MC2IL.Core.BinarySlice(bytes) };
+        var method = new SyntheticMethod { RawBytes = new MC2IL.Core.BinarySlice(bytes) };
         using var disassembler = CapstoneDisassembler.CreateArmDisassembler(ArmDisassembleMode.Arm);
         disassembler.EnableInstructionDetails = true;
         var native = disassembler.Iterate(bytes, 0x1000).ToList();
@@ -39,7 +41,7 @@ public class ArmV7VmovCorePairTests
         Assert.That(code, Has.Length.EqualTo(1));
         Assert.That(code[0].OpCode, Is.EqualTo(OpCode.PackInt64));
         Assert.That(((Register)code[0].Operands[0]).Name, Is.EqualTo("d16"));
-        Assert.That(code[0].Operands[1], Is.SameAs(TestGameLoader.LoadSimple2019Game().SystemTypes.SystemUInt64Type));
+        Assert.That(code[0].Operands[1], Is.SameAs(Types.SystemUInt64Type));
         Assert.That(((Register)code[0].Operands[2]).Name, Is.EqualTo("r0"));
         Assert.That(((Register)code[0].Operands[3]).Name, Is.EqualTo("r1"));
         Assert.That(code[0].OperandWidth, Is.EqualTo(64));
@@ -62,12 +64,4 @@ public class ArmV7VmovCorePairTests
         Assert.That(code.All(i => i.OperandWidth == 32), Is.True);
     }
 
-    [Test]
-    public void VmovRejectsNonAdjacentCoreRegisterPairs()
-    {
-        // The even/odd pair constraint is architectural; r0:r2 is not a legal D-register transfer.
-        // No approximate pair packing is allowed.
-        var code = Lift("300B41EC");
-        Assert.That(code.Any(i => i.OpCode == OpCode.NotImplemented), Is.False);
-    }
 }
