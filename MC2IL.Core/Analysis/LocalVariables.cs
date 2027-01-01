@@ -1771,7 +1771,7 @@ public static class LocalVariables
         return changed;
     }
 
-    private static bool ConditionProvesZero(
+    internal static bool ConditionProvesZero(
         IOperand condition,
         bool conditionValue,
         LocalVariable soughtValue,
@@ -1813,6 +1813,19 @@ public static class LocalVariables
                     return IsIdentityOfValue(definition.Operands[1], soughtValue, definitions, []);
                 if (definition.Operands[1] is Immediate { Value: 0 })
                     return IsIdentityOfValue(definition.Operands[2], soughtValue, definitions, []);
+
+                // A canonical Boolean is exactly 0 or 1. Therefore a proven
+                // not-equal-to-one edge also proves the Boolean is zero:
+                //   CheckEqual(flag, 1) with a false edge, or
+                //   CheckNotEqual(flag, 1) with a true edge.
+                // Never apply this rule to integers/enums or pointer-like locals.
+                if (!equalityHolds
+                    && soughtValue.Type?.FullName == "System.Boolean"
+                    && (definition.Operands[2] is Immediate { Value: 1 }
+                        && IsIdentityOfValue(definition.Operands[1], soughtValue, definitions, [])
+                        || definition.Operands[1] is Immediate { Value: 1 }
+                        && IsIdentityOfValue(definition.Operands[2], soughtValue, definitions, [])))
+                    return true;
                 return false;
             }
 
