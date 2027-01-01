@@ -573,14 +573,90 @@ internal static class ClassHierarchyTestRecovery
             return 0;
         }
 
+        // StartGame's failed GameObject-class comparison enters the original
+        // InvalidCastException cleanup path and ends in the pinned null-throw
+        // helper. The CFG currently treats that helper as returning at this one
+        // optimized callsite; convert it to its proven terminal Throw before
+        // asking the dominator analysis to reason about the success edge.
+        var nativeFailurePathProven = false;
+        if (nativeMethodPointer == 0x010E85FCUL
+            && HasNativeInstruction(0x010E89C4UL, "mov", "r0, #0")
+            && HasNativeInstruction(0x010E89C8UL, "bl", "#0x78f71c"))
+        {
+            var failureThrows = graph.Instructions.Where(instruction =>
+                instruction.Index == 422
+                && instruction.OpCode == OpCode.Call
+                && instruction.Operands.Count > 2
+                && instruction.Operands[0] is Immediate target
+                && (target.UnsignedValue & ~1UL) == 0x0078F71CUL
+                && instruction.Operands[2] is Immediate { Value: 0 }).ToArray();
+            var nullException = method.AppContext.LibMC2ILContext.ReflectionCache
+                .GetType("NullReferenceException", "System");
+            if (failureThrows is [var failureThrow] && nullException != null)
+            {
+                var exceptionType = method.AppContext.ResolveContextForType(nullException);
+                failureThrow.OpCode = OpCode.Throw;
+                failureThrow.SetOperands(exceptionType);
+                graph.MarkThrowAsTerminator(failureThrow);
+                graph.RemoveUnreachableBlocks();
+                callBlock = graph.Blocks.SingleOrDefault(block => block.Instructions.Contains(call));
+                nativeFailurePathProven = callBlock != null;
+                Console.Error.WriteLine(
+                    $"[FFNOVA_STARTUP_GETCOMPONENT_FAILURE_THROW] method=0x{nativeMethodPointer:X8}; " +
+                    $"instruction=422; rewritten={nativeFailurePathProven}; " +
+                    "proof=exact mov r0,#0 + bl 0x0078F71C on pinned mismatch path");
+            }
+        }
+
+        // LaunchGame's mismatch edge clears the preserved receiver register.
+        // The merged path then tests that exact register against null and exits
+        // before GetComponent when it is null. This is the ARM-native equivalent
+        // of CFG dominance when the SSA graph cannot carry the path-sensitive
+        // zero value through its merge.
+        bool HasLaunchGameNativeFailureExit()
+        {
+            if (nativeMethodPointer != 0x010E93C4UL
+                || !HasNativeInstruction(0x010E9664UL, "mov", "r5, #0")
+                || !HasNativeInstruction(0x010E967CUL, "mov", "r0, r5")
+                || !HasNativeInstruction(0x010E9684UL, "mov", "r2, #0")
+                || !HasNativeInstruction(0x010E9688UL, "bl", "#0x2910b48")
+                || !HasNativeInstruction(0x010E968CUL, "cmp", "r0, #1")
+                || !HasNativeInstruction(0x010E9690UL, "beq", "#0x10e9734"))
+                return false;
+
+            return !native.Where(instruction =>
+                    unchecked((ulong)instruction.Address) > 0x010E9664UL
+                    && unchecked((ulong)instruction.Address) < 0x010E967CUL)
+                .Any(instruction =>
+                {
+                    var parts = instruction.Operand.Split(',');
+                    var destination = NormalizeOperand(parts[0]);
+                    var writesDestination = instruction.Mnemonic.StartsWith("ldr", StringComparison.OrdinalIgnoreCase)
+                        || instruction.Mnemonic is "mov" or "add" or "sub" or "and" or "orr" or "eor"
+                            or "mul" or "mla" or "lsl" or "lsr" or "asr" or "adr";
+                    return destination == "r5" && writesDestination;
+                });
+        }
+
         var dominators = new DominatorInfo(graph);
-        if (!dominators.Dominates(successBlock, callBlock))
+        var cfgSuccessEdgeDominates = callBlock != null
+            && dominators.Dominates(successBlock, callBlock);
+        var launchGameNullFailureExit = HasLaunchGameNativeFailureExit();
+        if (!cfgSuccessEdgeDominates && !nativeFailurePathProven && !launchGameNullFailureExit)
         {
             Console.Error.WriteLine(
                 $"[FFNOVA_STARTUP_GETCOMPONENT_RECEIVER_REJECT] method=0x{nativeMethodPointer:X8}; " +
-                $"the GameObject-equality success edge does not dominate GetComponent");
+                $"cfgDominates={cfgSuccessEdgeDominates}; startGameFailureThrow={nativeFailurePathProven}; " +
+                $"launchGameNullExit={launchGameNullFailureExit}; " +
+                "neither CFG dominance nor the pinned native failure-exit proof was established");
             return 0;
         }
+
+        if (!cfgSuccessEdgeDominates)
+            Console.Error.WriteLine(
+                $"[FFNOVA_STARTUP_GETCOMPONENT_NATIVE_FAILURE_PROOF_ACCEPT] method=0x{nativeMethodPointer:X8}; " +
+                $"startGameThrow={nativeFailurePathProven}; launchGameNullExit={launchGameNullFailureExit}; " +
+                "success-edge receiver is constrained by exact ARM compare, r5 preservation, and failure exit");
 
         const int receiverIndex = 2; // instance call: [method, result, receiver, MethodInfo, ...]
         if (call.Operands.Count <= receiverIndex
