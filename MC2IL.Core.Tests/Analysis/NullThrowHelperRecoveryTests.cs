@@ -57,10 +57,6 @@ public class NullThrowHelperRecoveryTests
             Is.False);
     }
 
-    private static LocalVariable Local(string name) => new(name, new Register(null, name));
-}
-
-
     [Test]
     public void DefersInvalidCastRaiserForExactGameStartupTypedCreateUiBody()
     {
@@ -98,3 +94,4 @@ public class NullThrowHelperRecoveryTests
                 target: 0x0078F670UL),
             Is.False);
     }
+}
