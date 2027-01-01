@@ -1020,7 +1020,11 @@ internal static class ClassHierarchyTestRecovery
             // as the local getter's instance receiver. The getter body is receiver-free;
             // the CheckAndAdjustLanguage this value is separately forwarded to the
             // remote getter, whose body is also receiver-free.
-            if (localCalls != 0 || remoteCalls != 1)
+            // The method has one local-flag getter call and one remote-flag
+            // getter call. Both are instance methods in metadata, but their bodies
+            // are receiver-free; the native caller does not load a managed this
+            // value before either BL. Keep the exact one-call-per-getter topology.
+            if (localCalls != 1 || remoteCalls != 1)
                 return false;
 
             var localGetterCalls = target.ControlFlowGraph.Instructions.Where(instruction =>
