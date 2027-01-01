@@ -3063,6 +3063,16 @@ public static class MetadataResolver
         guard.CalculateBlockType();
         cfg.RemoveEdge(guard, continuation);
         cfg.RemoveUnreachableBlocks();
+
+        // The verified branch rewrite can leave the old +0xBE flag load,
+        // mask and comparison in the guard block as dead instructions. They
+        // no longer control execution, but would still be emitted as unsafe
+        // native-pointer reads by the recovered C# and would keep the audit
+        // blocked. Run the normal pure-instruction liveness pass only after
+        // the exact CFG/type/helper proof above has succeeded. Calls and
+        // observable memory stores are not removable by this pass.
+        DeadCodeEliminator.Run(cfg);
+
         if (trace)
             Console.WriteLine($"[ARMV7_HAS_CCTOR_GUARD_REMOVED] method={method!.FullName}; type={representedType.FullName}; " +
                 $"removedNativeArgumentMove={(deadNativeArgumentMove != null)}; call={classInitCall}");
