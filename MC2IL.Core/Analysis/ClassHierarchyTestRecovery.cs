@@ -1052,8 +1052,11 @@ internal static class ClassHierarchyTestRecovery
             return 0;
 
         var candidates = method.ControlFlowGraph!.Instructions.Where(instruction =>
-            instruction.Index == 259
-            && instruction.OpCode == OpCode.CallVoid
+            // The call is selected by the exact target and the full native
+            // caller fingerprint below. Instruction.Index is an analysis-order
+            // value and can shift after CFG normalization / SSA simplification;
+            // pinning it here can silently skip the proven 1.62.2 call.
+            instruction.OpCode == OpCode.CallVoid
             // Call-argument remapping can add hidden MethodInfo/stack operands,
             // and later ISIL passes may drop NativeAddress. The pinned method,
             // exact ISIL site, managed callee identity, and exact native ARM
@@ -1244,7 +1247,7 @@ internal static class ClassHierarchyTestRecovery
             || call.Operands[0] is not MethodAnalysisContext checkAndAdjust
                 || !ProvenReceiverFreeCallChain(checkAndAdjust))
         {
-            Console.Error.WriteLine(
+            Console.WriteLine(
                 $"[FFNOVA_STARTUP_LANGUAGE_RECEIVER_REJECT] method=0x{startGamePointer:X8}; " +
                 $"calls={candidates.Length}; nativeCallSite={exactNativeCallSite}; " +
                 $"this={(startupThis?.ToString() ?? "<missing>")}; " +
@@ -1255,7 +1258,7 @@ internal static class ClassHierarchyTestRecovery
 
         call.SetOperand(1, startupThis);
         DeadCodeEliminator.Run(method);
-        Console.Error.WriteLine(
+        Console.WriteLine(
             $"[FFNOVA_STARTUP_LANGUAGE_RECEIVER_REWRITE] method=0x{startGamePointer:X8}; " +
             $"call=0x010E8850; oldReceiver={previousReceiver}; newReceiver={startupThis}; " +
             "proof=exact native callsite + CheckAndAdjustLanguage this used only by two receiver-free getters");
