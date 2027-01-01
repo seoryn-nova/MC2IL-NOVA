@@ -159,6 +159,11 @@ public abstract class ElfStyleRelocationsBinary(Stream input) : Il2CppBinary(inp
                     {
                         ElfRelocationType.R_ARM_ABS32 => (symbolEntry.Value + addend, true),
                         ElfRelocationType.R_ARM_REL32 => (symbolEntry.Value + relocation.Offset - addend, true),
+                        // R_ARM_RELATIVE has no symbol: the loader writes B + A at r_offset.
+                        // FFNOVA's ARMv7 image is linked at its preferred base, so the normal
+                        // zero load-bias analysis path writes the exact encoded addend while
+                        // still marking the relocation slot as resolved.
+                        ElfRelocationType.R_ARM_RELATIVE when symbolIndex == 0 => (addend, true),
                         ElfRelocationType.R_ARM_COPY => (symbolEntry.Value, true),
                         _ => (0uL, false)
                     },
