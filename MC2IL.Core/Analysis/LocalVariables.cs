@@ -1124,13 +1124,31 @@ public static class LocalVariables
     // branch conditions lose their type, become object locals, and decompile as numeric 0/1.
     internal static bool PropagateBooleanResult(Instruction instruction, SystemTypesContext types)
     {
-        if (instruction.Operands[0] is not LocalVariable { Type: null } destination)
+        if (instruction.Operands[0] is not LocalVariable destination)
             return false;
+
+        // ARM register/stack SSA can retain an earlier reference type after that
+        // physical register is reused for a boolean flag. Replace it only when this
+        // operation's complete inputs prove a Boolean result.
+        var staleReferenceType = destination.Type is { } priorType
+            && IsRefinableStaleArithmeticReference(priorType);
+        if (destination.Type != null && !staleReferenceType)
+            return false;
+
+        bool SetBooleanType()
+        {
+            if (staleReferenceType)
+            {
+                destination.Type = types.SystemBooleanType;
+                return true;
+            }
+            return SetTypeIfUnknown(destination, types.SystemBooleanType);
+        }
 
         if (instruction.OpCode == OpCode.Not)
             return instruction.Operands[1] is LocalVariable { Type: { } sourceType }
                 && sourceType == types.SystemBooleanType
-                && SetTypeIfUnknown(destination, types.SystemBooleanType);
+                && SetBooleanType();
 
         if (instruction.OpCode is not (OpCode.And or OpCode.Or or OpCode.Xor)
             || instruction.Operands.Count < 3)
@@ -1153,7 +1171,7 @@ public static class LocalVariables
 
         return IsBooleanOrBit(instruction.Operands[1], leftIsBoolean, instruction.OpCode == OpCode.And)
             && IsBooleanOrBit(instruction.Operands[2], rightIsBoolean, instruction.OpCode == OpCode.And)
-            && SetTypeIfUnknown(destination, types.SystemBooleanType);
+            && SetBooleanType();
     }
 
     private static bool PropagateNumericConversion(Instruction instruction, SystemTypesContext types)
