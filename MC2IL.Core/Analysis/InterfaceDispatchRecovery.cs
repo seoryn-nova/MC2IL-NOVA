@@ -15,6 +15,16 @@ namespace MC2IL.Core.Analysis;
 // helper when the scan fails.
 public static class InterfaceDispatchRecovery
 {
+    private static bool ShouldTraceInterfaceDispatch(MethodAnalysisContext method)
+    {
+        var typeName = method.DeclaringType?.FullName;
+        return typeName == "GCommon.ConfigDataManager" && method.Name == "ParseCSV"
+            || typeName == "GCommon.UIEasyList"
+                && method.Name is "PrepareQuickChildControllers" or "PrepareChildControllers"
+            || typeName == "GCommon.UIBaseModel" && method.Name == "NotifyDataChanged"
+            || typeName == "COW.UIAvatarBase" && method.Name == "InitAvatar"
+            || typeName == "COW.UIProfileController" && method.Name == "InitAnimState";
+    }
     // Unity 2018.4 / metadata 24.1 ARMv7 slow-path helper. Its 724-byte
     // function is XOR-0x1F encoded in the original .text image. The decoded
     // body resolves VirtualInvokeData for an interface slot and raises the
@@ -171,8 +181,7 @@ public static class InterfaceDispatchRecovery
     {
         void Trace(string stage, string details)
         {
-            if (method.DeclaringType?.FullName == "GCommon.ConfigDataManager"
-                && method.Name == "ParseCSV")
+            if (ShouldTraceInterfaceDispatch(method))
                 Console.WriteLine($"[FFNOVA_INTERFACE_MATCH] stage={stage}; dispatch={dispatch}; {details}");
         }
 
@@ -609,8 +618,7 @@ public static class InterfaceDispatchRecovery
     {
         void Trace(string stage, string details)
         {
-            if (method.DeclaringType?.FullName == "GCommon.ConfigDataManager"
-                && method.Name == "ParseCSV")
+            if (ShouldTraceInterfaceDispatch(method))
                 Console.WriteLine(
                     $"[FFNOVA_INTERFACE_EXCISE] stage={stage}; slow={match.SlowCall}; merge=B{match.Merge.ID}; {details}");
         }
