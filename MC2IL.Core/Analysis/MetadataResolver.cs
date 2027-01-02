@@ -1414,8 +1414,6 @@ public static class MetadataResolver
                     && method.FullName == "GCommon.GameEngine::LoadAndRun"
                     && method.Parameters.Count == 4
                     && method.Parameters[0].ParameterType.FullName == "System.Type";
-                var isFfnovaLoadGameProcessMoveNext = method.UnderlyingPointer == 0x01F64B20
-                    && method.FullName == "GCommon.GameEngine+<LoadGameProcess>c__Iterator3::MoveNext";
                 var pendingTypeAddressDefinitions = instructions
                     .Where(candidate => ReferenceEquals(candidate.Destination, local))
                     .ToArray();
@@ -1649,7 +1647,6 @@ public static class MetadataResolver
                 if (method.AppContext.InstructionSet is ArmV7InstructionSet
                     && method.AppContext.Binary.is32Bit
                     && method.AppContext.MetadataVersion == 24.1f
-                    && (isFfnovaLoadAndRunType || isFfnovaLoadGameProcessMoveNext)
                     && IsArmV7ManagedObjectHeaderRead(instruction, method.AppContext.Binary.PointerSizeBytes)
                     && instruction.Destination is LocalVariable objectHeaderClassPointer
                     && local.Type is { } staticReceiverType
