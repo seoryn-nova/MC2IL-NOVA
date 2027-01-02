@@ -715,7 +715,7 @@ public class ArmV7FieldAddressPhiTests
     }
 
     [Test]
-    public void ResolvesIl2CppClassHeaderForAThisAliasAtOffsetZero()
+    public void ResolvesIl2CppClassHeaderForAManagedThisAliasAsVirtualDispatchOnly()
     {
         var types = _appContext.SystemTypes;
         var owner = new InjectedTypeAnalysisContext(
@@ -746,16 +746,16 @@ public class ArmV7FieldAddressPhiTests
         method.ControlFlowGraph = graph;
         method.Locals.AddRange([receiver, alias, klass]);
 
-        var resolved = MetadataResolver.TryResolveArmV7ThisObjectHeaderAtUse(
-            method, read, alias, 4, out var actualReceiver, out var representedType);
+        var resolved = MetadataResolver.TryCreateArmV7ManagedObjectHeaderClassType(
+            method, read, alias, 4, out var classPointerType);
 
         Assert.That(resolved, Is.True);
-        Assert.That(actualReceiver, Is.SameAs(receiver));
-        Assert.That(representedType, Is.SameAs(owner));
+        Assert.That(classPointerType.IsVirtualDispatchOnly, Is.True);
+        Assert.That(classPointerType.RepresentedType, Is.SameAs(owner));
     }
 
     [Test]
-    public void RejectsObjectHeaderReadFromNonThisObjectOrNonzeroOffset()
+    public void ResolvesIl2CppClassHeaderForAnyTypedManagedReference()
     {
         var types = _appContext.SystemTypes;
         var owner = new InjectedTypeAnalysisContext(
@@ -764,38 +764,77 @@ public class ArmV7FieldAddressPhiTests
         var method = new InjectedMethodAnalysisContext(
             owner, "AddTweenByConfig", types.SystemVoidType,
             MethodAttributes.Public, ReadOnlySpan<TypeAnalysisContext>.Empty);
-        var receiver = new LocalVariable("this", new Register(0, "r0"), owner) { IsThis = true };
-        var otherObject = new LocalVariable("otherObject", new Register(2, "r2"), owner);
-        var alias = new LocalVariable("receiverAlias", new Register(4, "r4"), owner);
+        var managedReference = new LocalVariable("observer", new Register(2, "r2"), types.SystemObjectType);
         var klass = new LocalVariable("klass", new Register(1, "r1"));
-        var copy = new Instruction(0, OpCode.Move, alias, otherObject);
-        var read = new Instruction(1, OpCode.Move, klass,
-            new MemoryOperand(alias, null, 0, 0))
+        var read = new Instruction(0, OpCode.Move, klass,
+            new MemoryOperand(managedReference, null, 0, 0))
         {
             MemoryAccessSize = 4,
             OperandWidth = 32
         };
-        var graph = new ISILControlFlowGraph(new List<Instruction>());
-        var block = new Block { ID = graph.Blocks.Count };
-        graph.Blocks.Add(block);
-        graph.EntryBlock.Successors.Add(block);
-        block.Predecessors.Add(graph.EntryBlock);
-        block.Successors.Add(graph.ExitBlock);
-        graph.ExitBlock.Predecessors.Add(block);
-        block.Instructions.Add(copy);
-        block.Instructions.Add(read);
-        method.ControlFlowGraph = graph;
-        method.Locals.AddRange([receiver, otherObject, alias, klass]);
+
+        var resolved = MetadataResolver.TryCreateArmV7ManagedObjectHeaderClassType(
+            method, read, managedReference, 4, out var classPointerType);
+
+        Assert.That(resolved, Is.True);
+        Assert.That(classPointerType.IsVirtualDispatchOnly, Is.True);
+        Assert.That(classPointerType.RepresentedType, Is.SameAs(types.SystemObjectType));
+    }
+
+    [Test]
+    public void RejectsObjectHeaderReadsWithWrongAccessSizeOrNonzeroOffset()
+    {
+        var types = _appContext.SystemTypes;
+        var owner = new InjectedTypeAnalysisContext(
+            _assembly, "COW", "UIPopupWindowController", types.SystemObjectType,
+            TypeAttributes.Public | TypeAttributes.Class);
+        var method = new InjectedMethodAnalysisContext(
+            owner, "AddTweenByConfig", types.SystemVoidType,
+            MethodAttributes.Public, ReadOnlySpan<TypeAnalysisContext>.Empty);
+        var managedReference = new LocalVariable("observer", new Register(2, "r2"), types.SystemObjectType);
+        var klass = new LocalVariable("klass", new Register(1, "r1"));
+        var read = new Instruction(0, OpCode.Move, klass,
+            new MemoryOperand(managedReference, null, 0, 4))
+        {
+            MemoryAccessSize = 4,
+            OperandWidth = 32
+        };
 
         Assert.That(
-            MetadataResolver.TryResolveArmV7ThisObjectHeaderAtUse(
-                method, read, alias, 4, out _, out _),
+            MetadataResolver.TryCreateArmV7ManagedObjectHeaderClassType(
+                method, read, managedReference, 4, out _),
             Is.False);
 
-        read.SetOperand(1, new MemoryOperand(alias, null, 0, 4));
+        read.SetOperand(1, new MemoryOperand(managedReference, null, 0, 0));
+        read.MemoryAccessSize = 8;
         Assert.That(
-            MetadataResolver.TryResolveArmV7ThisObjectHeaderAtUse(
-                method, read, alias, 4, out _, out _),
+            MetadataResolver.TryCreateArmV7ManagedObjectHeaderClassType(
+                method, read, managedReference, 4, out _),
+            Is.False);
+    }
+
+    [Test]
+    public void RejectsNativePointerAsManagedObjectHeaderReceiver()
+    {
+        var types = _appContext.SystemTypes;
+        var owner = new InjectedTypeAnalysisContext(
+            _assembly, "COW", "UIPopupWindowController", types.SystemObjectType,
+            TypeAttributes.Public | TypeAttributes.Class);
+        var method = new InjectedMethodAnalysisContext(
+            owner, "AddTweenByConfig", types.SystemVoidType,
+            MethodAttributes.Public, ReadOnlySpan<TypeAnalysisContext>.Empty);
+        var nativePointer = new LocalVariable("nativePointer", new Register(2, "r2"), types.SystemIntPtrType);
+        var klass = new LocalVariable("klass", new Register(1, "r1"));
+        var read = new Instruction(0, OpCode.Move, klass,
+            new MemoryOperand(nativePointer, null, 0, 0))
+        {
+            MemoryAccessSize = 4,
+            OperandWidth = 32
+        };
+
+        Assert.That(
+            MetadataResolver.TryCreateArmV7ManagedObjectHeaderClassType(
+                method, read, nativePointer, 4, out _),
             Is.False);
     }
 
