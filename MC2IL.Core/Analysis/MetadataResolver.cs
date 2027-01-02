@@ -6847,10 +6847,35 @@ public static class MetadataResolver
 
         // For metadata 24.1 ARMv7, every managed Il2CppObject begins with
         // Il2CppClass*. This proves the pointer's representation, not the
-        // object's exact runtime class. Restrict its use to virtual/interface
-        // dispatch so runtime overrides remain dynamic.
+        // object's exact runtime class. Use the current declaring type only
+        // when the CFG proves that this receiver is a move/Phi alias of this
+        // at offset zero; otherwise retain its declared static receiver type.
+        // Restrict all uses to virtual/interface dispatch so overrides remain dynamic.
+        var representedType = receiverType;
+        if (method.DeclaringType is { } declaringType
+            && method.ControlFlowGraph != null)
+        {
+            var locations = BuildInstructionLocationMap(method.ControlFlowGraph);
+            var definitions = BuildFieldAddressDefinitionMap(method.ControlFlowGraph.Instructions);
+            if (locations.TryGetValue(instruction, out var location)
+                && TryResolveArmV7ThisAddressAtUse(
+                    receiver,
+                    location.Block,
+                    location.Index,
+                    locations,
+                    definitions,
+                    declaringType,
+                    new HashSet<(LocalVariable Local, Block Block, int BeforeIndex)>(),
+                    0,
+                    out var thisReceiver,
+                    out var thisOffset)
+                && thisReceiver is { IsThis: true }
+                && thisOffset == 0)
+                representedType = declaringType;
+        }
+
         classPointerType = new RuntimeClassTypeAnalysisContext(
-            receiverType, assembly, isVirtualDispatchOnly: true);
+            representedType, assembly, isVirtualDispatchOnly: true);
         return true;
     }
 
