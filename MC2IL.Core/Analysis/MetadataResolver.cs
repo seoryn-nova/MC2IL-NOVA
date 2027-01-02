@@ -36,7 +36,14 @@ public static class MetadataResolver
             or "COW.CSSharedItemDataManager::FindBattleFlagConfigDataByID"
             or "COW.CSSharedItemDataManager::FindBattleFlagConfigDataByLinkID"
             or "COW.TDMLikeShopConfigDataManager::GetTDMLikeConfigName"
-            or "COW.TDMLikeShopConfigDataManager::GetShopConfigRes";
+            or "COW.TDMLikeShopConfigDataManager::GetShopConfigRes"
+            or "GCommon.UIPopupWindowController::AddTweenByConfig"
+            or "GCommon.UIBaseModel::NotifyDataChanged"
+            or "GCommon.UIEasyList::PrepareQuickChildControllers"
+            or "GCommon.UIEasyList::PrepareChildControllers"
+            or "COW.UILobbyNewController::OnUIInit"
+            or "COW.UILobbyInventoryNewController::UpdateClothContents"
+            || method.FullName.StartsWith("GCommon.ConfigDataManager::ParseCSV", StringComparison.Ordinal);
 
     private static void TraceFfnovaFieldResolution(MethodAnalysisContext method, string message)
     {
@@ -56,6 +63,9 @@ public static class MetadataResolver
             "CLASS_HEADER" => 16,
             "CLASS_SLOT" => 16,
             "ABSOLUTE_SLOT" => 32,
+            "RELOCATION_RECORD" => 96,
+            "METADATA_GLOBAL" => 96,
+            "RESOLVED_METADATA_TYPE" => 48,
             _ => 1200,
         };
         if (count <= limit)
@@ -343,7 +353,14 @@ public static class MetadataResolver
                 // decodes as a valid metadata usage.
                 var metadataGlobal = isArm64WordLiteral
                     ? null
-                    : ResolveMetadataGlobalAtAddress(libContext, address, isLocalMoveSource);
+                    : ResolveMetadataGlobalAtAddress(libContext, address, isLocalMoveSource, method);
+
+                if (isLocalMoveSource && IsFfnovaFieldTraceTarget(method))
+                    TraceFfnovaFieldResolution(method,
+                        $"METADATA_GLOBAL address=0x{address:X}; operand={operand}; "
+                        + (metadataGlobal == null
+                            ? "resolved=false"
+                            : $"resolved=true; kind={metadataGlobal.Type}; offset=0x{metadataGlobal.Offset:X}; rawValue=0x{metadataGlobal.RawValue:X}"));
 
                 // String/type/field globals are handled for the established Move-local pattern.
                 // A direct delegate pointer argument is only meaningful as a method metadata global.
@@ -363,8 +380,27 @@ public static class MetadataResolver
                         continue;
                     }
 
-                    // A type from a GOT slot requires a second dereference. Resolve that
-                    // instruction separately; assigning the class type here loses one level.
+                    // Resolve a metadata type returned by direct, GOT, or ARMv7
+                    // relocation-record indirection. Do not re-query the original outer
+                    // slot here: for FF 1.62.2 it can point at a relocation record whose
+                    // r_offset identifies a separate IL2CPP metadata-usage slot.
+                    if (!isArm64WordLiteral
+                        && metadataGlobal is
+                        {
+                            Type: MetadataUsageType.Type or MetadataUsageType.TypeInfo,
+                            IsValid: true
+                        } resolvedTypeUsage)
+                    {
+                        var resolvedType = method.AppContext.ResolveIl2CppType(resolvedTypeUsage.AsType());
+                        instruction.SetOperand(i, resolvedType);
+                        TraceFfnovaFieldResolution(method,
+                            $"RESOLVED_METADATA_TYPE outer=0x{address:X}; usage=0x{resolvedTypeUsage.Offset:X}; "
+                            + $"kind={resolvedTypeUsage.Type}; type={resolvedType.FullName}");
+                        continue;
+                    }
+
+                    // Retain the direct pre-v27 lookup for callers that load the actual
+                    // metadata-usage slot without an outer indirection.
                     if (!isArm64WordLiteral && libContext.GetTypeGlobalByAddress(address) is { } typeGlobal)
                     {
                         instruction.SetOperand(i, method.AppContext.ResolveIl2CppType(typeGlobal));
@@ -489,16 +525,19 @@ public static class MetadataResolver
         }
     }
 
-    private static MetadataUsage? ResolveMetadataGlobalAtAddress(LibMC2ILContext libContext, ulong address, bool followIndirection = true)
+    private static MetadataUsage? ResolveMetadataGlobalAtAddress(
+        LibMC2ILContext libContext, ulong address, bool followIndirection = true,
+        MethodAnalysisContext? traceMethod = null)
     {
         var direct = libContext.GetAnyGlobalByAddress(address);
         if (direct != null && IsValidMetadataUsage(libContext, direct))
+        {
+            if (traceMethod != null)
+                TraceFfnovaFieldResolution(traceMethod,
+                    $"METADATA_GLOBAL address=0x{address:X}; kind={direct.Type}; "
+                    + $"offset=0x{direct.Offset:X}; rawValue=0x{direct.RawValue:X}; path=direct");
             return direct;
-
-        // Some generated FFNOVA references point directly into .rel.dyn; others point
-        // to a BSS/GOT cell whose value is the relocation-record address.
-        if (TryResolveArmV7RelocationMetadataUsage(libContext, address) is { } directRelocationUsage)
-            return directRelocationUsage;
+        }
 
         if (!followIndirection)
             return null;
@@ -517,33 +556,78 @@ public static class MetadataResolver
 
         var indirect = libContext.GetAnyGlobalByAddress(indirectAddress);
         if (indirect != null && IsValidMetadataUsage(libContext, indirect))
+        {
+            if (traceMethod != null)
+                TraceFfnovaFieldResolution(traceMethod,
+                    $"METADATA_GLOBAL address=0x{address:X}; indirect=0x{indirectAddress:X}; "
+                    + $"kind={indirect.Type}; offset=0x{indirect.Offset:X}; rawValue=0x{indirect.RawValue:X}; path=direct-indirection");
             return indirect;
+        }
 
-        return TryResolveArmV7RelocationMetadataUsage(libContext, indirectAddress);
+        return ResolveMetadataUsageFromArmV7RelocationRecord(libContext, indirectAddress, traceMethod);
     }
 
-    private static MetadataUsage? TryResolveArmV7RelocationMetadataUsage(
-        LibMC2ILContext libContext, ulong relocationAddress)
+    private static MetadataUsage? ResolveMetadataUsageFromArmV7RelocationRecord(
+        LibMC2ILContext libContext, ulong recordPointer, MethodAnalysisContext? traceMethod = null)
     {
-        if (libContext.Binary is not LibMC2IL.Elf.ElfFile elf
-            || !elf.TryResolveArmV7RelativeRelocationTarget(relocationAddress, out var relocationTarget))
+        if (libContext.Binary is not LibMC2IL.Elf.ElfFile elf)
             return null;
 
-        var binary = libContext.Binary;
-        var directUsage = libContext.GetAnyGlobalByAddress(relocationTarget);
-        if (directUsage != null && IsValidMetadataUsage(libContext, directUsage))
-            return directUsage;
+        if (!elf.TryResolveArmV7RelativeRelocationRecordPointer(recordPointer, out var targetSlotAddress))
+        {
+            if (traceMethod != null)
+                TraceFfnovaFieldResolution(traceMethod,
+                    $"RELOCATION_RECORD pointer=0x{recordPointer:X}; rejected=not-an-aligned-R_ARM_RELATIVE_record_word");
+            return null;
+        }
 
-        if (!binary.TryMapVirtualAddressToRaw(relocationTarget, out var rawAddress)
+        if (traceMethod != null)
+            TraceFfnovaFieldResolution(traceMethod,
+                $"RELOCATION_RECORD pointer=0x{recordPointer:X}; targetSlot=0x{targetSlotAddress:X}");
+
+        var targetUsage = libContext.GetAnyGlobalByAddress(targetSlotAddress);
+        if (targetUsage != null && IsValidMetadataUsage(libContext, targetUsage))
+        {
+            if (traceMethod != null)
+                TraceFfnovaFieldResolution(traceMethod,
+                    $"METADATA_GLOBAL targetSlot=0x{targetSlotAddress:X}; "
+                    + $"kind={targetUsage.Type}; offset=0x{targetUsage.Offset:X}; rawValue=0x{targetUsage.RawValue:X}; path=record-target");
+            return targetUsage;
+        }
+
+        // Some IL2CPP metadata globals contain a pointer to a usage slot rather than
+        // the usage itself. Follow one additional pointer only if it independently
+        // resolves to a valid usage in the loaded metadata registry.
+        var binary = libContext.Binary;
+        if (!binary.TryMapVirtualAddressToRaw(targetSlotAddress, out var rawAddress)
             || rawAddress < 0
             || rawAddress > binary.RawLength - binary.PointerSizeBytes)
+        {
+            if (traceMethod != null)
+                TraceFfnovaFieldResolution(traceMethod,
+                    $"RELOCATION_RECORD targetSlot=0x{targetSlotAddress:X}; rejected=target-not-file-backed");
+            return null;
+        }
+
+        var indirectTarget = binary.ReadPointerAtVirtualAddress(targetSlotAddress);
+        if (indirectTarget == 0 || indirectTarget == targetSlotAddress)
             return null;
 
-        var relocatedPointer = binary.ReadPointerAtVirtualAddress(relocationTarget);
-        var indirectUsage = libContext.GetAnyGlobalByAddress(relocatedPointer);
-        return indirectUsage != null && IsValidMetadataUsage(libContext, indirectUsage)
-            ? indirectUsage
-            : null;
+        var indirectUsage = libContext.GetAnyGlobalByAddress(indirectTarget);
+        if (indirectUsage != null && IsValidMetadataUsage(libContext, indirectUsage))
+        {
+            if (traceMethod != null)
+                TraceFfnovaFieldResolution(traceMethod,
+                    $"METADATA_GLOBAL targetSlot=0x{targetSlotAddress:X}; indirect=0x{indirectTarget:X}; "
+                    + $"kind={indirectUsage.Type}; offset=0x{indirectUsage.Offset:X}; rawValue=0x{indirectUsage.RawValue:X}; path=record-target-indirection");
+            return indirectUsage;
+        }
+
+        if (traceMethod != null)
+            TraceFfnovaFieldResolution(traceMethod,
+                $"RELOCATION_RECORD targetSlot=0x{targetSlotAddress:X}; indirect=0x{indirectTarget:X}; "
+                + "rejected=no-valid-metadata-usage");
+        return null;
     }
 
     private static bool IsValidMetadataUsage(LibMC2ILContext libContext, MetadataUsage usage)
@@ -756,7 +840,7 @@ public static class MetadataResolver
 
             // A direct metadata-usage address is already the value slot; only
             // record the pointer provenance when the GOT indirection is required.
-            if (ResolveMetadataGlobalAtAddress(libContext, gotAddress, followIndirection: false) is not null
+            if (ResolveMetadataGlobalAtAddress(libContext, gotAddress, followIndirection: false, traceMethod: method) is not null
                 || !binary.TryMapVirtualAddressToRaw(gotAddress, out var raw)
                 || raw < 0
                 || raw > binary.RawLength - binary.PointerSizeBytes)
@@ -768,18 +852,8 @@ public static class MetadataResolver
                 continue;
 
             var usage = libContext.GetAnyGlobalByAddress(usageSlotAddress);
-            if (usage == null
-                && TryResolveArmV7RelocationMetadataUsage(libContext, usageSlotAddress) is { } relocatedUsage)
-            {
-                usageSlotAddress = binary is LibMC2IL.Elf.ElfFile armElf
-                    && armElf.TryResolveArmV7RelativeRelocationTarget(usageSlotAddress, out var resolvedSlot)
-                        ? resolvedSlot
-                        : usageSlotAddress;
-                usage = relocatedUsage;
-                TraceFfnovaFieldResolution(method,
-                    $"RELATIVE_RELOCATION_METADATA_SLOT local={destination.Name}; slot=0x{usageSlotAddress:X}; usageType={usage.Type}; rawValue=0x{usage.RawValue:X}");
-            }
-
+            if (usage == null || !IsValidMetadataUsage(libContext, usage))
+                usage = ResolveMetadataUsageFromArmV7RelocationRecord(libContext, usageSlotAddress, method);
             if (usage == null || !IsValidMetadataUsage(libContext, usage))
                 continue;
 
@@ -1448,6 +1522,36 @@ public static class MetadataResolver
                     TraceFfnovaFieldResolution(method,
                         $"BASE local={local.Name}; type={local.Type?.FullName ?? "<unknown>"}; typeContext={local.Type?.GetType().Name ?? "<null>"}");
 
+                // ARMv7 IL2CPP frequently lowers an instance-field address to
+                // this + constant through one or more SSA moves/Add/Phi nodes.
+                // Resolve it generically only when every reaching path proves the
+                // same this-relative offset, the metadata field at that offset is
+                // unique, and the exact native access width equals that field's
+                // storage width. This avoids the old per-method whitelist while
+                // keeping arbitrary pointer arithmetic blocked.
+                if (method.AppContext.InstructionSet is ArmV7InstructionSet
+                    && method.AppContext.Binary is { is32Bit: true, PointerSizeBytes: 4 }
+                    && method.AppContext.MetadataVersion == 24.1f
+                    && TryResolveArmV7ThisRelativeFieldAtUse(
+                        method, instruction, local, memory,
+                        out var armV7Receiver, out var armV7Field, out var armV7FieldOffset))
+                {
+                    instruction.SetOperand(i,
+                        new FieldReference(armV7Field, armV7Receiver, armV7Field.Offset));
+                    if (instruction.OpCode == OpCode.Move
+                        && instruction.Destination is LocalVariable armV7FieldValue)
+                        LocalVariables.PropagateProducedType(armV7FieldValue, armV7Field.FieldType);
+
+                    changed = true;
+                    if (traceFfnova)
+                        TraceFfnovaFieldResolution(method,
+                            $"ARMV7_THIS_FIELD_RESOLVED use={instruction.Index}; receiver={armV7Receiver.Name}; "
+                            + $"field={armV7Field.DeclaringType.FullName}::{armV7Field.Name}; "
+                            + $"offset=0x{armV7FieldOffset:X}; accessSize={instruction.MemoryAccessSize}; "
+                            + $"type={armV7Field.FieldType.FullName}");
+                    continue;
+                }
+
                 // In Free Fire 1.62.2 LoadAndRun(Type) and
                 // LoadGameProcess::MoveNext, IL2CPP reads the first pointer-sized
                 // word of a managed receiver to obtain its actual Il2CppClass*.
@@ -1458,6 +1562,8 @@ public static class MetadataResolver
                     && method.FullName == "GCommon.GameEngine::LoadAndRun"
                     && method.Parameters.Count == 4
                     && method.Parameters[0].ParameterType.FullName == "System.Type";
+                var isFfnovaLoadGameProcessMoveNext = method.UnderlyingPointer == 0x01F64B20
+                    && method.FullName == "GCommon.GameEngine+<LoadGameProcess>c__Iterator3::MoveNext";
                 var pendingTypeAddressDefinitions = instructions
                     .Where(candidate => ReferenceEquals(candidate.Destination, local))
                     .ToArray();
@@ -1688,35 +1794,26 @@ public static class MetadataResolver
                             + $"classPointer={pendingTypeClassPointer.Name}; type={pendingTypeField.FieldType.FullName}");
                 }
 
-                // In IL2CPP metadata 24.1 ARMv7, the first pointer-sized word of
-                // every managed object is its Il2CppClass*. Resolve this only for the
-                // exact offset-zero, pointer-width read from a proven managed-reference
-                // base. The exact shape is sufficient across methods; restricting this
-                // to two startup callers left the same raw class-header read unresolved
-                // in lobby controllers, UI models and generic collection code.
                 if (method.AppContext.InstructionSet is ArmV7InstructionSet
-                    && method.AppContext.Binary.is32Bit
+                    && method.AppContext.Binary is { is32Bit: true, PointerSizeBytes: 4 }
                     && method.AppContext.MetadataVersion == 24.1f
-                    && IsArmV7ManagedObjectHeaderRead(instruction, method.AppContext.Binary.PointerSizeBytes)
                     && instruction.Destination is LocalVariable objectHeaderClassPointer
-                    && local.Type is { } staticReceiverType
-                    && IlGenerator.IsManagedReference(staticReceiverType)
-                    && method.DeclaringType is { } callerType)
+                    && TryCreateArmV7ManagedObjectHeaderClassType(
+                        method, instruction, local, 4, out var objectHeaderClassType))
                 {
                     if (objectHeaderClassPointer.Type is not RuntimeClassTypeAnalysisContext currentRuntimeClass
                         || !currentRuntimeClass.IsVirtualDispatchOnly
-                        || !ReferenceEquals(currentRuntimeClass.RepresentedType, staticReceiverType))
+                        || !ReferenceEquals(currentRuntimeClass.RepresentedType, objectHeaderClassType.RepresentedType))
                     {
-                        objectHeaderClassPointer.Type = new RuntimeClassTypeAnalysisContext(
-                            staticReceiverType, callerType.DeclaringAssembly, isVirtualDispatchOnly: true);
+                        objectHeaderClassPointer.Type = objectHeaderClassType;
                         // ResolveTypesAndFields runs virtual dispatch before field offsets.
                         // Mark this type change so its fixpoint performs another dispatch pass.
                         changed = true;
                         if (method.ShouldTraceFfnovaSemantic)
                             Console.WriteLine(
                                 $"[FFNOVA_OBJECT_HEADER_VTABLE_TYPE] method={method.FullName}; "
-                                + $"classPointer={objectHeaderClassPointer.Name}; staticReceiver={staticReceiverType.FullName}; "
-                                + $"native=0x{method.UnderlyingPointer:X8}");
+                                + $"classPointer={objectHeaderClassPointer.Name}; receiverType={objectHeaderClassType.RepresentedType.FullName}; "
+                                + $"native=0x{(instruction.NativeAddress ?? method.UnderlyingPointer):X8}");
                     }
                     continue;
                 }
@@ -2439,6 +2536,125 @@ public static class MetadataResolver
         }
         return match;
     }
+
+    internal static bool TryResolveArmV7ThisRelativeField(
+        TypeAnalysisContext declaringType,
+        long baseOffset,
+        long memoryAddend,
+        int accessSize,
+        int pointerSize,
+        out FieldAnalysisContext field,
+        out long fieldOffset)
+    {
+        field = null!;
+        fieldOffset = 0;
+
+        if (declaringType.IsValueType
+            || declaringType is GenericInstanceTypeAnalysisContext
+            || declaringType.GenericParameters.Count != 0
+            || accessSize <= 0
+            || pointerSize != 4)
+            return false;
+
+        long effectiveOffset;
+        try
+        {
+            effectiveOffset = checked(baseOffset + memoryAddend);
+        }
+        catch (OverflowException)
+        {
+            return false;
+        }
+
+        if (effectiveOffset is < 0 or > int.MaxValue
+            || FindUniqueInstanceFieldAtOffset(declaringType, (int)effectiveOffset) is not { } candidate)
+            return false;
+
+        long expectedSize;
+        try
+        {
+            expectedSize = GetArmV7ByRefFieldStorageSize(candidate.FieldType, pointerSize);
+        }
+        catch
+        {
+            return false;
+        }
+
+        if (expectedSize != accessSize)
+            return false;
+
+        field = candidate;
+        fieldOffset = effectiveOffset;
+        return true;
+    }
+
+    internal static bool TryResolveArmV7ThisRelativeFieldAtUse(
+        MethodAnalysisContext method,
+        Instruction useInstruction,
+        LocalVariable addressBase,
+        MemoryOperand memory,
+        out LocalVariable receiver,
+        out FieldAnalysisContext field,
+        out long fieldOffset)
+    {
+        receiver = null!;
+        field = null!;
+        fieldOffset = 0;
+
+        if (method.DeclaringType is not { IsValueType: false } declaringType
+            || method.ControlFlowGraph == null
+            || memory.Index != null
+            || memory.Scale != 0
+            || useInstruction.MemoryAccessSize is not { } accessSize)
+            return false;
+
+        var definitions = BuildFieldAddressDefinitionMap(method.ControlFlowGraph.Instructions);
+        LocalVariable? resolvedReceiver = null;
+        long baseOffset = 0;
+        var addressResolved = false;
+        var locations = BuildInstructionLocationMap(method.ControlFlowGraph);
+
+        if (locations.TryGetValue(useInstruction, out var location)
+            && TryResolveArmV7ThisAddressAtUse(
+                addressBase,
+                location.Block,
+                location.Index,
+                locations,
+                definitions,
+                declaringType,
+                new HashSet<(LocalVariable Local, Block Block, int BeforeIndex)>(),
+                0,
+                out var cfgReceiver,
+                out var cfgOffset))
+        {
+            resolvedReceiver = cfgReceiver;
+            baseOffset = cfgOffset;
+            addressResolved = true;
+        }
+
+        // For a unique SSA definition chain, use the CFG-independent proof as a
+        // second path. It rejects cycles/ambiguous PHIs and accepts only a single
+        // convergent this-relative address; it never picks one arbitrary branch.
+        if (!addressResolved
+            && TryResolveArmV7ThisAddressFromUniqueDefinitions(
+                addressBase, definitions, declaringType, out var uniqueReceiver, out var uniqueOffset))
+        {
+            resolvedReceiver = uniqueReceiver;
+            baseOffset = uniqueOffset;
+            addressResolved = true;
+        }
+
+        if (!addressResolved
+            || resolvedReceiver is not { IsThis: true }
+            || !TryResolveArmV7ThisRelativeField(
+                declaringType, baseOffset, memory.Addend, accessSize, 4,
+                out field, out fieldOffset))
+            return false;
+
+        receiver = resolvedReceiver;
+        return true;
+    }
+
 
     private static Dictionary<LocalVariable, (LocalVariable Base, long Offset)> FindFieldAddresses(List<Instruction> instructions)
     {
@@ -6635,6 +6851,55 @@ public static class MetadataResolver
             }
             && accessSize == pointerSize
             && IlGenerator.IsManagedReference(receiverType);
+    }
+
+    internal static bool TryCreateArmV7ManagedObjectHeaderClassType(
+        MethodAnalysisContext method,
+        Instruction instruction,
+        LocalVariable receiver,
+        int pointerSize,
+        out RuntimeClassTypeAnalysisContext classPointerType)
+    {
+        classPointerType = null!;
+        if (method.DeclaringType?.DeclaringAssembly is not { } assembly
+            || receiver.Type is not { } receiverType
+            || !IlGenerator.IsManagedReference(receiverType)
+            || instruction.Destination is not LocalVariable
+            || !IsArmV7ManagedObjectHeaderRead(instruction, pointerSize))
+            return false;
+
+        // For metadata 24.1 ARMv7, every managed Il2CppObject begins with
+        // Il2CppClass*. This proves the pointer's representation, not the
+        // object's exact runtime class. Use the current declaring type only
+        // when the CFG proves that this receiver is a move/Phi alias of this
+        // at offset zero; otherwise retain its declared static receiver type.
+        // Restrict all uses to virtual/interface dispatch so overrides remain dynamic.
+        var representedType = receiverType;
+        if (method.DeclaringType is { } declaringType
+            && method.ControlFlowGraph != null)
+        {
+            var locations = BuildInstructionLocationMap(method.ControlFlowGraph);
+            var definitions = BuildFieldAddressDefinitionMap(method.ControlFlowGraph.Instructions);
+            if (locations.TryGetValue(instruction, out var location)
+                && TryResolveArmV7ThisAddressAtUse(
+                    receiver,
+                    location.Block,
+                    location.Index,
+                    locations,
+                    definitions,
+                    declaringType,
+                    new HashSet<(LocalVariable Local, Block Block, int BeforeIndex)>(),
+                    0,
+                    out var thisReceiver,
+                    out var thisOffset)
+                && thisReceiver is { IsThis: true }
+                && thisOffset == 0)
+                representedType = declaringType;
+        }
+
+        classPointerType = new RuntimeClassTypeAnalysisContext(
+            representedType, assembly, isVirtualDispatchOnly: true);
+        return true;
     }
 
     internal static bool TryRewriteIdentityIsInstance(Instruction instruction)
