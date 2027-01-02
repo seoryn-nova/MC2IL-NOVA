@@ -360,6 +360,90 @@ public sealed class ElfFile : ElfStyleRelocationsBinary
             && record.Offset == targetSlotAddress
             && IsArmV7RelativeRelocationInfo(record.Info);
 
+    /// <summary>
+    /// Resolves a pointer to either word of a symbol-free R_ARM_RELATIVE record in
+    /// .rel.dyn into that record's destination slot (r_offset). This is deliberately
+    /// separate from lookup by r_offset: a static GOT cell may contain a pointer to
+    /// the record, while another caller may already know the destination slot.
+    /// </summary>
+    public bool TryResolveArmV7RelativeRelocationRecordPointer(
+        ulong recordWordAddress, out ulong targetSlotAddress)
+    {
+        targetSlotAddress = 0;
+        if (!is32Bit || _elfHeader?.Machine != (ushort)ElfMachine.EM_ARM
+            || _globalOffset < 0)
+            return false;
+
+        var section = _elfSectionHeaderEntries.FirstOrDefault(entry => entry.Name == ".rel.dyn");
+        if (section == null
+            || section.Size < (ulong)ElfRelEntry.StructSize32Bit
+            || section.Size % (ulong)ElfRelEntry.StructSize32Bit != 0)
+            return false;
+
+        var sectionStart = checked((ulong)_globalOffset + section.VirtualAddress);
+        if (!TryGetArmV7RelativeRelocationRecordIndex(
+                sectionStart, section.Size, recordWordAddress, out var recordIndex))
+            return false;
+
+        var entrySize = (ulong)ElfRelEntry.StructSize32Bit;
+        var rawRecordAddress = checked(section.RawAddress + recordIndex * entrySize);
+        if (rawRecordAddress > (ulong)_raw.Length
+            || entrySize > (ulong)_raw.Length - rawRecordAddress
+            || rawRecordAddress > long.MaxValue)
+            return false;
+
+        var record = ReadReadableArrayAtRawAddr<ElfRelEntry>((long)rawRecordAddress, 1).First();
+        if (!IsArmV7RelativeRelocationInfo(record.Info) || record.Offset == 0)
+            return false;
+
+        targetSlotAddress = record.Offset;
+        return true;
+    }
+
+    public static bool TryFindArmV7RelativeRelocationRecordTarget(
+        IReadOnlyList<ElfRelEntry> entries,
+        ulong sectionStartAddress,
+        ulong sectionSize,
+        ulong recordWordAddress,
+        out ulong targetSlotAddress)
+    {
+        targetSlotAddress = 0;
+        if (!TryGetArmV7RelativeRelocationRecordIndex(
+                sectionStartAddress, sectionSize, recordWordAddress, out var recordIndex)
+            || recordIndex >= (ulong)entries.Count)
+            return false;
+
+        var record = entries[(int)recordIndex];
+        if (!IsArmV7RelativeRelocationInfo(record.Info) || record.Offset == 0)
+            return false;
+
+        targetSlotAddress = record.Offset;
+        return true;
+    }
+
+    private static bool TryGetArmV7RelativeRelocationRecordIndex(
+        ulong sectionStartAddress, ulong sectionSize, ulong recordWordAddress, out ulong recordIndex)
+    {
+        recordIndex = 0;
+        var entrySize = (ulong)ElfRelEntry.StructSize32Bit;
+        if (sectionSize < entrySize
+            || sectionSize % entrySize != 0
+            || recordWordAddress < sectionStartAddress)
+            return false;
+
+        var relativeOffset = recordWordAddress - sectionStartAddress;
+        if (relativeOffset >= sectionSize)
+            return false;
+
+        var wordOffset = relativeOffset % entrySize;
+        if (wordOffset != 0 && wordOffset != sizeof(uint))
+            return false;
+
+        recordIndex = relativeOffset / entrySize;
+        return true;
+    }
+
+
     public string? GetArm64PltImport(ulong address)
     {
         if (_arm64PltImports.Count == 0 || (address & 3) != 0 || !TryMapVirtualAddressToRaw(address, out var raw)
