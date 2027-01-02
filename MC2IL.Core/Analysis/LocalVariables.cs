@@ -690,12 +690,9 @@ public static class LocalVariables
     // once held a pointer. In particular, only a known IntPtr/UIntPtr left operand
     // is allowed to seed the result.
     internal static bool PropagateArmV7NativePointerArithmetic(
-        Instruction instruction, MethodAnalysisContext method, IReadOnlyList<Instruction> instructions)
+        Instruction instruction, IReadOnlyList<Instruction> instructions, int pointerSize)
     {
-        if (method.AppContext.InstructionSet is not ArmV7InstructionSet
-            || !method.AppContext.Binary.is32Bit
-            || method.AppContext.MetadataVersion != 24.1f
-            || instruction.OperandWidth != 32
+        if (instruction.OperandWidth != pointerSize * 8
             || instruction.OpCode is not (OpCode.Add or OpCode.Subtract)
             || instruction.Operands is not [LocalVariable destination, var left, var right])
             return false;
@@ -740,11 +737,6 @@ public static class LocalVariables
             return false;
 
         destination.Type = pointerType;
-        if (method.ShouldTraceFfnovaSemantic)
-            Console.Error.WriteLine(
-                $"[FFNOVA_NATIVE_POINTER_ARITHMETIC] method={method.FullName}; "
-                + $"destination={destination.Name}; type={pointerType.FullName}; "
-                + $"source={left} {instruction.OpCode} {right}");
         return true;
     }
 
@@ -759,9 +751,6 @@ public static class LocalVariables
             if (operand is FieldReference field
                 && ReferenceEquals(field.Local, local)
                 && NativePointerWrapperReceiverType(field) != null)
-                return true;
-            if (operand is AddressOf { Target: LocalVariable addressed }
-                && ReferenceEquals(addressed, local))
                 return true;
         }
 
@@ -947,8 +936,11 @@ public static class LocalVariables
                     var integerArithmeticChanged = false;
                     if (!arithmeticChanged)
                         integerArithmeticChanged = PropagateIntegerArithmetic(instruction, method);
-                    var nativePointerArithmeticChanged =
-                        PropagateArmV7NativePointerArithmetic(instruction, method, instructions);
+                    var nativePointerArithmeticChanged = method.AppContext.Binary.is32Bit
+                        && method.AppContext.InstructionSet is ArmV7InstructionSet
+                        && method.AppContext.MetadataVersion == 24.1f
+                        && PropagateArmV7NativePointerArithmetic(
+                            instruction, instructions, method.AppContext.Binary.PointerSizeBytes);
 
                     if (traceFfnovaRegisterReuse)
                     {
