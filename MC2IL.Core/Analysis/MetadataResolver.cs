@@ -2601,8 +2601,7 @@ public static class MetadataResolver
         field = null!;
         fieldOffset = 0;
 
-        if (method.DeclaringType is not { IsValueType: false } declaringType
-            || method.ControlFlowGraph == null
+        if (method.ControlFlowGraph == null
             || memory.Index != null
             || memory.Scale != 0
             || useInstruction.MemoryAccessSize is not { } accessSize)
@@ -2610,11 +2609,28 @@ public static class MetadataResolver
 
         var definitions = BuildFieldAddressDefinitionMap(method.ControlFlowGraph.Instructions);
         LocalVariable? resolvedReceiver = null;
+        TypeAnalysisContext? receiverType = null;
         long baseOffset = 0;
         var addressResolved = false;
         var locations = BuildInstructionLocationMap(method.ControlFlowGraph);
 
-        if (locations.TryGetValue(useInstruction, out var location)
+        // A memory operand may already be based on a typed managed object reference
+        // that is not the current method receiver (for example, this.mScroll).
+        // Accept it only when the local is proven to hold a managed reference value
+        // on every reaching path; its exact field offset and access width are checked
+        // below against the receiver's own metadata hierarchy.
+        if (locations.TryGetValue(useInstruction, out var directLocation)
+            && TryResolveArmV7ManagedReferenceRootAtUse(
+                addressBase, directLocation.Block, directLocation.Index, out var directType)
+            && TryResolveArmV7ThisRelativeField(
+                directType, 0, memory.Addend, accessSize, 4, out field, out fieldOffset))
+        {
+            receiver = addressBase;
+            return true;
+        }
+
+        if (method.DeclaringType is { IsValueType: false } declaringType
+            && locations.TryGetValue(useInstruction, out var location)
             && TryResolveArmV7ThisAddressAtUse(
                 addressBase,
                 location.Block,
@@ -2628,31 +2644,76 @@ public static class MetadataResolver
                 out var cfgOffset))
         {
             resolvedReceiver = cfgReceiver;
+            receiverType = cfgReceiver.Type;
             baseOffset = cfgOffset;
             addressResolved = true;
         }
 
         // For a unique SSA definition chain, use the CFG-independent proof as a
-        // second path. It rejects cycles/ambiguous PHIs and accepts only a single
-        // convergent this-relative address; it never picks one arbitrary branch.
+        // second path. It rejects cycles/ambiguous PHIs and accepts only one
+        // convergent managed-reference address; it never picks an arbitrary branch.
         if (!addressResolved
+            && method.DeclaringType is { IsValueType: false } uniqueDeclaringType
             && TryResolveArmV7ThisAddressFromUniqueDefinitions(
-                addressBase, definitions, declaringType, out var uniqueReceiver, out var uniqueOffset))
+                addressBase, definitions, uniqueDeclaringType, out var uniqueReceiver, out var uniqueOffset))
         {
             resolvedReceiver = uniqueReceiver;
+            receiverType = uniqueReceiver.Type;
             baseOffset = uniqueOffset;
             addressResolved = true;
         }
 
         if (!addressResolved
-            || resolvedReceiver is not { IsThis: true }
+            || resolvedReceiver == null
+            || receiverType == null
             || !TryResolveArmV7ThisRelativeField(
-                declaringType, baseOffset, memory.Addend, accessSize, 4,
+                receiverType, baseOffset, memory.Addend, accessSize, 4,
                 out field, out fieldOffset))
             return false;
 
         receiver = resolvedReceiver;
         return true;
+    }
+
+    private static bool TryResolveArmV7ManagedReferenceRootAtUse(
+        LocalVariable candidate,
+        Block useBlock,
+        int beforeIndex,
+        out TypeAnalysisContext receiverType)
+    {
+        receiverType = null!;
+        if (candidate.Type is not { } type
+            || type.IsValueType
+            || !IlGenerator.IsManagedReference(type)
+            || !TryFindReachingDefinitions(candidate, useBlock, beforeIndex, out var reachingDefinitions)
+            || reachingDefinitions.Length == 0
+            || reachingDefinitions.Any(definition => !IsArmV7ManagedReferenceRootDefinition(definition)))
+            return false;
+
+        receiverType = type;
+        return true;
+    }
+
+    private static bool IsArmV7ManagedReferenceRootDefinition(Instruction definition)
+    {
+        if (definition is { OpCode: OpCode.Move, Operands: [_, MemoryOperand] or [_, FieldReference] })
+            return true;
+
+        if (definition is { OpCode: OpCode.Move, Operands: [_, LocalVariable source] })
+            return source.Type is { } sourceType
+                && !sourceType.IsValueType
+                && IlGenerator.IsManagedReference(sourceType);
+
+        if (definition.OpCode == OpCode.Phi)
+            return definition.Operands.Count > 1
+                && definition.Operands.Skip(1).All(operand =>
+                    operand is LocalVariable source
+                    && source.Type is { } sourceType
+                    && !sourceType.IsValueType
+                    && IlGenerator.IsManagedReference(sourceType));
+
+        return definition.OpCode is OpCode.Call or OpCode.Newobj or OpCode.NewArr or OpCode.IsInstance
+            && definition.Destination is LocalVariable;
     }
 
 
@@ -4519,6 +4580,13 @@ public static class MetadataResolver
             return true;
         }
 
+        if (TryResolveArmV7ManagedReferenceRootAtUse(
+                current, useBlock, beforeIndex, out _))
+        {
+            receiver = current;
+            return true;
+        }
+
         var state = (current, useBlock, beforeIndex);
         if (!visiting.Add(state))
         {
@@ -4655,11 +4723,36 @@ public static class MetadataResolver
                     return true;
                 }
 
+                if (current.Type is { } currentType
+                    && !currentType.IsValueType
+                    && IlGenerator.IsManagedReference(currentType)
+                    && definitions.TryGetValue(current, out var rootDefinitions)
+                    && rootDefinitions.Length > 0
+                    && rootDefinitions.All(IsArmV7ManagedReferenceRootDefinition))
+                {
+                    resolvedReceiver = current;
+                    return true;
+                }
+
                 if (!uniqueDefinitions.TryGetValue(current, out var definition))
                     return false;
                 if (definition is { OpCode: OpCode.Move, Operands: [_, LocalVariable source] })
+                {
+                    if (source.Type is { } sourceType
+                        && !sourceType.IsValueType
+                        && IlGenerator.IsManagedReference(sourceType)
+                        && definitions.TryGetValue(source, out var sourceDefinitions)
+                        && sourceDefinitions.Length > 0
+                        && sourceDefinitions.All(IsArmV7ManagedReferenceRootDefinition))
+                    {
+                        resolvedReceiver = source;
+                        resolvedOffset = 0;
+                        return true;
+                    }
+
                     return TryResolve(source, depth + 1, allowMovePhiLoop: true,
                         out resolvedReceiver, out resolvedOffset);
+                }
 
                 if (definition is { OpCode: OpCode.Phi, Operands.Count: > 1 })
                 {
@@ -4701,11 +4794,27 @@ public static class MetadataResolver
                             OperandWidth: 32,
                             Operands: [_, LocalVariable baseAddress, var immediateOperand]
                         }
-                    || !TryResolve(baseAddress, depth + 1, allowMovePhiLoop: false,
-                        out var baseReceiver, out var parentOffset)
-                    || baseReceiver == null
                     || !TryResolveArmV7ImmediateOperand(immediateOperand, definitions, out var addend))
                     return false;
+
+                LocalVariable? baseReceiver;
+                long parentOffset;
+                if (baseAddress.Type is { } baseType
+                    && !baseType.IsValueType
+                    && IlGenerator.IsManagedReference(baseType)
+                    && definitions.TryGetValue(baseAddress, out var baseDefinitions)
+                    && baseDefinitions.Length > 0
+                    && baseDefinitions.All(IsArmV7ManagedReferenceRootDefinition))
+                {
+                    baseReceiver = baseAddress;
+                    parentOffset = 0;
+                }
+                else if (!TryResolve(baseAddress, depth + 1, allowMovePhiLoop: false,
+                             out baseReceiver, out parentOffset)
+                         || baseReceiver == null)
+                {
+                    return false;
+                }
 
                 var totalOffset = checked(parentOffset + addend);
                 if (totalOffset is < 0 or > int.MaxValue)
@@ -4822,9 +4931,19 @@ public static class MetadataResolver
         offset = 0;
 
         if (definition is { OpCode: OpCode.Move, Operands: [_, LocalVariable source] })
+        {
+            if (TryResolveArmV7ManagedReferenceRootAtUse(
+                    source, definitionBlock, definitionIndex, out _))
+            {
+                receiver = source;
+                offset = 0;
+                return true;
+            }
+
             return TryResolveArmV7ThisAddressAtUse(
                 source, definitionBlock, definitionIndex, instructionLocations,
                 definitions, declaringType, visiting, depth + 1, out receiver, out offset);
+        }
 
         if (definition.OpCode == OpCode.Phi)
         {
@@ -4896,11 +5015,24 @@ public static class MetadataResolver
         if (definition is not
                 { OpCode: OpCode.Add, OperandWidth: 32,
                     Operands: [_, LocalVariable baseAddress, var immediateOperand] }
-            || !TryResolveArmV7ThisAddressAtUse(
-                baseAddress, definitionBlock, definitionIndex, instructionLocations,
-                definitions, declaringType, visiting, depth + 1, out var baseReceiver, out var parentOffset)
             || !TryResolveArmV7ImmediateOperand(immediateOperand, definitions, out var addend))
             return false;
+
+        LocalVariable baseReceiver;
+        long parentOffset;
+        if (TryResolveArmV7ManagedReferenceRootAtUse(
+                baseAddress, definitionBlock, definitionIndex, out _))
+        {
+            baseReceiver = baseAddress;
+            parentOffset = 0;
+        }
+        else if (!TryResolveArmV7ThisAddressAtUse(
+                     baseAddress, definitionBlock, definitionIndex, instructionLocations,
+                     definitions, declaringType, visiting, depth + 1,
+                     out baseReceiver, out parentOffset))
+        {
+            return false;
+        }
 
         if (baseReceiver == null)
             return true;
