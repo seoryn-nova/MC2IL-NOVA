@@ -511,7 +511,40 @@ public static class MetadataResolver
             return null;
 
         var indirect = libContext.GetAnyGlobalByAddress(indirectAddress);
-        return indirect != null && IsValidMetadataUsage(libContext, indirect) ? indirect : null;
+        if (indirect != null && IsValidMetadataUsage(libContext, indirect))
+            return indirect;
+
+        return ResolveMetadataUsageFromArmV7RelocationRecord(libContext, indirectAddress);
+    }
+
+    private static MetadataUsage? ResolveMetadataUsageFromArmV7RelocationRecord(
+        LibMC2ILContext libContext, ulong recordPointer)
+    {
+        if (libContext.Binary is not LibMC2IL.Elf.ElfFile elf
+            || !elf.TryResolveArmV7RelativeRelocationRecordPointer(recordPointer, out var targetSlotAddress))
+            return null;
+
+        var targetUsage = libContext.GetAnyGlobalByAddress(targetSlotAddress);
+        if (targetUsage != null && IsValidMetadataUsage(libContext, targetUsage))
+            return targetUsage;
+
+        // Some IL2CPP metadata globals contain a pointer to a usage slot rather than
+        // the usage itself. Follow one additional pointer only if it independently
+        // resolves to a valid metadata usage in the loaded metadata registry.
+        var binary = libContext.Binary;
+        if (!binary.TryMapVirtualAddressToRaw(targetSlotAddress, out var rawAddress)
+            || rawAddress < 0
+            || rawAddress > binary.RawLength - binary.PointerSizeBytes)
+            return null;
+
+        var indirectTarget = binary.ReadPointerAtVirtualAddress(targetSlotAddress);
+        if (indirectTarget == 0 || indirectTarget == targetSlotAddress)
+            return null;
+
+        var indirectUsage = libContext.GetAnyGlobalByAddress(indirectTarget);
+        return indirectUsage != null && IsValidMetadataUsage(libContext, indirectUsage)
+            ? indirectUsage
+            : null;
     }
 
     private static bool IsValidMetadataUsage(LibMC2ILContext libContext, MetadataUsage usage)
@@ -736,6 +769,8 @@ public static class MetadataResolver
                 continue;
 
             var usage = libContext.GetAnyGlobalByAddress(usageSlotAddress);
+            if (usage == null || !IsValidMetadataUsage(libContext, usage))
+                usage = ResolveMetadataUsageFromArmV7RelocationRecord(libContext, usageSlotAddress);
             if (usage == null || !IsValidMetadataUsage(libContext, usage))
                 continue;
 
