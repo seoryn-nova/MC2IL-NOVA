@@ -2609,9 +2609,13 @@ public static class MetadataResolver
             return false;
 
         var definitions = BuildFieldAddressDefinitionMap(method.ControlFlowGraph.Instructions);
+        LocalVariable? resolvedReceiver = null;
+        long baseOffset = 0;
+        var addressResolved = false;
         var locations = BuildInstructionLocationMap(method.ControlFlowGraph);
-        if (!locations.TryGetValue(useInstruction, out var location)
-            || !TryResolveArmV7ThisAddressAtUse(
+
+        if (locations.TryGetValue(useInstruction, out var location))
+            addressResolved = TryResolveArmV7ThisAddressAtUse(
                 addressBase,
                 location.Block,
                 location.Index,
@@ -2620,8 +2624,17 @@ public static class MetadataResolver
                 declaringType,
                 new HashSet<(LocalVariable Local, Block Block, int BeforeIndex)>(),
                 0,
-                out var resolvedReceiver,
-                out var baseOffset)
+                out resolvedReceiver!,
+                out baseOffset);
+
+        // For a unique SSA definition chain, use the CFG-independent proof as a
+        // second path. It rejects cycles/ambiguous PHIs and accepts only a single
+        // convergent this-relative address; it never picks one arbitrary branch.
+        if (!addressResolved)
+            addressResolved = TryResolveArmV7ThisAddressFromUniqueDefinitions(
+                addressBase, definitions, declaringType, out resolvedReceiver!, out baseOffset);
+
+        if (!addressResolved
             || resolvedReceiver is not { IsThis: true }
             || !TryResolveArmV7ThisRelativeField(
                 declaringType, baseOffset, memory.Addend, accessSize, 4,
