@@ -158,15 +158,16 @@ public class ArmV7IsInstanceHelperRecoveryTests
     private static (ISILControlFlowGraph Graph, Block CandidateBlock,
         Instruction ClassLoad, Instruction Comparison, LocalVariable Receiver,
         TypeAnalysisContext TargetType) BuildSealedClassComparison(
-            bool includeNonNullGuard, TypeAnalysisContext? targetOverride = null)
+            bool includeNonNullGuard, bool useUnsealedTarget = false)
     {
         MC2ILApi.ResetInternalState();
         var app = TestGameLoader.LoadSimple2022Game();
         var receiverType = app.SystemTypes.SystemObjectType;
-        var targetType = targetOverride ?? app.Assemblies
-            .SelectMany(assembly => assembly.Types)
-            .First(type => type.IsSealed && !type.IsInterface && !type.IsValueType
-                && !type.IsDelegate && type.GenericParameters.Count == 0);
+        var targetType = useUnsealedTarget
+            ? app.SystemTypes.SystemObjectType
+            : app.Assemblies.SelectMany(assembly => assembly.Types)
+                .First(type => type.IsSealed && !type.IsInterface && !type.IsValueType
+                    && !type.IsDelegate && type.GenericParameters.Count == 0);
         var receiver = new LocalVariable("receiver", new Register(null, "r0"), receiverType);
         var classPointer = new LocalVariable("classPointer", new Register(null, "r2"),
             new RuntimeClassTypeAnalysisContext(receiverType, receiverType.DeclaringAssembly));
@@ -223,11 +224,8 @@ public class ArmV7IsInstanceHelperRecoveryTests
     [Test]
     public void DoesNotRewriteUnsealedExactRuntimeClassComparison()
     {
-        MC2ILApi.ResetInternalState();
-        var app = TestGameLoader.LoadSimple2022Game();
-        var objectType = app.SystemTypes.SystemObjectType;
         var (graph, block, classLoad, comparison, _, _) =
-            BuildSealedClassComparison(includeNonNullGuard: true, targetOverride: objectType);
+            BuildSealedClassComparison(includeNonNullGuard: true, useUnsealedTarget: true);
 
         Assert.That(ClassHierarchyTestRecovery.TryRewriteArmV7SealedRuntimeTypeComparison(
             graph, block), Is.False);
