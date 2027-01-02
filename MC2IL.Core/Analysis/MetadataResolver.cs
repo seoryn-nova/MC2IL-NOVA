@@ -1529,6 +1529,8 @@ public static class MetadataResolver
                 // unique, and the exact native access width equals that field's
                 // storage width. This avoids the old per-method whitelist while
                 // keeping arbitrary pointer arithmetic blocked.
+                var armV7InstructionLocations = iteratorInstructionLocations
+                    ??= BuildInstructionLocationMap(method.ControlFlowGraph!);
                 if (method.AppContext.InstructionSet is ArmV7InstructionSet
                     && method.AppContext.Binary is { is32Bit: true, PointerSizeBytes: 4 }
                     && method.AppContext.MetadataVersion == 24.1f
@@ -1536,7 +1538,7 @@ public static class MetadataResolver
                     && memory.Index == null
                     && memory.Scale == 0
                     && instruction.MemoryAccessSize is { } armV7AccessSize
-                    && instructionLocations.TryGetValue(instruction, out var armV7FieldUseLocation))
+                    && armV7InstructionLocations.TryGetValue(instruction, out var armV7FieldUseLocation))
                 {
                     var addressDefinitions = iteratorFieldAddressDefinitions
                         ??= BuildFieldAddressDefinitionMap(instructions);
@@ -1544,7 +1546,7 @@ public static class MetadataResolver
                         local,
                         armV7FieldUseLocation.Block,
                         armV7FieldUseLocation.Index,
-                        iteratorInstructionLocations ??= BuildInstructionLocationMap(method.ControlFlowGraph!),
+                        armV7InstructionLocations,
                         addressDefinitions,
                         armV7FieldOwner,
                         new HashSet<(LocalVariable Local, Block Block, int BeforeIndex)>(),
