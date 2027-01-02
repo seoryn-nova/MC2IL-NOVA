@@ -36,6 +36,14 @@ internal static class ClassHierarchyTestRecovery
                 if (graph.Blocks.Contains(block) && block.BlockType == BlockType.TwoWay)
                     RecoverArmV7ExtendedClassHierarchyTest(method, graph, block);
 
+            // Exact sealed-type checks that read object->klass directly can be emitted as
+            // managed isinst operations when the original CFG proves a non-null receiver.
+            // This generalizes the startup-specific rewrite without changing non-sealed
+            // exact-type comparisons or removing the original null-check behavior.
+            foreach (var block in graph.Blocks.ToArray())
+                if (graph.Blocks.Contains(block))
+                    TryRewriteArmV7SealedRuntimeTypeComparison(graph, block);
+
             // COWGameEntry.Awake and GameStartup startup paths use direct Il2CppClass*
             // equality checks before throwing for failed sealed runtime casts.
             RecoverArmV7KnownDirectRuntimeTypeCasts(method, graph);
@@ -1851,6 +1859,139 @@ internal static class ClassHierarchyTestRecovery
             $"[FFNOVA_CREATEUI_GENERIC_CAST_FAILURE_REWRITE] method=0x{nativeMethodPointer:X8}; " +
             $"type={targetType.FullName}; receiver={receiver}; failure=B{failureBlock.ID}; " +
             $"success=B{successBlock.ID}; nativeBodyFingerprint=true; {detail}");
+    }
+
+    /// <summary>
+    /// Replaces an exact Il2CppClass* equality check against a sealed reference type
+    /// with a managed isinst result. This is valid because a sealed target cannot have
+    /// a managed subtype: runtime-class equality and assignability are equivalent.
+    /// The object-header load is accepted only at offset zero and only when a dominating
+    /// CFG path proves the receiver non-null. Any other use of the raw class pointer
+    /// keeps the native sequence intact.
+    /// </summary>
+    internal static bool TryRewriteArmV7SealedRuntimeTypeComparison(
+        ISILControlFlowGraph graph, Block block)
+    {
+        var meaningful = block.Instructions
+            .Where(instruction => instruction.OpCode != OpCode.Nop)
+            .ToArray();
+        if (block.BlockType != BlockType.TwoWay
+            || block.Successors.Count != 2
+            || meaningful.Length < 3
+            || meaningful[^1] is not
+                { OpCode: OpCode.ConditionalJump, Operands: [Block successTarget, LocalVariable branchCondition] })
+            return false;
+
+        var classLoads = meaningful.Take(meaningful.Length - 1)
+            .Where(instruction => instruction is
+                {
+                    OpCode: OpCode.Move,
+                    MemoryAccessSize: 4,
+                    Operands: [LocalVariable,
+                        MemoryOperand
+                        {
+                            Base: LocalVariable,
+                            Index: null,
+                            Scale: 0,
+                            Addend: 0
+                        }]
+                })
+            .ToArray();
+        if (classLoads is not [var classLoad]
+            || classLoad.Operands[0] is not LocalVariable classPointer
+            || classLoad.Operands[1] is not MemoryOperand { Base: LocalVariable receiver }
+            || classPointer.Type is not RuntimeClassTypeAnalysisContext runtimeClass
+            || !IlGenerator.IsManagedReference(receiver.Type)
+            || !MetadataResolver.IsSameType(runtimeClass.RepresentedType, receiver.Type))
+            return false;
+
+        var classLoadIndex = Array.IndexOf(meaningful, classLoad);
+        var comparisonCandidates = meaningful.Skip(classLoadIndex + 1)
+            .Take(meaningful.Length - classLoadIndex - 2)
+            .Where(instruction => instruction is
+                {
+                    OpCode: OpCode.CheckEqual or OpCode.CheckNotEqual,
+                    OperandWidth: 32,
+                    Operands: [LocalVariable, ..]
+                })
+            .Where(instruction => instruction.Operands.Count == 3
+                && (ReferenceEquals(instruction.Operands[1], classPointer)
+                    && instruction.Operands[2] is TypeAnalysisContext
+                    || ReferenceEquals(instruction.Operands[2], classPointer)
+                    && instruction.Operands[1] is TypeAnalysisContext))
+            .ToArray();
+        if (comparisonCandidates is not [var comparison])
+            return false;
+
+        var comparisonIndex = Array.IndexOf(meaningful, comparison);
+        if (comparisonIndex != classLoadIndex + 1
+            || comparison.Operands[0] is not LocalVariable condition)
+            return false;
+
+        var targetType = comparison.Operands[1] is TypeAnalysisContext rightType
+            ? rightType
+            : (TypeAnalysisContext)comparison.Operands[2];
+
+        // The native comparison tests exact runtime-class identity. IsInstance is
+        // equivalent only for a sealed reference type (and not for interfaces,
+        // value types, delegates, or open generic definitions).
+        if (targetType is not
+            {
+                Definition: not null,
+                IsSealed: true,
+                IsInterface: false,
+                IsValueType: false,
+                GenericParameters.Count: 0
+            }
+            || targetType.IsDelegate
+            || !HasCheckedReceiver(block, receiver))
+            return false;
+
+        var notChain = meaningful.Skip(comparisonIndex + 1)
+            .Take(meaningful.Length - comparisonIndex - 2)
+            .ToArray();
+        var expectedCondition = condition;
+        foreach (var notInstruction in notChain)
+        {
+            if (notInstruction is not
+                {
+                    OpCode: OpCode.Not,
+                    Operands: [LocalVariable notResult, LocalVariable notInput]
+                }
+                || !ReferenceEquals(notInput, expectedCondition))
+                return false;
+            expectedCondition = notResult;
+        }
+
+        if (!ReferenceEquals(branchCondition, expectedCondition)
+            || !block.Successors.Contains(successTarget))
+            return false;
+
+        // Do not delete a class-pointer read that participates in another native
+        // operation. Such a use needs its own independently proven translation.
+        var hasOtherClassPointerUse = graph.Instructions.Any(instruction =>
+            !ReferenceEquals(instruction, classLoad)
+            && !ReferenceEquals(instruction, comparison)
+            && DeadCodeEliminator.UsedLocals(instruction)
+                .Any(local => ReferenceEquals(local, classPointer)));
+        if (hasOtherClassPointerUse)
+            return false;
+
+        var matchedType = new LocalVariable("matchedSealedType", classPointer.Register, targetType);
+        classLoad.OpCode = OpCode.IsInstance;
+        classLoad.OperandWidth = null;
+        classLoad.MemoryAccessSize = null;
+        classLoad.SetOperands(matchedType, receiver, targetType);
+
+        // isinst returns non-null on a match. Invert the class-pointer comparison
+        // so its Boolean result remains identical, then preserve any native Not chain.
+        comparison.OpCode = comparison.OpCode == OpCode.CheckEqual
+            ? OpCode.CheckNotEqual
+            : OpCode.CheckEqual;
+        comparison.OperandWidth = null;
+        comparison.SetOperands(condition, matchedType, new Immediate(0));
+
+        return true;
     }
 
     private static void RecoverArmV7KnownDirectRuntimeTypeCasts(
