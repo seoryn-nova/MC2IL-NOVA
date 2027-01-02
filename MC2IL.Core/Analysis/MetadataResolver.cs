@@ -1529,55 +1529,27 @@ public static class MetadataResolver
                 // unique, and the exact native access width equals that field's
                 // storage width. This avoids the old per-method whitelist while
                 // keeping arbitrary pointer arithmetic blocked.
-                var armV7InstructionLocations = iteratorInstructionLocations
-                    ??= BuildInstructionLocationMap(method.ControlFlowGraph!);
                 if (method.AppContext.InstructionSet is ArmV7InstructionSet
                     && method.AppContext.Binary is { is32Bit: true, PointerSizeBytes: 4 }
                     && method.AppContext.MetadataVersion == 24.1f
-                    && method.DeclaringType is { IsValueType: false } armV7FieldOwner
-                    && memory.Index == null
-                    && memory.Scale == 0
-                    && instruction.MemoryAccessSize is { } armV7AccessSize
-                    && armV7InstructionLocations.TryGetValue(instruction, out var armV7FieldUseLocation))
+                    && TryResolveArmV7ThisRelativeFieldAtUse(
+                        method, instruction, local, memory,
+                        out var armV7Receiver, out var armV7Field, out var armV7FieldOffset))
                 {
-                    var addressDefinitions = iteratorFieldAddressDefinitions
-                        ??= BuildFieldAddressDefinitionMap(instructions);
-                    var addressResolved = TryResolveArmV7ThisAddressAtUse(
-                        local,
-                        armV7FieldUseLocation.Block,
-                        armV7FieldUseLocation.Index,
-                        armV7InstructionLocations,
-                        addressDefinitions,
-                        armV7FieldOwner,
-                        new HashSet<(LocalVariable Local, Block Block, int BeforeIndex)>(),
-                        0,
-                        out var armV7Receiver,
-                        out var armV7BaseOffset);
-                    if (addressResolved
-                        && armV7Receiver is { IsThis: true }
-                        && TryResolveArmV7ThisRelativeField(
-                            armV7FieldOwner,
-                            armV7BaseOffset,
-                            memory.Addend,
-                            armV7AccessSize,
-                            4,
-                            out var armV7Field,
-                            out var armV7FieldOffset))
-                    {
-                        instruction.SetOperand(
-                            i, new FieldReference(armV7Field, armV7Receiver, armV7Field.Offset));
-                        if (instruction.OpCode == OpCode.Move
-                            && instruction.Destination is LocalVariable armV7FieldValue)
-                            LocalVariables.PropagateProducedType(armV7FieldValue, armV7Field.FieldType);
+                    instruction.SetOperand(i,
+                        new FieldReference(armV7Field, armV7Receiver, armV7Field.Offset));
+                    if (instruction.OpCode == OpCode.Move
+                        && instruction.Destination is LocalVariable armV7FieldValue)
+                        LocalVariables.PropagateProducedType(armV7FieldValue, armV7Field.FieldType);
 
-                        changed = true;
-                        if (traceFfnova)
-                            TraceFfnovaFieldResolution(method,
-                                $"ARMV7_THIS_FIELD_RESOLVED use={instruction.Index}; receiver={armV7Receiver.Name}; "
-                                + $"field={armV7Field.DeclaringType.FullName}::{armV7Field.Name}; "
-                                + $"offset=0x{armV7FieldOffset:X}; accessSize={armV7AccessSize}; type={armV7Field.FieldType.FullName}");
-                        continue;
-                    }
+                    changed = true;
+                    if (traceFfnova)
+                        TraceFfnovaFieldResolution(method,
+                            $"ARMV7_THIS_FIELD_RESOLVED use={instruction.Index}; receiver={armV7Receiver.Name}; "
+                            + $"field={armV7Field.DeclaringType.FullName}::{armV7Field.Name}; "
+                            + $"offset=0x{armV7FieldOffset:X}; accessSize={instruction.MemoryAccessSize}; "
+                            + $"type={armV7Field.FieldType.FullName}");
+                    continue;
                 }
 
                 // In Free Fire 1.62.2 LoadAndRun(Type) and
@@ -2617,6 +2589,50 @@ public static class MetadataResolver
 
         field = candidate;
         fieldOffset = effectiveOffset;
+        return true;
+    }
+
+    internal static bool TryResolveArmV7ThisRelativeFieldAtUse(
+        MethodAnalysisContext method,
+        Instruction useInstruction,
+        LocalVariable addressBase,
+        MemoryOperand memory,
+        out LocalVariable receiver,
+        out FieldAnalysisContext field,
+        out long fieldOffset)
+    {
+        receiver = null!;
+        field = null!;
+        fieldOffset = 0;
+
+        if (method.DeclaringType is not { IsValueType: false } declaringType
+            || method.ControlFlowGraph == null
+            || memory.Index != null
+            || memory.Scale != 0
+            || useInstruction.MemoryAccessSize is not { } accessSize)
+            return false;
+
+        var definitions = BuildFieldAddressDefinitionMap(method.ControlFlowGraph.Instructions);
+        var locations = BuildInstructionLocationMap(method.ControlFlowGraph);
+        if (!locations.TryGetValue(useInstruction, out var location)
+            || !TryResolveArmV7ThisAddressAtUse(
+                addressBase,
+                location.Block,
+                location.Index,
+                locations,
+                definitions,
+                declaringType,
+                new HashSet<(LocalVariable Local, Block Block, int BeforeIndex)>(),
+                0,
+                out var resolvedReceiver,
+                out var baseOffset)
+            || resolvedReceiver is not { IsThis: true }
+            || !TryResolveArmV7ThisRelativeField(
+                declaringType, baseOffset, memory.Addend, accessSize, 4,
+                out field, out fieldOffset))
+            return false;
+
+        receiver = resolvedReceiver;
         return true;
     }
 
