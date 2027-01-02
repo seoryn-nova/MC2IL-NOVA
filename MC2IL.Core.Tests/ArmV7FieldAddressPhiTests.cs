@@ -631,7 +631,7 @@ public class ArmV7FieldAddressPhiTests
             OperandWidth = 32
         };
 
-        var graph = new ISILControlFlowGraph(new List<Instruction>());
+        var graph = new ISILControlFlowGraph(new List<Instruction> { add, load });
         var block = new Block { ID = graph.Blocks.Count };
         graph.Blocks.Add(block);
         graph.EntryBlock.Successors.Add(block);
@@ -687,7 +687,7 @@ public class ArmV7FieldAddressPhiTests
             OperandWidth = 32
         };
 
-        var graph = new ISILControlFlowGraph(new List<Instruction>());
+        var graph = new ISILControlFlowGraph(new List<Instruction> { firstAdd, secondAdd, phi, load });
         var firstBlock = new Block { ID = graph.Blocks.Count };
         var secondBlock = new Block { ID = graph.Blocks.Count + 1 };
         var merge = new Block { ID = graph.Blocks.Count + 2 };
