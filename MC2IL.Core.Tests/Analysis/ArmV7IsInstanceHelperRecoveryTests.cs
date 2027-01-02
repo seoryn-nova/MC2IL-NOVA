@@ -252,9 +252,14 @@ public class ArmV7IsInstanceHelperRecoveryTests
         var missLabel = new Instruction(0, OpCode.Nop);
         var joinLabel = new Instruction(0, OpCode.Nop);
         var otherJoinLabel = new Instruction(0, OpCode.Nop);
+        var firstCondition = new LocalVariable("firstCondition", new Register(null, "r1"));
+        var secondCondition = new LocalVariable("secondCondition", new Register(null, "r2"));
         var local = new LocalVariable("sideEffect", new Register(null, "r0"));
         var instructions = new System.Collections.Generic.List<Instruction>
         {
+            new(0, OpCode.ConditionalJump, depthFailureLabel, firstCondition),
+            new(0, OpCode.ConditionalJump, missLabel, secondCondition),
+            new(0, OpCode.Return),
             depthFailureLabel
         };
         if (addSideEffect)
