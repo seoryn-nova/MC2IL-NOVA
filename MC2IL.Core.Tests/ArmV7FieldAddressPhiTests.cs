@@ -625,7 +625,7 @@ public class ArmV7FieldAddressPhiTests
         var add = new Instruction(0, OpCode.Add, address, receiver, new Immediate(80))
             { OperandWidth = 32 };
         var load = new Instruction(1, OpCode.Move, loaded,
-            new MemoryOperand(address, null, 0, 4))
+            new MemoryOperand(address, null, 4, 0))
         {
             MemoryAccessSize = 4,
             OperandWidth = 32
