@@ -19,6 +19,101 @@ public class IntegerArithmeticTypeRefinementTests
         new(0, OpCode.Subtract, destination, left, right) { OperandWidth = 32 };
 
     [Test]
+    public void IntPtrMValueFieldProvesItsReceiverType()
+    {
+        var field = Types.SystemIntPtrType.Fields.Single(candidate => candidate.Name == "m_value");
+        var receiver = new LocalVariable("receiver", new Register(null, "r0"), Types.SystemInt32Type);
+        var fieldReference = new FieldReference(field, receiver, 0);
+
+        Assert.That(LocalVariables.NativePointerWrapperReceiverType(fieldReference),
+            Is.SameAs(Types.SystemIntPtrType));
+    }
+
+    [Test]
+    public void IntPtrMValueFieldProofRejectsWrongOffset()
+    {
+        var field = Types.SystemIntPtrType.Fields.Single(candidate => candidate.Name == "m_value");
+        var receiver = new LocalVariable("receiver", new Register(null, "r0"), Types.SystemInt32Type);
+        var fieldReference = new FieldReference(field, receiver, 4);
+
+        Assert.That(LocalVariables.NativePointerWrapperReceiverType(fieldReference), Is.Null);
+    }
+
+    [Test]
+    public void IntPtrArithmeticRefinesDestinationOnlyWhenUsedAsMemoryAddress()
+    {
+        var destination = new LocalVariable("pointerResult", new Register(null, "r0"), Types.SystemInt32Type);
+        var pointer = new LocalVariable("pointer", new Register(null, "r4"), Types.SystemIntPtrType);
+        var objectAddress = new LocalVariable("objectAddress", new Register(null, "r5"), Types.SystemObjectType);
+        var arithmetic = new Instruction(0, OpCode.Subtract, destination, pointer, objectAddress)
+        {
+            OperandWidth = 32
+        };
+        var dereferenceResult = new LocalVariable("loaded", new Register(null, "r1"), Types.SystemUInt32Type);
+        var dereference = new Instruction(1, OpCode.Move, dereferenceResult,
+            new MemoryOperand(destination, null, 0, 0))
+        {
+            MemoryAccessSize = 4,
+            OperandWidth = 32
+        };
+
+        var changed = LocalVariables.PropagateArmV7NativePointerArithmetic(
+            arithmetic, new List<Instruction> { arithmetic, dereference }, pointerSize: 4);
+
+        Assert.That(changed, Is.True);
+        Assert.That(destination.Type, Is.SameAs(Types.SystemIntPtrType));
+    }
+
+    [Test]
+    public void IntPtrArithmeticDoesNotRetypeScalarOnlyResult()
+    {
+        var destination = new LocalVariable("scalarResult", new Register(null, "r0"), Types.SystemInt32Type);
+        var pointer = new LocalVariable("pointer", new Register(null, "r4"), Types.SystemIntPtrType);
+        var offset = new LocalVariable("offset", new Register(null, "r5"), Types.SystemInt32Type);
+        var arithmetic = new Instruction(0, OpCode.Add, destination, pointer, offset)
+        {
+            OperandWidth = 32
+        };
+        var comparison = new Instruction(1, OpCode.CheckEqual,
+            new LocalVariable("condition", new Register(null, "r1"), Types.SystemBooleanType),
+            destination, new Immediate(0))
+        {
+            OperandWidth = 32
+        };
+
+        var changed = LocalVariables.PropagateArmV7NativePointerArithmetic(
+            arithmetic, new List<Instruction> { arithmetic, comparison }, pointerSize: 4);
+
+        Assert.That(changed, Is.False);
+        Assert.That(destination.Type, Is.SameAs(Types.SystemInt32Type));
+    }
+
+    [Test]
+    public void IntPtrArithmeticDoesNotInferFromUnprovenIntegerBase()
+    {
+        var destination = new LocalVariable("pointerResult", new Register(null, "r0"), Types.SystemInt32Type);
+        var integer = new LocalVariable("integer", new Register(null, "r4"), Types.SystemInt32Type);
+        var offset = new LocalVariable("offset", new Register(null, "r5"), Types.SystemInt32Type);
+        var arithmetic = new Instruction(0, OpCode.Add, destination, integer, offset)
+        {
+            OperandWidth = 32
+        };
+        var dereferenceResult = new LocalVariable("loaded", new Register(null, "r1"), Types.SystemUInt32Type);
+        var dereference = new Instruction(1, OpCode.Move, dereferenceResult,
+            new MemoryOperand(destination, null, 0, 0))
+        {
+            MemoryAccessSize = 4,
+            OperandWidth = 32
+        };
+
+        var changed = LocalVariables.PropagateArmV7NativePointerArithmetic(
+            arithmetic, new List<Instruction> { arithmetic, dereference }, pointerSize: 4);
+
+        Assert.That(changed, Is.False);
+        Assert.That(destination.Type, Is.SameAs(Types.SystemInt32Type));
+    }
+
+    [Test]
     public void RefinesStaleObjectWhenBitwiseInputsProveInt32()
     {
         var destination = new LocalVariable("result", new Register(null, "r0"), Types.SystemObjectType);
