@@ -232,7 +232,7 @@ public sealed class ElfFile : ElfStyleRelocationsBinary
     /// separate from lookup by r_offset: a static GOT cell may contain a pointer to
     /// the record, while another caller may already know the destination slot.
     /// </summary>
-    internal bool TryResolveArmV7RelativeRelocationRecordPointer(
+    public bool TryResolveArmV7RelativeRelocationRecordPointer(
         ulong recordWordAddress, out ulong targetSlotAddress)
     {
         targetSlotAddress = 0;
