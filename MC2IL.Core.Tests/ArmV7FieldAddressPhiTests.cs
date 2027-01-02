@@ -714,4 +714,89 @@ public class ArmV7FieldAddressPhiTests
         Assert.That(resolved, Is.False);
     }
 
+    [Test]
+    public void ResolvesIl2CppClassHeaderForAThisAliasAtOffsetZero()
+    {
+        var types = _appContext.SystemTypes;
+        var owner = new InjectedTypeAnalysisContext(
+            _assembly, "COW", "UIPopupWindowController", types.SystemObjectType,
+            TypeAttributes.Public | TypeAttributes.Class);
+        var method = new InjectedMethodAnalysisContext(
+            owner, "AddTweenByConfig", types.SystemVoidType,
+            MethodAttributes.Public, ReadOnlySpan<TypeAnalysisContext>.Empty);
+        var receiver = new LocalVariable("this", new Register(0, "r0"), owner) { IsThis = true };
+        var alias = new LocalVariable("receiverAlias", new Register(4, "r4"), owner);
+        var klass = new LocalVariable("klass", new Register(1, "r1"));
+        var copy = new Instruction(0, OpCode.Move, alias, receiver);
+        var read = new Instruction(1, OpCode.Move, klass,
+            new MemoryOperand(alias, null, 0, 0))
+        {
+            MemoryAccessSize = 4,
+            OperandWidth = 32
+        };
+        var graph = new ISILControlFlowGraph(new List<Instruction>());
+        var block = new Block { ID = graph.Blocks.Count };
+        graph.Blocks.Add(block);
+        graph.EntryBlock.Successors.Add(block);
+        block.Predecessors.Add(graph.EntryBlock);
+        block.Successors.Add(graph.ExitBlock);
+        graph.ExitBlock.Predecessors.Add(block);
+        block.Instructions.Add(copy);
+        block.Instructions.Add(read);
+        method.ControlFlowGraph = graph;
+        method.Locals.AddRange([receiver, alias, klass]);
+
+        var resolved = MetadataResolver.TryResolveArmV7ThisObjectHeaderAtUse(
+            method, read, alias, 4, out var actualReceiver, out var representedType);
+
+        Assert.That(resolved, Is.True);
+        Assert.That(actualReceiver, Is.SameAs(receiver));
+        Assert.That(representedType, Is.SameAs(owner));
+    }
+
+    [Test]
+    public void RejectsObjectHeaderReadFromNonThisObjectOrNonzeroOffset()
+    {
+        var types = _appContext.SystemTypes;
+        var owner = new InjectedTypeAnalysisContext(
+            _assembly, "COW", "UIPopupWindowController", types.SystemObjectType,
+            TypeAttributes.Public | TypeAttributes.Class);
+        var method = new InjectedMethodAnalysisContext(
+            owner, "AddTweenByConfig", types.SystemVoidType,
+            MethodAttributes.Public, ReadOnlySpan<TypeAnalysisContext>.Empty);
+        var receiver = new LocalVariable("this", new Register(0, "r0"), owner) { IsThis = true };
+        var otherObject = new LocalVariable("otherObject", new Register(2, "r2"), owner);
+        var alias = new LocalVariable("receiverAlias", new Register(4, "r4"), owner);
+        var klass = new LocalVariable("klass", new Register(1, "r1"));
+        var copy = new Instruction(0, OpCode.Move, alias, otherObject);
+        var read = new Instruction(1, OpCode.Move, klass,
+            new MemoryOperand(alias, null, 0, 0))
+        {
+            MemoryAccessSize = 4,
+            OperandWidth = 32
+        };
+        var graph = new ISILControlFlowGraph(new List<Instruction>());
+        var block = new Block { ID = graph.Blocks.Count };
+        graph.Blocks.Add(block);
+        graph.EntryBlock.Successors.Add(block);
+        block.Predecessors.Add(graph.EntryBlock);
+        block.Successors.Add(graph.ExitBlock);
+        graph.ExitBlock.Predecessors.Add(block);
+        block.Instructions.Add(copy);
+        block.Instructions.Add(read);
+        method.ControlFlowGraph = graph;
+        method.Locals.AddRange([receiver, otherObject, alias, klass]);
+
+        Assert.That(
+            MetadataResolver.TryResolveArmV7ThisObjectHeaderAtUse(
+                method, read, alias, 4, out _, out _),
+            Is.False);
+
+        read.SetOperand(1, new MemoryOperand(alias, null, 0, 4));
+        Assert.That(
+            MetadataResolver.TryResolveArmV7ThisObjectHeaderAtUse(
+                method, read, alias, 4, out _, out _),
+            Is.False);
+    }
+
 }
