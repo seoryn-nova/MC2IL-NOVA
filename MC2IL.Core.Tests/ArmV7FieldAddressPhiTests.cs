@@ -670,6 +670,94 @@ public class ArmV7FieldAddressPhiTests
     }
 
     [Test]
+    public void ResolvesFieldsFromNonThisManagedReferenceReceivers()
+    {
+        var types = _appContext.SystemTypes;
+        var owner = new InjectedTypeAnalysisContext(
+            _assembly, "GCommon", "UIWrapContentExtend", types.SystemObjectType,
+            TypeAttributes.Public | TypeAttributes.Class);
+        var scrollField = owner.InjectFieldContext(
+            "mScroll", owner, FieldAttributes.Public);
+        scrollField.Offset = 12;
+        var customField = owner.InjectFieldContext(
+            "mCustomField", types.SystemStringType, FieldAttributes.Public);
+        customField.Offset = 84;
+
+        var method = new InjectedMethodAnalysisContext(
+            owner, "GetRealIndex", types.SystemVoidType,
+            MethodAttributes.Public, ReadOnlySpan<TypeAnalysisContext>.Empty);
+        var thisReceiver = new LocalVariable("this", new Register(0, "r0"), owner)
+            { IsThis = true };
+        var objectReceiver = new LocalVariable("scrollView", new Register(1, "r1"), owner);
+        var fieldAddress = new LocalVariable("fieldAddress", new Register(4, "r4"));
+        var loadedComputed = new LocalVariable("loadedComputed", new Register(2, "r2"), types.SystemStringType);
+        var loadedDirect = new LocalVariable("loadedDirect", new Register(3, "r3"), types.SystemStringType);
+
+        var loadReceiver = new Instruction(0, OpCode.Move, objectReceiver,
+            new MemoryOperand(thisReceiver, null, 12, 0))
+        {
+            MemoryAccessSize = 4,
+            OperandWidth = 32
+        };
+        var add = new Instruction(1, OpCode.Add, fieldAddress, objectReceiver, new Immediate(80))
+            { OperandWidth = 32 };
+        var computedLoad = new Instruction(2, OpCode.Move, loadedComputed,
+            new MemoryOperand(fieldAddress, null, 4, 0))
+        {
+            MemoryAccessSize = 4,
+            OperandWidth = 32
+        };
+        var directLoad = new Instruction(3, OpCode.Move, loadedDirect,
+            new MemoryOperand(objectReceiver, null, 84, 0))
+        {
+            MemoryAccessSize = 4,
+            OperandWidth = 32
+        };
+
+        var instructions = new List<Instruction> { loadReceiver, add, computedLoad, directLoad };
+        var graph = new ISILControlFlowGraph(instructions);
+        var block = new Block { ID = graph.Blocks.Count };
+        graph.Blocks.Add(block);
+        graph.EntryBlock.Successors.Add(block);
+        block.Predecessors.Add(graph.EntryBlock);
+        block.Successors.Add(graph.ExitBlock);
+        graph.ExitBlock.Predecessors.Add(block);
+        block.Instructions.AddRange(instructions);
+        method.ControlFlowGraph = graph;
+        method.Locals.AddRange([thisReceiver, objectReceiver, fieldAddress, loadedComputed, loadedDirect]);
+
+        var resolvedAddress = MetadataResolver.TryResolveArmV7ThisAddressFromUniqueDefinitions(
+            fieldAddress,
+            new Dictionary<LocalVariable, Instruction[]>
+            {
+                [objectReceiver] = [loadReceiver],
+                [fieldAddress] = [add]
+            },
+            owner,
+            out var addressReceiver,
+            out var baseOffset);
+        Assert.That(resolvedAddress, Is.True);
+        Assert.That(addressReceiver, Is.SameAs(objectReceiver));
+        Assert.That(baseOffset, Is.EqualTo(80));
+
+        var computedResolved = MetadataResolver.TryResolveArmV7ThisRelativeFieldAtUse(
+            method, computedLoad, fieldAddress, (MemoryOperand)computedLoad.Operands[1],
+            out var computedReceiver, out var computedField, out var computedOffset);
+        Assert.That(computedResolved, Is.True);
+        Assert.That(computedReceiver, Is.SameAs(objectReceiver));
+        Assert.That(computedField, Is.SameAs(customField));
+        Assert.That(computedOffset, Is.EqualTo(84));
+
+        var directResolved = MetadataResolver.TryResolveArmV7ThisRelativeFieldAtUse(
+            method, directLoad, objectReceiver, (MemoryOperand)directLoad.Operands[1],
+            out var directReceiver, out var directField, out var directOffset);
+        Assert.That(directResolved, Is.True);
+        Assert.That(directReceiver, Is.SameAs(objectReceiver));
+        Assert.That(directField, Is.SameAs(customField));
+        Assert.That(directOffset, Is.EqualTo(84));
+    }
+
+    [Test]
     public void KeepsAmbiguousPhiAddressesUnresolvedAtMemoryUse()
     {
         var types = _appContext.SystemTypes;
