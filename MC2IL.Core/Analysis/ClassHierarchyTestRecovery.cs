@@ -2596,7 +2596,7 @@ internal static class ClassHierarchyTestRecovery
         return string.Equals(name, "stack_-2C", StringComparison.Ordinal);
     }
 
-    private static bool TryFindEquivalentNullFailureJoin(
+    internal static bool TryFindEquivalentNullFailureJoin(
         Block depthFailure,
         Block miss,
         out Block? join,
@@ -2604,6 +2604,34 @@ internal static class ClassHierarchyTestRecovery
     {
         join = null;
         nullResultLocals = [];
+
+        // A frequent 1.62.2 interface/type-filter shape routes both native
+        // hierarchy-failure edges through separate, side-effect-free one-way
+        // blocks into the same loop continuation. There is no null result local
+        // in this form: both paths simply skip the observer callback. Accept only
+        // exact jump-only wrappers with a single predecessor each and the same
+        // successor; never skip stores, calls, or additional branch logic.
+        static bool IsExactJumpOnlyFailureWrapper(Block block)
+        {
+            var meaningful = block.Instructions
+                .Where(instruction => instruction.OpCode != OpCode.Nop)
+                .ToArray();
+            return block.Predecessors.Count == 1
+                && block.Successors is [var successor]
+                && meaningful is
+                [
+                    { OpCode: OpCode.Jump, Operands: [Block target] }
+                ]
+                && ReferenceEquals(target, successor);
+        }
+
+        if (IsExactJumpOnlyFailureWrapper(depthFailure)
+            && IsExactJumpOnlyFailureWrapper(miss)
+            && ReferenceEquals(depthFailure.Successors[0], miss.Successors[0]))
+        {
+            join = depthFailure.Successors[0];
+            return true;
+        }
 
         if (ReferenceEquals(depthFailure, miss))
         {
