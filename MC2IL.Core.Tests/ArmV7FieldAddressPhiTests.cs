@@ -552,4 +552,166 @@ public class ArmV7FieldAddressPhiTests
         Assert.That(load.MemoryAccessSize, Is.EqualTo(_appContext.Binary.PointerSizeBytes));
         Assert.That(load.OperandWidth, Is.EqualTo(32));
     }
+    [Test]
+    public void ResolvesExactThisRelativeFieldWhenStorageWidthMatches()
+    {
+        var types = _appContext.SystemTypes;
+        var owner = new InjectedTypeAnalysisContext(
+            _assembly, "COW", "UIEasyList", types.SystemObjectType,
+            TypeAttributes.Public | TypeAttributes.Class);
+        var field = owner.InjectFieldContext(
+            "m_ItemRenderers", types.SystemStringType, FieldAttributes.Public);
+        field.Offset = 84;
+
+        var resolved = MetadataResolver.TryResolveArmV7ThisRelativeField(
+            owner, baseOffset: 80, memoryAddend: 4, accessSize: 4, pointerSize: 4,
+            out var actualField, out var actualOffset);
+
+        Assert.That(resolved, Is.True);
+        Assert.That(actualField, Is.SameAs(field));
+        Assert.That(actualOffset, Is.EqualTo(84));
+    }
+
+    [Test]
+    public void RejectsThisRelativeFieldWhenNativeAccessWidthDoesNotMatch()
+    {
+        var types = _appContext.SystemTypes;
+        var owner = new InjectedTypeAnalysisContext(
+            _assembly, "COW", "UIEasyList", types.SystemObjectType,
+            TypeAttributes.Public | TypeAttributes.Class);
+        var field = owner.InjectFieldContext(
+            "m_ItemRenderers", types.SystemStringType, FieldAttributes.Public);
+        field.Offset = 84;
+
+        Assert.That(
+            MetadataResolver.TryResolveArmV7ThisRelativeField(
+                owner, 80, 4, accessSize: 8, pointerSize: 4, out _, out _),
+            Is.False);
+    }
+
+    [Test]
+    public void RejectsAmbiguousThisRelativeFieldOffsets()
+    {
+        var types = _appContext.SystemTypes;
+        var owner = new InjectedTypeAnalysisContext(
+            _assembly, "COW", "UIEasyList", types.SystemObjectType,
+            TypeAttributes.Public | TypeAttributes.Class);
+        owner.InjectFieldContext("m_First", types.SystemStringType, FieldAttributes.Public).Offset = 84;
+        owner.InjectFieldContext("m_Second", types.SystemStringType, FieldAttributes.Public).Offset = 84;
+
+        Assert.That(
+            MetadataResolver.TryResolveArmV7ThisRelativeField(
+                owner, 0, 84, accessSize: 4, pointerSize: 4, out _, out _),
+            Is.False);
+    }
+
+    [Test]
+    public void ResolvesThisRelativeFieldAtTheActualMemoryUse()
+    {
+        var types = _appContext.SystemTypes;
+        var owner = new InjectedTypeAnalysisContext(
+            _assembly, "COW", "UIEasyList", types.SystemObjectType,
+            TypeAttributes.Public | TypeAttributes.Class);
+        var field = owner.InjectFieldContext(
+            "m_ItemRenderers", types.SystemStringType, FieldAttributes.Public);
+        field.Offset = 84;
+        var method = new InjectedMethodAnalysisContext(
+            owner, "PrepareChildControllers", types.SystemVoidType,
+            MethodAttributes.Public, ReadOnlySpan<TypeAnalysisContext>.Empty);
+
+        var receiver = new LocalVariable("this", new Register(0, "r0"), owner) { IsThis = true };
+        var address = new LocalVariable("fieldAddress", new Register(4, "r4"));
+        var loaded = new LocalVariable("loaded", new Register(1, "r1"), types.SystemStringType);
+        var add = new Instruction(0, OpCode.Add, address, receiver, new Immediate(80))
+            { OperandWidth = 32 };
+        var load = new Instruction(1, OpCode.Move, loaded,
+            new MemoryOperand(address, null, 0, 4))
+        {
+            MemoryAccessSize = 4,
+            OperandWidth = 32
+        };
+
+        var graph = new ISILControlFlowGraph(new List<Instruction>());
+        var block = new Block { ID = graph.Blocks.Count };
+        graph.Blocks.Add(block);
+        graph.EntryBlock.Successors.Add(block);
+        block.Predecessors.Add(graph.EntryBlock);
+        block.Successors.Add(graph.ExitBlock);
+        graph.ExitBlock.Predecessors.Add(block);
+        block.Instructions.Add(add);
+        block.Instructions.Add(load);
+        method.ControlFlowGraph = graph;
+        method.Locals.AddRange([receiver, address, loaded]);
+
+        var resolved = MetadataResolver.TryResolveArmV7ThisRelativeFieldAtUse(
+            method, load, address, (MemoryOperand)load.Operands[1],
+            out var actualReceiver, out var actualField, out var actualOffset);
+
+        Assert.That(resolved, Is.True);
+        Assert.That(actualReceiver, Is.SameAs(receiver));
+        Assert.That(actualField, Is.SameAs(field));
+        Assert.That(actualOffset, Is.EqualTo(84));
+    }
+
+    [Test]
+    public void KeepsAmbiguousPhiAddressesUnresolvedAtMemoryUse()
+    {
+        var types = _appContext.SystemTypes;
+        var owner = new InjectedTypeAnalysisContext(
+            _assembly, "COW", "UIEasyList", types.SystemObjectType,
+            TypeAttributes.Public | TypeAttributes.Class);
+        var firstField = owner.InjectFieldContext(
+            "m_First", types.SystemStringType, FieldAttributes.Public);
+        firstField.Offset = 84;
+        var secondField = owner.InjectFieldContext(
+            "m_Second", types.SystemStringType, FieldAttributes.Public);
+        secondField.Offset = 88;
+        var method = new InjectedMethodAnalysisContext(
+            owner, "PrepareChildControllers", types.SystemVoidType,
+            MethodAttributes.Public, ReadOnlySpan<TypeAnalysisContext>.Empty);
+
+        var receiver = new LocalVariable("this", new Register(0, "r0"), owner) { IsThis = true };
+        var firstAddress = new LocalVariable("firstAddress", new Register(4, "r4"));
+        var secondAddress = new LocalVariable("secondAddress", new Register(5, "r5"));
+        var mergedAddress = new LocalVariable("mergedAddress", new Register(6, "r6"));
+        var loaded = new LocalVariable("loaded", new Register(1, "r1"), types.SystemStringType);
+        var firstAdd = new Instruction(0, OpCode.Add, firstAddress, receiver, new Immediate(84))
+            { OperandWidth = 32 };
+        var secondAdd = new Instruction(1, OpCode.Add, secondAddress, receiver, new Immediate(88))
+            { OperandWidth = 32 };
+        var phi = new Instruction(2, OpCode.Phi, mergedAddress, firstAddress, secondAddress);
+        var load = new Instruction(3, OpCode.Move, loaded,
+            new MemoryOperand(mergedAddress, null, 0, 0))
+        {
+            MemoryAccessSize = 4,
+            OperandWidth = 32
+        };
+
+        var graph = new ISILControlFlowGraph(new List<Instruction>());
+        var firstBlock = new Block { ID = graph.Blocks.Count };
+        var secondBlock = new Block { ID = graph.Blocks.Count + 1 };
+        var merge = new Block { ID = graph.Blocks.Count + 2 };
+        graph.Blocks.AddRange([firstBlock, secondBlock, merge]);
+        graph.EntryBlock.Successors.AddRange([firstBlock, secondBlock]);
+        firstBlock.Predecessors.Add(graph.EntryBlock);
+        secondBlock.Predecessors.Add(graph.EntryBlock);
+        firstBlock.Successors.Add(merge);
+        secondBlock.Successors.Add(merge);
+        merge.Predecessors.AddRange([firstBlock, secondBlock]);
+        merge.Successors.Add(graph.ExitBlock);
+        graph.ExitBlock.Predecessors.Add(merge);
+        firstBlock.Instructions.Add(firstAdd);
+        secondBlock.Instructions.Add(secondAdd);
+        merge.Instructions.Add(phi);
+        merge.Instructions.Add(load);
+        method.ControlFlowGraph = graph;
+        method.Locals.AddRange([receiver, firstAddress, secondAddress, mergedAddress, loaded]);
+
+        var resolved = MetadataResolver.TryResolveArmV7ThisRelativeFieldAtUse(
+            method, load, mergedAddress, (MemoryOperand)load.Operands[1],
+            out _, out _, out _);
+
+        Assert.That(resolved, Is.False);
+    }
+
 }
