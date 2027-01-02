@@ -531,7 +531,13 @@ public static class MetadataResolver
     {
         var direct = libContext.GetAnyGlobalByAddress(address);
         if (direct != null && IsValidMetadataUsage(libContext, direct))
+        {
+            if (traceMethod != null)
+                TraceFfnovaFieldResolution(traceMethod,
+                    $"METADATA_GLOBAL address=0x{address:X}; kind={direct.Type}; "
+                    + $"offset=0x{direct.Offset:X}; rawValue=0x{direct.RawValue:X}; path=direct");
             return direct;
+        }
 
         if (!followIndirection)
             return null;
@@ -834,7 +840,7 @@ public static class MetadataResolver
 
             // A direct metadata-usage address is already the value slot; only
             // record the pointer provenance when the GOT indirection is required.
-            if (ResolveMetadataGlobalAtAddress(libContext, gotAddress, followIndirection: false) is not null
+            if (ResolveMetadataGlobalAtAddress(libContext, gotAddress, followIndirection: false, traceMethod: method) is not null
                 || !binary.TryMapVirtualAddressToRaw(gotAddress, out var raw)
                 || raw < 0
                 || raw > binary.RawLength - binary.PointerSizeBytes)
@@ -847,7 +853,7 @@ public static class MetadataResolver
 
             var usage = libContext.GetAnyGlobalByAddress(usageSlotAddress);
             if (usage == null || !IsValidMetadataUsage(libContext, usage))
-                usage = ResolveMetadataUsageFromArmV7RelocationRecord(libContext, usageSlotAddress);
+                usage = ResolveMetadataUsageFromArmV7RelocationRecord(libContext, usageSlotAddress, method);
             if (usage == null || !IsValidMetadataUsage(libContext, usage))
                 continue;
 
