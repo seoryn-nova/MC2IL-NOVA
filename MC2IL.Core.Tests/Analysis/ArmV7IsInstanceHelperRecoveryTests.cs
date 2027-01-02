@@ -244,4 +244,68 @@ public class ArmV7IsInstanceHelperRecoveryTests
         Assert.That(classLoad.OpCode, Is.EqualTo(OpCode.Move));
         Assert.That(comparison.OpCode, Is.EqualTo(OpCode.CheckEqual));
     }
+
+    private static (ISILControlFlowGraph Graph, Block DepthFailure, Block Miss, Block Join)
+        BuildSharedFailureContinuation(bool addSideEffect = false, bool sameJoin = true)
+    {
+        var depthFailureLabel = new Instruction(0, OpCode.Nop);
+        var missLabel = new Instruction(0, OpCode.Nop);
+        var joinLabel = new Instruction(0, OpCode.Nop);
+        var otherJoinLabel = new Instruction(0, OpCode.Nop);
+        var local = new LocalVariable("sideEffect", new Register(null, "r0"));
+        var instructions = new System.Collections.Generic.List<Instruction>
+        {
+            depthFailureLabel
+        };
+        if (addSideEffect)
+            instructions.Add(new Instruction(0, OpCode.Move, local, new Immediate(1)));
+        instructions.Add(new Instruction(0, OpCode.Jump, joinLabel));
+        instructions.Add(missLabel);
+        instructions.Add(new Instruction(0, OpCode.Jump, sameJoin ? joinLabel : otherJoinLabel));
+        instructions.Add(joinLabel);
+        instructions.Add(new Instruction(0, OpCode.Return));
+        if (!sameJoin)
+        {
+            instructions.Add(otherJoinLabel);
+            instructions.Add(new Instruction(0, OpCode.Return));
+        }
+
+        for (var i = 0; i < instructions.Count; i++)
+            instructions[i].Index = i;
+        var graph = new ISILControlFlowGraph(instructions);
+        return (
+            graph,
+            graph.Blocks.Single(block => block.Instructions.Contains(depthFailureLabel)),
+            graph.Blocks.Single(block => block.Instructions.Contains(missLabel)),
+            graph.Blocks.Single(block => block.Instructions.Contains(joinLabel)));
+    }
+
+    [Test]
+    public void AcceptsSeparateJumpOnlyHierarchyFailureEdgesToSameLoopContinuation()
+    {
+        var (graph, depthFailure, miss, join) = BuildSharedFailureContinuation();
+
+        Assert.That(ClassHierarchyTestRecovery.TryFindEquivalentNullFailureJoin(
+            depthFailure, miss, out var actualJoin, out var nullLocals), Is.True);
+        Assert.That(actualJoin, Is.SameAs(join));
+        Assert.That(nullLocals, Is.Empty);
+    }
+
+    [Test]
+    public void RejectsSharedFailureContinuationWhenEitherEdgeHasExtraOperation()
+    {
+        var (_, depthFailure, miss, _) = BuildSharedFailureContinuation(addSideEffect: true);
+
+        Assert.That(ClassHierarchyTestRecovery.TryFindEquivalentNullFailureJoin(
+            depthFailure, miss, out _, out _), Is.False);
+    }
+
+    [Test]
+    public void RejectsDifferentContinuationsForHierarchyFailureEdges()
+    {
+        var (_, depthFailure, miss, _) = BuildSharedFailureContinuation(sameJoin: false);
+
+        Assert.That(ClassHierarchyTestRecovery.TryFindEquivalentNullFailureJoin(
+            depthFailure, miss, out _, out _), Is.False);
+    }
 }
