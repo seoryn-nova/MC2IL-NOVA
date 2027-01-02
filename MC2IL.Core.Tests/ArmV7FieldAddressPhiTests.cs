@@ -725,7 +725,7 @@ public class ArmV7FieldAddressPhiTests
             owner, "AddTweenByConfig", types.SystemVoidType,
             MethodAttributes.Public, ReadOnlySpan<TypeAnalysisContext>.Empty);
         var receiver = new LocalVariable("this", new Register(0, "r0"), owner) { IsThis = true };
-        var alias = new LocalVariable("receiverAlias", new Register(4, "r4"), owner);
+        var alias = new LocalVariable("receiverAlias", new Register(4, "r4"), types.SystemObjectType);
         var klass = new LocalVariable("klass", new Register(1, "r1"));
         var copy = new Instruction(0, OpCode.Move, alias, receiver);
         var read = new Instruction(1, OpCode.Move, klass,
