@@ -4,6 +4,7 @@ using System.Linq;
 using MC2IL.Core.Extensions;
 using MC2IL.Core.Graphs;
 using MC2IL.Core.ISIL;
+using MC2IL.Core.InstructionSets;
 using MC2IL.Core.Model.Contexts;
 using MC2IL.Core.Utils;
 
@@ -657,8 +658,10 @@ public static class LocalVariables
         }
 
         var changed = false;
-        foreach (var (local, pointerType) in candidates)
+        foreach (var candidate in candidates)
         {
+            var local = candidate.Key;
+            var pointerType = candidate.Value;
             if (conflicts.Contains(local)
                 || instructions.Count(instruction => ReferenceEquals(instruction.Destination, local)) != 1)
                 continue;
