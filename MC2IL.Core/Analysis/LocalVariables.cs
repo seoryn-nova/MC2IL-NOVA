@@ -331,6 +331,7 @@ public static class LocalVariables
             method.TraceFfnovaCallTargets($"TYPE_FIXPOINT_{loopCount}_VIRTUAL", focusedOnly: true);
             changed |= PropagateFromCallResults(method, instructions);
             changed |= MetadataResolver.ResolveFieldOffsets(method, instructions);
+            changed |= RefineArmV7NativeIntPtrFieldReceivers(method, instructions);
             changed |= RefineAbsoluteMemoryPlaceholderTypes(instructions);
             changed |= RgctxResolver.Run(method, instructions);
             changed |= PropagateStaticFieldStorage(method, instructions);
@@ -617,6 +618,156 @@ public static class LocalVariables
     public static bool TypeAddressedLocals(MethodAnalysisContext method)
         => TypeAddressedLocals(method, method.ControlFlowGraph!.Instructions);
 
+    // A value that is consumed as the storage field of System.IntPtr/UIntPtr is a
+    // native-pointer wrapper, even when ARMv7 register arithmetic previously tagged
+    // that SSA local as Int32/Object. The metadata field owner is exact type evidence;
+    // a field merely named "m_value" on another type is not accepted.
+    internal static TypeAnalysisContext? NativePointerWrapperReceiverType(FieldReference field)
+    {
+        if (field.Parent != null || field.Field.IsStatic || field.Offset != 0
+            || field.Field.Name != "m_value")
+            return null;
+
+        return field.Field.DeclaringType.FullName is "System.IntPtr" or "System.UIntPtr"
+            ? field.Field.DeclaringType
+            : null;
+    }
+
+    private static bool RefineArmV7NativeIntPtrFieldReceivers(
+        MethodAnalysisContext method, List<Instruction> instructions)
+    {
+        var app = method.AppContext;
+        if (!app.Binary.is32Bit || app.InstructionSet is not ArmV7InstructionSet
+            || app.MetadataVersion != 24.1f)
+            return false;
+
+        var candidates = new Dictionary<LocalVariable, TypeAnalysisContext>();
+        var conflicts = new HashSet<LocalVariable>();
+        foreach (var field in instructions.SelectMany(instruction => instruction.Operands)
+                     .OfType<FieldReference>())
+        {
+            if (NativePointerWrapperReceiverType(field) is not { } pointerType)
+                continue;
+
+            if (candidates.TryGetValue(field.Local, out var existing)
+                && !ReferenceEquals(existing, pointerType))
+                conflicts.Add(field.Local);
+            else
+                candidates[field.Local] = pointerType;
+        }
+
+        var changed = false;
+        foreach (var (local, pointerType) in candidates)
+        {
+            if (conflicts.Contains(local)
+                || instructions.Count(instruction => ReferenceEquals(instruction.Destination, local)) != 1)
+                continue;
+
+            var currentType = local.Type;
+            if (currentType != null
+                && currentType.FullName is not ("System.Object" or "System.Int32" or "System.UInt32"
+                    or "System.IntPtr" or "System.UIntPtr"))
+                continue;
+
+            if (ReferenceEquals(currentType, pointerType))
+                continue;
+
+            local.Type = pointerType;
+            changed = true;
+            if (method.ShouldTraceFfnovaSemantic)
+                Console.Error.WriteLine(
+                    $"[FFNOVA_NATIVE_POINTER_WRAPPER_TYPE] method={method.FullName}; "
+                    + $"local={local.Name}; previous={currentType?.FullName ?? "<unknown>"}; "
+                    + $"type={pointerType.FullName}; proof=exact m_value field owner and offset 0");
+        }
+
+        return changed;
+    }
+
+    // Pointer arithmetic is only inferred when the result is actually consumed as
+    // an address (memory base or pointer-wrapper field receiver). This avoids
+    // converting ordinary Int32 arithmetic into IntPtr merely because a register
+    // once held a pointer. In particular, only a known IntPtr/UIntPtr left operand
+    // is allowed to seed the result.
+    internal static bool PropagateArmV7NativePointerArithmetic(
+        Instruction instruction, MethodAnalysisContext method, IReadOnlyList<Instruction> instructions)
+    {
+        if (method.AppContext.InstructionSet is not ArmV7InstructionSet
+            || !method.AppContext.Binary.is32Bit
+            || method.AppContext.MetadataVersion != 24.1f
+            || instruction.OperandWidth != 32
+            || instruction.OpCode is not (OpCode.Add or OpCode.Subtract)
+            || instruction.Operands is not [LocalVariable destination, var left, var right])
+            return false;
+
+        var pointerType = left switch
+        {
+            LocalVariable { Type: { FullName: "System.IntPtr" } type } => type,
+            LocalVariable { Type: { FullName: "System.UIntPtr" } type } => type,
+            _ => null
+        };
+        if (pointerType == null || !IsConsumedAsNativeAddress(destination, instructions))
+            return false;
+
+        bool IsOffsetOrReceiver(IOperand operand)
+        {
+            if (operand is Immediate)
+                return true;
+            if (operand is not LocalVariable { Type: { } type })
+                return false;
+            if (type.FullName is "System.Byte" or "System.SByte" or "System.Int16"
+                or "System.UInt16" or "System.Int32" or "System.UInt32")
+                return true;
+
+            // The native C++ code may subtract the managed object's address from an
+            // already-proven IntPtr to form a pointer to an inline field/temporary.
+            return !type.IsValueType
+                && type is not (ByRefTypeAnalysisContext or PointerTypeAnalysisContext
+                    or PinnedTypeAnalysisContext or RuntimeClassTypeAnalysisContext
+                    or StaticFieldStorageTypeAnalysisContext or RuntimeMethodInfoAnalysisContext
+                    or RuntimeFieldInfoAnalysisContext);
+        }
+
+        if (!IsOffsetOrReceiver(right))
+            return false;
+
+        if (destination.Type != null
+            && destination.Type.FullName is not ("System.Object" or "System.Int32" or "System.UInt32"
+                or "System.IntPtr" or "System.UIntPtr"))
+            return false;
+
+        if (ReferenceEquals(destination.Type, pointerType))
+            return false;
+
+        destination.Type = pointerType;
+        if (method.ShouldTraceFfnovaSemantic)
+            Console.Error.WriteLine(
+                $"[FFNOVA_NATIVE_POINTER_ARITHMETIC] method={method.FullName}; "
+                + $"destination={destination.Name}; type={pointerType.FullName}; "
+                + $"source={left} {instruction.OpCode} {right}");
+        return true;
+    }
+
+    private static bool IsConsumedAsNativeAddress(
+        LocalVariable local, IReadOnlyList<Instruction> instructions)
+    {
+        foreach (var instruction in instructions)
+        foreach (var operand in instruction.Operands)
+        {
+            if (operand is MemoryOperand memory && ReferenceEquals(memory.Base, local))
+                return true;
+            if (operand is FieldReference field
+                && ReferenceEquals(field.Local, local)
+                && NativePointerWrapperReceiverType(field) != null)
+                return true;
+            if (operand is AddressOf { Target: LocalVariable addressed }
+                && ReferenceEquals(addressed, local))
+                return true;
+        }
+
+        return false;
+    }
+
     private static bool TypeAddressedLocals(MethodAnalysisContext method, List<Instruction> instructions)
     {
         var changed = false;
@@ -796,6 +947,8 @@ public static class LocalVariables
                     var integerArithmeticChanged = false;
                     if (!arithmeticChanged)
                         integerArithmeticChanged = PropagateIntegerArithmetic(instruction, method);
+                    var nativePointerArithmeticChanged =
+                        PropagateArmV7NativePointerArithmetic(instruction, method, instructions);
 
                     if (traceFfnovaRegisterReuse)
                     {
@@ -806,7 +959,7 @@ public static class LocalVariables
                             $"integerChanged={integerArithmeticChanged}; after={traceDestination?.Type?.FullName ?? "<unknown>"}");
                     }
 
-                    changed |= arithmeticChanged || integerArithmeticChanged;
+                    changed |= arithmeticChanged || integerArithmeticChanged || nativePointerArithmeticChanged;
                     break;
                 }
                 case OpCode.Divide or OpCode.DivideUnsigned or OpCode.Modulo or OpCode.ModuloUnsigned:
