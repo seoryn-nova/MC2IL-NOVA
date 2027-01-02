@@ -36,7 +36,14 @@ public static class MetadataResolver
             or "COW.CSSharedItemDataManager::FindBattleFlagConfigDataByID"
             or "COW.CSSharedItemDataManager::FindBattleFlagConfigDataByLinkID"
             or "COW.TDMLikeShopConfigDataManager::GetTDMLikeConfigName"
-            or "COW.TDMLikeShopConfigDataManager::GetShopConfigRes";
+            or "COW.TDMLikeShopConfigDataManager::GetShopConfigRes"
+            or "GCommon.UIPopupWindowController::AddTweenByConfig"
+            or "GCommon.UIBaseModel::NotifyDataChanged"
+            or "GCommon.UIEasyList::PrepareQuickChildControllers"
+            or "GCommon.UIEasyList::PrepareChildControllers"
+            or "COW.UILobbyNewController::OnUIInit"
+            or "COW.UILobbyInventoryNewController::UpdateClothContents"
+            || method.FullName.StartsWith("GCommon.ConfigDataManager::ParseCSV", StringComparison.Ordinal);
 
     private static void TraceFfnovaFieldResolution(MethodAnalysisContext method, string message)
     {
@@ -56,6 +63,9 @@ public static class MetadataResolver
             "CLASS_HEADER" => 16,
             "CLASS_SLOT" => 16,
             "ABSOLUTE_SLOT" => 32,
+            "RELOCATION_RECORD" => 96,
+            "METADATA_GLOBAL" => 96,
+            "RESOLVED_METADATA_TYPE" => 48,
             _ => 1200,
         };
         if (count <= limit)
@@ -343,7 +353,14 @@ public static class MetadataResolver
                 // decodes as a valid metadata usage.
                 var metadataGlobal = isArm64WordLiteral
                     ? null
-                    : ResolveMetadataGlobalAtAddress(libContext, address, isLocalMoveSource);
+                    : ResolveMetadataGlobalAtAddress(libContext, address, isLocalMoveSource, method);
+
+                if (isLocalMoveSource && IsFfnovaFieldTraceTarget(method))
+                    TraceFfnovaFieldResolution(method,
+                        $"METADATA_GLOBAL address=0x{address:X}; operand={operand}; "
+                        + (metadataGlobal == null
+                            ? "resolved=false"
+                            : $"resolved=true; kind={metadataGlobal.Type}; offset=0x{metadataGlobal.Offset:X}; rawValue=0x{metadataGlobal.RawValue:X}"));
 
                 // String/type/field globals are handled for the established Move-local pattern.
                 // A direct delegate pointer argument is only meaningful as a method metadata global.
@@ -363,8 +380,27 @@ public static class MetadataResolver
                         continue;
                     }
 
-                    // A type from a GOT slot requires a second dereference. Resolve that
-                    // instruction separately; assigning the class type here loses one level.
+                    // Resolve a metadata type returned by direct, GOT, or ARMv7
+                    // relocation-record indirection. Do not re-query the original outer
+                    // slot here: for FF 1.62.2 it can point at a relocation record whose
+                    // r_offset identifies a separate IL2CPP metadata-usage slot.
+                    if (!isArm64WordLiteral
+                        && metadataGlobal is
+                        {
+                            Type: MetadataUsageType.Type or MetadataUsageType.TypeInfo,
+                            IsValid: true
+                        } resolvedTypeUsage)
+                    {
+                        var resolvedType = method.AppContext.ResolveIl2CppType(resolvedTypeUsage.AsType());
+                        instruction.SetOperand(i, resolvedType);
+                        TraceFfnovaFieldResolution(method,
+                            $"RESOLVED_METADATA_TYPE outer=0x{address:X}; usage=0x{resolvedTypeUsage.Offset:X}; "
+                            + $"kind={resolvedTypeUsage.Type}; type={resolvedType.FullName}");
+                        continue;
+                    }
+
+                    // Retain the direct pre-v27 lookup for callers that load the actual
+                    // metadata-usage slot without an outer indirection.
                     if (!isArm64WordLiteral && libContext.GetTypeGlobalByAddress(address) is { } typeGlobal)
                     {
                         instruction.SetOperand(i, method.AppContext.ResolveIl2CppType(typeGlobal));
@@ -489,7 +525,9 @@ public static class MetadataResolver
         }
     }
 
-    private static MetadataUsage? ResolveMetadataGlobalAtAddress(LibMC2ILContext libContext, ulong address, bool followIndirection = true)
+    private static MetadataUsage? ResolveMetadataGlobalAtAddress(
+        LibMC2ILContext libContext, ulong address, bool followIndirection = true,
+        MethodAnalysisContext? traceMethod = null)
     {
         var direct = libContext.GetAnyGlobalByAddress(address);
         if (direct != null && IsValidMetadataUsage(libContext, direct))
@@ -512,39 +550,78 @@ public static class MetadataResolver
 
         var indirect = libContext.GetAnyGlobalByAddress(indirectAddress);
         if (indirect != null && IsValidMetadataUsage(libContext, indirect))
+        {
+            if (traceMethod != null)
+                TraceFfnovaFieldResolution(traceMethod,
+                    $"METADATA_GLOBAL address=0x{address:X}; indirect=0x{indirectAddress:X}; "
+                    + $"kind={indirect.Type}; offset=0x{indirect.Offset:X}; rawValue=0x{indirect.RawValue:X}; path=direct-indirection");
             return indirect;
+        }
 
-        return ResolveMetadataUsageFromArmV7RelocationRecord(libContext, indirectAddress);
+        return ResolveMetadataUsageFromArmV7RelocationRecord(libContext, indirectAddress, traceMethod);
     }
 
     private static MetadataUsage? ResolveMetadataUsageFromArmV7RelocationRecord(
-        LibMC2ILContext libContext, ulong recordPointer)
+        LibMC2ILContext libContext, ulong recordPointer, MethodAnalysisContext? traceMethod = null)
     {
-        if (libContext.Binary is not LibMC2IL.Elf.ElfFile elf
-            || !elf.TryResolveArmV7RelativeRelocationRecordPointer(recordPointer, out var targetSlotAddress))
+        if (libContext.Binary is not LibMC2IL.Elf.ElfFile elf)
             return null;
+
+        if (!elf.TryResolveArmV7RelativeRelocationRecordPointer(recordPointer, out var targetSlotAddress))
+        {
+            if (traceMethod != null)
+                TraceFfnovaFieldResolution(traceMethod,
+                    $"RELOCATION_RECORD pointer=0x{recordPointer:X}; rejected=not-an-aligned-R_ARM_RELATIVE_record_word");
+            return null;
+        }
+
+        if (traceMethod != null)
+            TraceFfnovaFieldResolution(traceMethod,
+                $"RELOCATION_RECORD pointer=0x{recordPointer:X}; targetSlot=0x{targetSlotAddress:X}");
 
         var targetUsage = libContext.GetAnyGlobalByAddress(targetSlotAddress);
         if (targetUsage != null && IsValidMetadataUsage(libContext, targetUsage))
+        {
+            if (traceMethod != null)
+                TraceFfnovaFieldResolution(traceMethod,
+                    $"METADATA_GLOBAL targetSlot=0x{targetSlotAddress:X}; "
+                    + $"kind={targetUsage.Type}; offset=0x{targetUsage.Offset:X}; rawValue=0x{targetUsage.RawValue:X}; path=record-target");
             return targetUsage;
+        }
 
         // Some IL2CPP metadata globals contain a pointer to a usage slot rather than
         // the usage itself. Follow one additional pointer only if it independently
-        // resolves to a valid metadata usage in the loaded metadata registry.
+        // resolves to a valid usage in the loaded metadata registry.
         var binary = libContext.Binary;
         if (!binary.TryMapVirtualAddressToRaw(targetSlotAddress, out var rawAddress)
             || rawAddress < 0
             || rawAddress > binary.RawLength - binary.PointerSizeBytes)
+        {
+            if (traceMethod != null)
+                TraceFfnovaFieldResolution(traceMethod,
+                    $"RELOCATION_RECORD targetSlot=0x{targetSlotAddress:X}; rejected=target-not-file-backed");
             return null;
+        }
 
         var indirectTarget = binary.ReadPointerAtVirtualAddress(targetSlotAddress);
         if (indirectTarget == 0 || indirectTarget == targetSlotAddress)
             return null;
 
         var indirectUsage = libContext.GetAnyGlobalByAddress(indirectTarget);
-        return indirectUsage != null && IsValidMetadataUsage(libContext, indirectUsage)
-            ? indirectUsage
-            : null;
+        if (indirectUsage != null && IsValidMetadataUsage(libContext, indirectUsage))
+        {
+            if (traceMethod != null)
+                TraceFfnovaFieldResolution(traceMethod,
+                    $"METADATA_GLOBAL targetSlot=0x{targetSlotAddress:X}; indirect=0x{indirectTarget:X}; "
+                    + $"kind={indirectUsage.Type}; offset=0x{indirectUsage.Offset:X}; rawValue=0x{indirectUsage.RawValue:X}; path=record-target-indirection");
+            return indirectUsage;
+        }
+
+        if (traceMethod != null)
+            TraceFfnovaFieldResolution(traceMethod,
+                $"RELOCATION_RECORD targetSlot=0x{targetSlotAddress:X}; indirect=0x{indirectTarget:X}; "
+                + "rejected=no-valid-metadata-usage");
+        return null;
     }
 
     private static bool IsValidMetadataUsage(LibMC2ILContext libContext, MetadataUsage usage)
