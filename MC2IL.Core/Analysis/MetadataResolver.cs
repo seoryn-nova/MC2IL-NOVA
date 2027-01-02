@@ -1822,6 +1822,36 @@ public static class MetadataResolver
                     continue;
                 }
 
+                // The same IL2CPP object-header read occurs in ordinary lobby
+                // controllers after register copies of this. Resolve it only when
+                // the CFG proves the address is exactly this+0 and the access is
+                // exactly one pointer-sized read; the represented type is the
+                // declaring type and the runtime dispatch remains virtual.
+                if (method.AppContext.InstructionSet is ArmV7InstructionSet
+                    && method.AppContext.Binary is { is32Bit: true, PointerSizeBytes: 4 }
+                    && method.AppContext.MetadataVersion == 24.1f
+                    && instruction.Destination is LocalVariable thisClassPointer
+                    && TryResolveArmV7ThisObjectHeaderAtUse(
+                        method, instruction, local, 4,
+                        out var thisReceiver, out var thisRepresentedType))
+                {
+                    if (thisClassPointer.Type is not RuntimeClassTypeAnalysisContext thisRuntimeClass
+                        || !thisRuntimeClass.IsVirtualDispatchOnly
+                        || !ReferenceEquals(thisRuntimeClass.RepresentedType, thisRepresentedType))
+                    {
+                        thisClassPointer.Type = new RuntimeClassTypeAnalysisContext(
+                            thisRepresentedType, thisRepresentedType.DeclaringAssembly,
+                            isVirtualDispatchOnly: true);
+                        changed = true;
+                        if (method.ShouldTraceFfnovaSemantic)
+                            Console.WriteLine(
+                                $"[FFNOVA_THIS_OBJECT_HEADER_PROVEN] method={method.FullName}; "
+                                + $"classPointer={thisClassPointer.Name}; receiver={thisReceiver.Name}; "
+                                + $"type={thisRepresentedType.FullName}; native=0x{(instruction.NativeAddress ?? 0):X8}");
+                    }
+                    continue;
+                }
+
                 // ARM64 often computes the base of an inline struct once, then loads
                 // several fields through it. Recover the original object and byte offset.
                 if ((local.Type == null || local.Type.FullName is "System.IntPtr" or "System.UIntPtr" or "System.Int64" or "System.UInt64")
@@ -6832,6 +6862,46 @@ public static class MetadataResolver
             }
             && accessSize == pointerSize
             && IlGenerator.IsManagedReference(receiverType);
+    }
+
+    internal static bool TryResolveArmV7ThisObjectHeaderAtUse(
+        MethodAnalysisContext method,
+        Instruction useInstruction,
+        LocalVariable addressBase,
+        int pointerSize,
+        out LocalVariable receiver,
+        out TypeAnalysisContext representedType)
+    {
+        receiver = null!;
+        representedType = null!;
+
+        if (method.DeclaringType is not { IsValueType: false } declaringType
+            || method.ControlFlowGraph == null
+            || useInstruction.Destination is not LocalVariable
+            || !IsArmV7ManagedObjectHeaderRead(useInstruction, pointerSize))
+            return false;
+
+        var locations = BuildInstructionLocationMap(method.ControlFlowGraph);
+        var definitions = BuildFieldAddressDefinitionMap(method.ControlFlowGraph.Instructions);
+        if (!locations.TryGetValue(useInstruction, out var location)
+            || !TryResolveArmV7ThisAddressAtUse(
+                addressBase,
+                location.Block,
+                location.Index,
+                locations,
+                definitions,
+                declaringType,
+                new HashSet<(LocalVariable Local, Block Block, int BeforeIndex)>(),
+                0,
+                out var resolvedReceiver,
+                out var addressOffset)
+            || resolvedReceiver is not { IsThis: true }
+            || addressOffset != 0)
+            return false;
+
+        receiver = resolvedReceiver;
+        representedType = declaringType;
+        return true;
     }
 
     internal static bool TryRewriteIdentityIsInstance(Instruction instruction)
