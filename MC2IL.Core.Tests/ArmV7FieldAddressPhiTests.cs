@@ -734,7 +734,7 @@ public class ArmV7FieldAddressPhiTests
             MemoryAccessSize = 4,
             OperandWidth = 32
         };
-        var graph = new ISILControlFlowGraph(new List<Instruction>());
+        var graph = new ISILControlFlowGraph(new List<Instruction> { copy, read });
         var block = new Block { ID = graph.Blocks.Count };
         graph.Blocks.Add(block);
         graph.EntryBlock.Successors.Add(block);
