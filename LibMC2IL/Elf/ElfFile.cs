@@ -266,7 +266,7 @@ public sealed class ElfFile : ElfStyleRelocationsBinary
         return true;
     }
 
-    internal static bool TryFindArmV7RelativeRelocationRecordTarget(
+    public static bool TryFindArmV7RelativeRelocationRecordTarget(
         IReadOnlyList<ElfRelEntry> entries,
         ulong sectionStartAddress,
         ulong sectionSize,
