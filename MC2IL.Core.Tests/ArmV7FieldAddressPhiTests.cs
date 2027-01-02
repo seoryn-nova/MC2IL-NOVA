@@ -643,6 +643,22 @@ public class ArmV7FieldAddressPhiTests
         method.ControlFlowGraph = graph;
         method.Locals.AddRange([receiver, address, loaded]);
 
+        var resolvedAddress = MetadataResolver.TryResolveArmV7ThisAddressFromUniqueDefinitions(
+            address,
+            new Dictionary<LocalVariable, Instruction[]> { [address] = [add] },
+            owner,
+            out var addressReceiver,
+            out var baseOffset);
+        Assert.That(resolvedAddress, Is.True);
+        Assert.That(addressReceiver, Is.SameAs(receiver));
+        Assert.That(baseOffset, Is.EqualTo(80));
+
+        var resolvedDirectField = MetadataResolver.TryResolveArmV7ThisRelativeField(
+            owner, 80, 4, 4, 4, out var directField, out var directOffset);
+        Assert.That(resolvedDirectField, Is.True);
+        Assert.That(directField, Is.SameAs(field));
+        Assert.That(directOffset, Is.EqualTo(84));
+
         var resolved = MetadataResolver.TryResolveArmV7ThisRelativeFieldAtUse(
             method, load, address, (MemoryOperand)load.Operands[1],
             out var actualReceiver, out var actualField, out var actualOffset);
