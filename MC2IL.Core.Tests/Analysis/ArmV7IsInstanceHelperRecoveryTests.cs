@@ -1,5 +1,7 @@
 using System;
 using MC2IL.Core.Analysis;
+using MC2IL.Core.Graphs;
+using System.Linq;
 using MC2IL.Core.ISIL;
 using MC2IL.Core.Model.Contexts;
 using NUnit.Framework;
@@ -151,5 +153,97 @@ public class ArmV7IsInstanceHelperRecoveryTests
             destination, source, new Immediate(0));
         Assert.That(ArmV7IsInstanceHelperRecovery.TryRewriteCallShape(
             call, app.SystemTypes.SystemObjectType), Is.False);
+    }
+
+    private static (ISILControlFlowGraph Graph, Block CandidateBlock,
+        Instruction ClassLoad, Instruction Comparison, LocalVariable Receiver,
+        TypeAnalysisContext TargetType) BuildSealedClassComparison(
+            bool includeNonNullGuard, TypeAnalysisContext? targetOverride = null)
+    {
+        MC2ILApi.ResetInternalState();
+        var app = TestGameLoader.LoadSimple2022Game();
+        var receiverType = app.SystemTypes.SystemObjectType;
+        var targetType = targetOverride ?? app.Assemblies
+            .SelectMany(assembly => assembly.Types)
+            .First(type => type.IsSealed && !type.IsInterface && !type.IsValueType
+                && !type.IsDelegate && type.GenericParameters.Count == 0);
+        var receiver = new LocalVariable("receiver", new Register(null, "r0"), receiverType);
+        var classPointer = new LocalVariable("classPointer", new Register(null, "r2"),
+            new RuntimeClassTypeAnalysisContext(receiverType, receiverType.DeclaringAssembly));
+        var nullCondition = new LocalVariable("notNull", new Register(null, "r1"));
+        var classCondition = new LocalVariable("classMatches", new Register(null, "r3"));
+        var not1 = new LocalVariable("not1", new Register(null, "r4"));
+        var not2 = new LocalVariable("not2", new Register(null, "r5"));
+        var checkLabel = new Instruction(0, OpCode.Nop);
+        var matchedLabel = new Instruction(0, OpCode.Nop);
+        var classLoad = new Instruction(0, OpCode.Move, classPointer,
+            new MemoryOperand(receiver, null, 0)) { MemoryAccessSize = 4 };
+        var comparison = new Instruction(0, OpCode.CheckEqual, classCondition,
+            classPointer, targetType) { OperandWidth = 32 };
+        var typeBranch = new Instruction(0, OpCode.ConditionalJump, matchedLabel, not2);
+        var instructions = new System.Collections.Generic.List<Instruction>();
+        if (includeNonNullGuard)
+        {
+            instructions.Add(new Instruction(0, OpCode.CheckNotEqual, nullCondition,
+                receiver, new Immediate(0)));
+            instructions.Add(new Instruction(0, OpCode.ConditionalJump, checkLabel, nullCondition));
+            instructions.Add(new Instruction(0, OpCode.Return));
+        }
+        instructions.Add(checkLabel);
+        instructions.Add(classLoad);
+        instructions.Add(comparison);
+        instructions.Add(new Instruction(0, OpCode.Not, not1, classCondition));
+        instructions.Add(new Instruction(0, OpCode.Not, not2, not1));
+        instructions.Add(typeBranch);
+        instructions.Add(new Instruction(0, OpCode.Return));
+        instructions.Add(matchedLabel);
+        instructions.Add(new Instruction(0, OpCode.Return));
+
+        var graph = new ISILControlFlowGraph(instructions);
+        var candidate = graph.Blocks.Single(block => block.Instructions.Contains(classLoad));
+        return (graph, candidate, classLoad, comparison, receiver, targetType);
+    }
+
+    [Test]
+    public void RewritesExactSealedRuntimeClassComparisonToManagedIsInstance()
+    {
+        var (graph, block, classLoad, comparison, receiver, targetType) =
+            BuildSealedClassComparison(includeNonNullGuard: true);
+
+        Assert.That(ClassHierarchyTestRecovery.TryRewriteArmV7SealedRuntimeTypeComparison(
+            graph, block), Is.True);
+        Assert.That(classLoad.OpCode, Is.EqualTo(OpCode.IsInstance));
+        Assert.That(classLoad.Operands[1], Is.SameAs(receiver));
+        Assert.That(classLoad.Operands[2], Is.SameAs(targetType));
+        Assert.That(comparison.OpCode, Is.EqualTo(OpCode.CheckNotEqual));
+        Assert.That(comparison.Operands[1], Is.SameAs(classLoad.Operands[0]));
+        Assert.That(comparison.Operands[2], Is.TypeOf<Immediate>());
+    }
+
+    [Test]
+    public void DoesNotRewriteUnsealedExactRuntimeClassComparison()
+    {
+        MC2ILApi.ResetInternalState();
+        var app = TestGameLoader.LoadSimple2022Game();
+        var objectType = app.SystemTypes.SystemObjectType;
+        var (graph, block, classLoad, comparison, _, _) =
+            BuildSealedClassComparison(includeNonNullGuard: true, targetOverride: objectType);
+
+        Assert.That(ClassHierarchyTestRecovery.TryRewriteArmV7SealedRuntimeTypeComparison(
+            graph, block), Is.False);
+        Assert.That(classLoad.OpCode, Is.EqualTo(OpCode.Move));
+        Assert.That(comparison.OpCode, Is.EqualTo(OpCode.CheckEqual));
+    }
+
+    [Test]
+    public void DoesNotRewriteSealedExactRuntimeClassComparisonWithoutNonNullProof()
+    {
+        var (graph, block, classLoad, comparison, _, _) =
+            BuildSealedClassComparison(includeNonNullGuard: false);
+
+        Assert.That(ClassHierarchyTestRecovery.TryRewriteArmV7SealedRuntimeTypeComparison(
+            graph, block), Is.False);
+        Assert.That(classLoad.OpCode, Is.EqualTo(OpCode.Move));
+        Assert.That(comparison.OpCode, Is.EqualTo(OpCode.CheckEqual));
     }
 }
