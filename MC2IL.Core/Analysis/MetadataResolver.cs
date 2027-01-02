@@ -1795,59 +1795,25 @@ public static class MetadataResolver
                 }
 
                 if (method.AppContext.InstructionSet is ArmV7InstructionSet
-                    && method.AppContext.Binary.is32Bit
+                    && method.AppContext.Binary is { is32Bit: true, PointerSizeBytes: 4 }
                     && method.AppContext.MetadataVersion == 24.1f
-                    && (isFfnovaLoadAndRunType || isFfnovaLoadGameProcessMoveNext)
-                    && IsArmV7ManagedObjectHeaderRead(instruction, method.AppContext.Binary.PointerSizeBytes)
                     && instruction.Destination is LocalVariable objectHeaderClassPointer
-                    && local.Type is { } staticReceiverType
-                    && IlGenerator.IsManagedReference(staticReceiverType)
-                    && method.DeclaringType is { } callerType)
+                    && TryCreateArmV7ManagedObjectHeaderClassType(
+                        method, instruction, local, 4, out var objectHeaderClassType))
                 {
                     if (objectHeaderClassPointer.Type is not RuntimeClassTypeAnalysisContext currentRuntimeClass
                         || !currentRuntimeClass.IsVirtualDispatchOnly
-                        || !ReferenceEquals(currentRuntimeClass.RepresentedType, staticReceiverType))
+                        || !ReferenceEquals(currentRuntimeClass.RepresentedType, objectHeaderClassType.RepresentedType))
                     {
-                        objectHeaderClassPointer.Type = new RuntimeClassTypeAnalysisContext(
-                            staticReceiverType, callerType.DeclaringAssembly, isVirtualDispatchOnly: true);
+                        objectHeaderClassPointer.Type = objectHeaderClassType;
                         // ResolveTypesAndFields runs virtual dispatch before field offsets.
                         // Mark this type change so its fixpoint performs another dispatch pass.
                         changed = true;
                         if (method.ShouldTraceFfnovaSemantic)
                             Console.WriteLine(
                                 $"[FFNOVA_OBJECT_HEADER_VTABLE_TYPE] method={method.FullName}; "
-                                + $"classPointer={objectHeaderClassPointer.Name}; staticReceiver={staticReceiverType.FullName}; "
-                                + $"native=0x{method.UnderlyingPointer:X8}");
-                    }
-                    continue;
-                }
-
-                // The same IL2CPP object-header read occurs in ordinary lobby
-                // controllers after register copies of this. Resolve it only when
-                // the CFG proves the address is exactly this+0 and the access is
-                // exactly one pointer-sized read; the represented type is the
-                // declaring type and the runtime dispatch remains virtual.
-                if (method.AppContext.InstructionSet is ArmV7InstructionSet
-                    && method.AppContext.Binary is { is32Bit: true, PointerSizeBytes: 4 }
-                    && method.AppContext.MetadataVersion == 24.1f
-                    && instruction.Destination is LocalVariable thisClassPointer
-                    && TryResolveArmV7ThisObjectHeaderAtUse(
-                        method, instruction, local, 4,
-                        out var thisReceiver, out var thisRepresentedType))
-                {
-                    if (thisClassPointer.Type is not RuntimeClassTypeAnalysisContext thisRuntimeClass
-                        || !thisRuntimeClass.IsVirtualDispatchOnly
-                        || !ReferenceEquals(thisRuntimeClass.RepresentedType, thisRepresentedType))
-                    {
-                        thisClassPointer.Type = new RuntimeClassTypeAnalysisContext(
-                            thisRepresentedType, thisRepresentedType.DeclaringAssembly,
-                            isVirtualDispatchOnly: true);
-                        changed = true;
-                        if (method.ShouldTraceFfnovaSemantic)
-                            Console.WriteLine(
-                                $"[FFNOVA_THIS_OBJECT_HEADER_PROVEN] method={method.FullName}; "
-                                + $"classPointer={thisClassPointer.Name}; receiver={thisReceiver.Name}; "
-                                + $"type={thisRepresentedType.FullName}; native=0x{(instruction.NativeAddress ?? 0):X8}");
+                                + $"classPointer={objectHeaderClassPointer.Name}; receiverType={objectHeaderClassType.RepresentedType.FullName}; "
+                                + $"native=0x{(instruction.NativeAddress ?? method.UnderlyingPointer):X8}");
                     }
                     continue;
                 }
@@ -6864,43 +6830,27 @@ public static class MetadataResolver
             && IlGenerator.IsManagedReference(receiverType);
     }
 
-    internal static bool TryResolveArmV7ThisObjectHeaderAtUse(
+    internal static bool TryCreateArmV7ManagedObjectHeaderClassType(
         MethodAnalysisContext method,
-        Instruction useInstruction,
-        LocalVariable addressBase,
+        Instruction instruction,
+        LocalVariable receiver,
         int pointerSize,
-        out LocalVariable receiver,
-        out TypeAnalysisContext representedType)
+        out RuntimeClassTypeAnalysisContext classPointerType)
     {
-        receiver = null!;
-        representedType = null!;
-
-        if (method.DeclaringType is not { IsValueType: false } declaringType
-            || method.ControlFlowGraph == null
-            || useInstruction.Destination is not LocalVariable
-            || !IsArmV7ManagedObjectHeaderRead(useInstruction, pointerSize))
+        classPointerType = null!;
+        if (method.DeclaringType?.DeclaringAssembly is not { } assembly
+            || receiver.Type is not { } receiverType
+            || !IlGenerator.IsManagedReference(receiverType)
+            || instruction.Destination is not LocalVariable
+            || !IsArmV7ManagedObjectHeaderRead(instruction, pointerSize))
             return false;
 
-        var locations = BuildInstructionLocationMap(method.ControlFlowGraph);
-        var definitions = BuildFieldAddressDefinitionMap(method.ControlFlowGraph.Instructions);
-        if (!locations.TryGetValue(useInstruction, out var location)
-            || !TryResolveArmV7ThisAddressAtUse(
-                addressBase,
-                location.Block,
-                location.Index,
-                locations,
-                definitions,
-                declaringType,
-                new HashSet<(LocalVariable Local, Block Block, int BeforeIndex)>(),
-                0,
-                out var resolvedReceiver,
-                out var addressOffset)
-            || resolvedReceiver is not { IsThis: true }
-            || addressOffset != 0)
-            return false;
-
-        receiver = resolvedReceiver;
-        representedType = declaringType;
+        // For metadata 24.1 ARMv7, every managed Il2CppObject begins with
+        // Il2CppClass*. This proves the pointer's representation, not the
+        // object's exact runtime class. Restrict its use to virtual/interface
+        // dispatch so runtime overrides remain dynamic.
+        classPointerType = new RuntimeClassTypeAnalysisContext(
+            receiverType, assembly, isVirtualDispatchOnly: true);
         return true;
     }
 
