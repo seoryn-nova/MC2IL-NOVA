@@ -1522,6 +1522,62 @@ public static class MetadataResolver
                     TraceFfnovaFieldResolution(method,
                         $"BASE local={local.Name}; type={local.Type?.FullName ?? "<unknown>"}; typeContext={local.Type?.GetType().Name ?? "<null>"}");
 
+                // ARMv7 IL2CPP frequently lowers an instance-field address to
+                // this + constant through one or more SSA moves/Add/Phi nodes.
+                // Resolve it generically only when every reaching path proves the
+                // same this-relative offset, the metadata field at that offset is
+                // unique, and the exact native access width equals that field's
+                // storage width. This avoids the old per-method whitelist while
+                // keeping arbitrary pointer arithmetic blocked.
+                if (method.AppContext.InstructionSet is ArmV7InstructionSet
+                    && method.AppContext.Binary is { is32Bit: true, PointerSizeBytes: 4 }
+                    && method.AppContext.MetadataVersion == 24.1f
+                    && method.DeclaringType is { IsValueType: false } armV7FieldOwner
+                    && memory.Index == null
+                    && memory.Scale == 0
+                    && instruction.MemoryAccessSize is { } armV7AccessSize
+                    && instructionLocations.TryGetValue(instruction, out var armV7FieldUseLocation))
+                {
+                    var addressDefinitions = iteratorFieldAddressDefinitions
+                        ??= BuildFieldAddressDefinitionMap(instructions);
+                    var addressResolved = TryResolveArmV7ThisAddressAtUse(
+                        local,
+                        armV7FieldUseLocation.Block,
+                        armV7FieldUseLocation.Index,
+                        iteratorInstructionLocations ??= BuildInstructionLocationMap(method.ControlFlowGraph!),
+                        addressDefinitions,
+                        armV7FieldOwner,
+                        new HashSet<(LocalVariable Local, Block Block, int BeforeIndex)>(),
+                        0,
+                        out var armV7Receiver,
+                        out var armV7BaseOffset);
+                    if (addressResolved
+                        && armV7Receiver is { IsThis: true }
+                        && TryResolveArmV7ThisRelativeField(
+                            armV7FieldOwner,
+                            armV7BaseOffset,
+                            memory.Addend,
+                            armV7AccessSize,
+                            4,
+                            out var armV7Field,
+                            out var armV7FieldOffset))
+                    {
+                        instruction.SetOperand(
+                            i, new FieldReference(armV7Field, armV7Receiver, armV7Field.Offset));
+                        if (instruction.OpCode == OpCode.Move
+                            && instruction.Destination is LocalVariable armV7FieldValue)
+                            LocalVariables.PropagateProducedType(armV7FieldValue, armV7Field.FieldType);
+
+                        changed = true;
+                        if (traceFfnova)
+                            TraceFfnovaFieldResolution(method,
+                                $"ARMV7_THIS_FIELD_RESOLVED use={instruction.Index}; receiver={armV7Receiver.Name}; "
+                                + $"field={armV7Field.DeclaringType.FullName}::{armV7Field.Name}; "
+                                + $"offset=0x{armV7FieldOffset:X}; accessSize={armV7AccessSize}; type={armV7Field.FieldType.FullName}");
+                        continue;
+                    }
+                }
+
                 // In Free Fire 1.62.2 LoadAndRun(Type) and
                 // LoadGameProcess::MoveNext, IL2CPP reads the first pointer-sized
                 // word of a managed receiver to obtain its actual Il2CppClass*.
@@ -2510,6 +2566,58 @@ public static class MetadataResolver
         }
         return match;
     }
+
+    internal static bool TryResolveArmV7ThisRelativeField(
+        TypeAnalysisContext declaringType,
+        long baseOffset,
+        long memoryAddend,
+        int accessSize,
+        int pointerSize,
+        out FieldAnalysisContext field,
+        out long fieldOffset)
+    {
+        field = null!;
+        fieldOffset = 0;
+
+        if (declaringType.IsValueType
+            || declaringType is GenericInstanceTypeAnalysisContext
+            || declaringType.GenericParameters.Count != 0
+            || accessSize <= 0
+            || pointerSize != 4)
+            return false;
+
+        long effectiveOffset;
+        try
+        {
+            effectiveOffset = checked(baseOffset + memoryAddend);
+        }
+        catch (OverflowException)
+        {
+            return false;
+        }
+
+        if (effectiveOffset is < 0 or > int.MaxValue
+            || FindUniqueInstanceFieldAtOffset(declaringType, (int)effectiveOffset) is not { } candidate)
+            return false;
+
+        long expectedSize;
+        try
+        {
+            expectedSize = GetArmV7ByRefFieldStorageSize(candidate.FieldType, pointerSize);
+        }
+        catch
+        {
+            return false;
+        }
+
+        if (expectedSize != accessSize)
+            return false;
+
+        field = candidate;
+        fieldOffset = effectiveOffset;
+        return true;
+    }
+
 
     private static Dictionary<LocalVariable, (LocalVariable Base, long Offset)> FindFieldAddresses(List<Instruction> instructions)
     {
