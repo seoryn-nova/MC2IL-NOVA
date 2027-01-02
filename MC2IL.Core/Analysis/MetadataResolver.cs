@@ -2700,7 +2700,8 @@ public static class MetadataResolver
             return true;
 
         if (definition is { OpCode: OpCode.Move, Operands: [_, LocalVariable source] })
-            return source.Type is { } sourceType
+            return !source.IsThis
+                && source.Type is { } sourceType
                 && !sourceType.IsValueType
                 && IlGenerator.IsManagedReference(sourceType);
 
@@ -2708,6 +2709,7 @@ public static class MetadataResolver
             return definition.Operands.Count > 1
                 && definition.Operands.Skip(1).All(operand =>
                     operand is LocalVariable source
+                    && !source.IsThis
                     && source.Type is { } sourceType
                     && !sourceType.IsValueType
                     && IlGenerator.IsManagedReference(sourceType));
@@ -4723,7 +4725,8 @@ public static class MetadataResolver
                     return true;
                 }
 
-                if (current.Type is { } currentType
+                if (!current.IsThis
+                    && current.Type is { } currentType
                     && !currentType.IsValueType
                     && IlGenerator.IsManagedReference(currentType)
                     && definitions.TryGetValue(current, out var rootDefinitions)
@@ -4738,7 +4741,8 @@ public static class MetadataResolver
                     return false;
                 if (definition is { OpCode: OpCode.Move, Operands: [_, LocalVariable source] })
                 {
-                    if (source.Type is { } sourceType
+                    if (!source.IsThis
+                        && source.Type is { } sourceType
                         && !sourceType.IsValueType
                         && IlGenerator.IsManagedReference(sourceType)
                         && definitions.TryGetValue(source, out var sourceDefinitions)
